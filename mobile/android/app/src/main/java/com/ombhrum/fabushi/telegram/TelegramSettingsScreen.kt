@@ -86,6 +86,10 @@ fun TelegramSettingsScreen(
     onRevokeOtherSessions: () -> Unit = {},
     onSignOut: () -> Unit = {},
     onBackToHome: () -> Unit,
+    onOpenMarketplace: () -> Unit = {},
+    onOpenUsage: () -> Unit = {},
+    onOpenRoutines: () -> Unit = {},
+    onOpenWhatsNew: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -112,6 +116,10 @@ fun TelegramSettingsScreen(
                 onCheckForUpdates = onCheckForUpdates,
                 onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
                 onSignOut = onSignOut,
+                onOpenMarketplace = onOpenMarketplace,
+                onOpenUsage = onOpenUsage,
+                onOpenRoutines = onOpenRoutines,
+                onOpenWhatsNew = onOpenWhatsNew,
             )
         } else {
             AppleSubPageHeader(
@@ -218,6 +226,10 @@ private fun SettingsOverviewContent(
     onCheckForUpdates: () -> Unit,
     onDownloadAndInstallUpdate: () -> Unit,
     onSignOut: () -> Unit,
+    onOpenMarketplace: () -> Unit = {},
+    onOpenUsage: () -> Unit = {},
+    onOpenRoutines: () -> Unit = {},
+    onOpenWhatsNew: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -314,6 +326,43 @@ private fun SettingsOverviewContent(
                     }
                     TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 15.dp)
                 }
+            }
+        }
+
+        // OpenBot Workspace Group (Marketplace, Usage & Credits, Routines & Tasks, What's New)
+        item {
+            SettingsInsetGroup {
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.BOT_ROBOT,
+                    badgeColor = Color(0xFF126FD4),
+                    title = if (strings.isEnglish) "Marketplace" else "应用与智能体市场",
+                    trailingValue = state.marketplace.connections.size.takeIf { it > 0 }?.toString().orEmpty(),
+                    onClick = onOpenMarketplace,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.HERMES_SPARK,
+                    badgeColor = Color(0xFF0D9655),
+                    title = if (strings.isEnglish) "Usage & Credits" else "用量报表与积分",
+                    trailingValue = ContextUsageEngine.formatCompactTokens(state.usageCredits.totals.processedTokens, !strings.isEnglish),
+                    onClick = onOpenUsage,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.BELL,
+                    badgeColor = Color(0xFFD2550A),
+                    title = if (strings.isEnglish) "Routines & Tasks" else "定时任务与审批",
+                    trailingValue = state.routinesTasks.routines.size.takeIf { it > 0 }?.toString().orEmpty(),
+                    onClick = onOpenRoutines,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.SUN,
+                    badgeColor = Color(0xFF7442D1),
+                    title = if (strings.isEnglish) "What's New" else "版本更新亮点",
+                    trailingValue = "v${FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION}",
+                    onClick = onOpenWhatsNew,
+                )
             }
         }
 
@@ -649,139 +698,12 @@ private fun SettingsSubPageContent(
 
             TelegramSettingsPage.CHAT_THEMES -> {
                 item {
-                    val cur = state.themeSettings
-                    SettingsInsetGroup {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(
-                                text = if (strings.isEnglish) "Apple Messages Themes" else "Apple Messages 主题",
-                                color = palette.secondaryText,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                listOf(
-                                    TelegramThemePreset.APPLE_DAY to (if (strings.isEnglish) "Light" else "明亮"),
-                                    TelegramThemePreset.APPLE_NIGHT to (if (strings.isEnglish) "Dark" else "深色"),
-                                    TelegramThemePreset.APPLE_TINTED to (if (strings.isEnglish) "Tinted" else "靛蓝"),
-                                ).forEach { (preset, label) ->
-                                    val selected = cur.preset == preset
-                                    val previewBg = when (preset) {
-                                        TelegramThemePreset.APPLE_DAY -> Color(0xFFFFFFFF)
-                                        TelegramThemePreset.APPLE_NIGHT -> Color(0xFF1E1E1E)
-                                        else -> Color(0xFF181C22)
-                                    }
-                                    val previewFg = if (preset == TelegramThemePreset.APPLE_DAY) Color(0xFF1D1D1F) else Color(0xFFF5F5F7)
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = previewBg,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .border(
-                                                width = if (selected) 2.dp else 1.dp,
-                                                color = if (selected) palette.primaryAccent else palette.borderColor,
-                                                shape = RoundedCornerShape(12.dp),
-                                            )
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                onUpdateTheme {
-                                                    it.copy(
-                                                        preset = preset,
-                                                        wallpaperStyle = TelegramWallpaperStyle.SOLID_MINIMAL,
-                                                        wallpaperDimPercent = 0,
-                                                    )
-                                                }
-                                            },
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(16.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(Color(0xFF007AFF)),
-                                            )
-                                            Text(label, color = previewFg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Text(
-                                text = if (strings.isEnglish) "Accent Swatches" else "主题强调色 (Desktop v1.6.6)",
-                                color = palette.secondaryText,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                DesktopV166AccentSwatches.forEach { argb ->
-                                    val sel = cur.customAccentArgb == argb && cur.preset == TelegramThemePreset.CUSTOM_ACCENT
-                                    Box(
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(argb.toInt()))
-                                            .border(
-                                                width = if (sel) 2.5.dp else 1.dp,
-                                                color = if (sel) palette.primaryText else palette.borderColor,
-                                                shape = CircleShape,
-                                            )
-                                            .clickable {
-                                                onUpdateTheme {
-                                                    it.copy(
-                                                        preset = TelegramThemePreset.CUSTOM_ACCENT,
-                                                        customAccentArgb = argb,
-                                                        customDark = cur.isDarkEffective,
-                                                    )
-                                                }
-                                            },
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = if (strings.isEnglish) "Bubble Corner Radius: ${cur.bubbleCornerRadiusDp}dp" else "气泡圆角：${cur.bubbleCornerRadiusDp}dp",
-                                color = palette.primaryText,
-                                fontSize = 13.sp,
-                            )
-                            Slider(
-                                value = cur.bubbleCornerRadiusDp.toFloat(),
-                                onValueChange = { v -> onUpdateTheme { it.copy(bubbleCornerRadiusDp = v.roundToInt().coerceIn(4, 18)) } },
-                                valueRange = 4f..18f,
-                            )
-
-                            Text(
-                                text = if (strings.isEnglish) "Message Font Size: ${cur.messageFontSizeSp}sp" else "消息字号：${cur.messageFontSizeSp}sp",
-                                color = palette.primaryText,
-                                fontSize = 13.sp,
-                            )
-                            Slider(
-                                value = cur.messageFontSizeSp.toFloat(),
-                                onValueChange = { v -> onUpdateTheme { it.copy(messageFontSizeSp = v.roundToInt().coerceIn(12, 22)) } },
-                                valueRange = 12f..22f,
-                            )
-
-                            Text(
-                                text = if (strings.isEnglish) "Wallpaper Dim: ${cur.wallpaperDimPercent}%" else "壁纸遮罩亮度：${cur.wallpaperDimPercent}%",
-                                color = palette.primaryText,
-                                fontSize = 13.sp,
-                            )
-                            Slider(
-                                value = cur.wallpaperDimPercent.toFloat(),
-                                onValueChange = { v -> onUpdateTheme { it.copy(wallpaperDimPercent = v.roundToInt().coerceIn(0, 60)) } },
-                                valueRange = 0f..60f,
-                            )
-                        }
-                    }
+                    OpenBotAppearanceStudioContent(
+                        cur = state.themeSettings,
+                        palette = palette,
+                        isZh = !strings.isEnglish,
+                        onUpdateTheme = onUpdateTheme,
+                    )
                 }
             }
 

@@ -253,6 +253,9 @@ internal fun formatBotActivitySubtitle(
     val cleanDetail = detail?.trim()?.takeIf { it.isNotEmpty() }
     return when (executionState.trim().lowercase(Locale.ROOT)) {
         "", "idle" -> null
+        "sleeping", "active_sleep" -> cleanDetail ?: if (english) "Sleeping · waiting for wakeup…" else "后台等待自动唤醒…"
+        "waiting", "watching" -> cleanDetail ?: if (english) "Monitoring in background…" else "后台监听中…"
+        "awaiting_approval", "needs_action", "blocked" -> cleanDetail ?: if (english) "Waiting for your approval" else "等待你的确认"
         "tool", "running_tool" -> if (cleanDetail != null) {
             if (english) "Running $cleanDetail..." else "正在调用 $cleanDetail..."
         } else {
@@ -355,6 +358,19 @@ internal data class AppleUiStrings(
     val mikaCardSubtitle: String,
     val openInAlipay: String,
     val resetDefaultServer: String,
+    // Desktop v2.1.18 + OpenBot Mobile strings
+    val waitingForYouTitle: String = if (isEnglish) "Waiting for you" else "等你处理",
+    val marketplaceTitle: String = if (isEnglish) "Marketplace" else "应用市场",
+    val usageCreditsTitle: String = if (isEnglish) "Usage & Credits" else "用量与积分",
+    val routinesTasksTitle: String = if (isEnglish) "Routines & Tasks" else "定时与任务",
+    val backgroundTasksTitle: String = if (isEnglish) "Background Tasks" else "后台任务",
+    val contextUsageTitle: String = if (isEnglish) "Context Window" else "上下文窗口",
+    val compactNowAction: String = if (isEnglish) "Compact now" else "立即压缩",
+    val newChatAction: String = if (isEnglish) "New chat" else "新对话",
+    val whatsNewTitle: String = if (isEnglish) "What's New" else "版本新特性",
+    val workspaceDrawerTitle: String = if (isEnglish) "Workspace" else "工作台",
+    val wakeAction: String = if (isEnglish) "Wake" else "唤醒",
+    val stopAction: String = if (isEnglish) "Stop" else "停止",
 )
 
 internal fun resolveUiStrings(uiLanguage: String): AppleUiStrings {

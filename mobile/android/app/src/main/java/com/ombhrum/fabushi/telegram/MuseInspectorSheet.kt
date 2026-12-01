@@ -98,6 +98,9 @@ internal fun MuseInspectorSheet(
     ) -> Unit,
     onBindBotComputer: (botId: String, nodeId: String?, clear: Boolean) -> Unit,
     onToast: (String) -> Unit,
+    onOpenContextUsage: () -> Unit = {},
+    onStartNewChat: () -> Unit = {},
+    onOpenUsageReport: () -> Unit = {},
 ) {
     if (!visible) return
     val palette = LocalTelegramPalette.current
@@ -115,14 +118,16 @@ internal fun MuseInspectorSheet(
             else it.agentId.ifBlank { it.username }
         } ?: ""
     }
-    var draftShape by remember(chat.id, fabushiBot?.avatarShape) {
-        mutableStateOf((fabushiBot?.avatarShape ?: chat.avatarShape ?: "classic").ifBlank { "classic" })
+    val savedAvatarShape = (fabushiBot?.avatarShape ?: chat.avatarShape ?: "classic").ifBlank { "classic" }
+    val savedAvatarColor = (fabushiBot?.avatarColor ?: chat.avatarColor ?: "blue").ifBlank { "blue" }
+    var draftShape by remember(chat.id, savedAvatarShape) {
+        mutableStateOf(savedAvatarShape)
     }
-    var draftColor by remember(chat.id, fabushiBot?.avatarColor) {
-        mutableStateOf((fabushiBot?.avatarColor ?: chat.avatarColor ?: "blue").ifBlank { "blue" })
+    var draftColor by remember(chat.id, savedAvatarColor) {
+        mutableStateOf(savedAvatarColor)
     }
-    var customHexInput by remember(chat.id, fabushiBot?.avatarColor) {
-        val initial = (fabushiBot?.avatarColor ?: chat.avatarColor).orEmpty().trim()
+    var customHexInput by remember(chat.id, savedAvatarColor) {
+        val initial = savedAvatarColor.trim()
         mutableStateOf(if (isValidHexColor(initial)) initial.uppercase(Locale.ROOT) else "")
     }
     var draftModel by remember(chat.id, fabushiBot?.preferredModel) {
@@ -136,6 +141,13 @@ internal fun MuseInspectorSheet(
     var agentConfigExpanded by remember(chat.id) { mutableStateOf(true) }
     var participantsExpanded by remember(chat.id) { mutableStateOf(true) }
 
+    fun cancelAvatarEdit() {
+        draftShape = savedAvatarShape
+        draftColor = savedAvatarColor
+        customHexInput = if (isValidHexColor(savedAvatarColor)) savedAvatarColor.uppercase(Locale.ROOT) else ""
+        editingAvatar = false
+    }
+
     val isBotChat = chat.isBot || fabushiBot != null
     val liveBotStatus = formatBotActivitySubtitle(
         executionState = chat.botExecutionState.ifBlank { fabushiBot?.executionState.orEmpty() },
@@ -143,7 +155,13 @@ internal fun MuseInspectorSheet(
         uiLanguage = if (strings.isEnglish) "en-US" else "zh-CN",
     )
 
-    TelegramBottomSheet(visible = visible, onDismiss = onDismiss) {
+    TelegramBottomSheet(
+        visible = visible,
+        onDismiss = {
+            cancelAvatarEdit()
+            onDismiss()
+        },
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -172,14 +190,17 @@ internal fun MuseInspectorSheet(
                     fontSize = 15.sp,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onDismiss)
+                        .clickable {
+                            cancelAvatarEdit()
+                            onDismiss()
+                        }
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                 )
             }
 
             Spacer(Modifier.height(10.dp))
 
-            // 80dp Hero Avatar with edit badge for owned Fabushi bots
+            // 80dp Hero Avatar — strictly isolated from unsaved draft edits until saved (Desktop v2.1.8)
             Box(contentAlignment = Alignment.BottomEnd) {
                 TelegramAvatar(
                     idSeed = chat.id,
@@ -189,8 +210,8 @@ internal fun MuseInspectorSheet(
                     online = chat.online,
                     isSecret = chat.isSecretChat,
                     isCompanionGhost = chat.isCompanionGhost && !isBotChat,
-                    avatarShape = if (isBotChat) draftShape else chat.avatarShape,
-                    avatarColor = if (isBotChat) draftColor else chat.avatarColor,
+                    avatarShape = if (isBotChat && editingAvatar) draftShape else savedAvatarShape,
+                    avatarColor = if (isBotChat && editingAvatar) draftColor else savedAvatarColor,
                     isBot = isBotChat,
                     botActivityActive = liveBotStatus != null,
                 )
@@ -201,7 +222,15 @@ internal fun MuseInspectorSheet(
                             .clip(CircleShape)
                             .background(palette.primaryAccent)
                             .border(2.dp, palette.modalBg, CircleShape)
-                            .clickable { editingAvatar = !editingAvatar }
+                            .clickable {
+                                if (editingAvatar) {
+                                    cancelAvatarEdit()
+                                } else {
+                                    draftShape = savedAvatarShape
+                                    draftColor = savedAvatarColor
+                                    editingAvatar = true
+                                }
+                            }
                             .testTag("muse-bot-avatar-edit-button"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -248,7 +277,52 @@ internal fun MuseInspectorSheet(
                 )
             }
 
-            // Inline 9-shape x 11-color Bot Avatar Picker (Desktop v1.6.6)
+            // OpenBot Mobile + Desktop v2.1.17 quick action bar for Bot chats
+            if (isBotChat) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        (if (strings.isEnglish) "Context" else "上下文") to {
+                            onDismiss()
+                            onOpenContextUsage()
+                        },
+                        (if (strings.isEnglish) "New Chat" else "新对话") to {
+                            onDismiss()
+                            onStartNewChat()
+                        },
+                        (if (strings.isEnglish) "Usage" else "用量报表") to {
+                            onDismiss()
+                            onOpenUsageReport()
+                        },
+                    ).forEach { (label, action) ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.groupedRowBg,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = action),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = palette.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Inline 9-shape x 11-color Bot Avatar Picker (Desktop v1.6.6 + v2.1.8 isolated draft)
             if (editingAvatar && fabushiBot != null && botIdKey.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
                 Surface(
@@ -416,25 +490,50 @@ internal fun MuseInspectorSheet(
                             )
                         }
 
-                        Button(
-                            onClick = {
-                                val resolvedColor = if (customHexInput.isNotBlank() && isValidHexColor(normalizedCustomHex)) {
-                                    normalizedCustomHex.uppercase(Locale.ROOT)
-                                } else {
-                                    draftColor
-                                }
-                                onPatchBot(botIdKey, null, null, draftShape, resolvedColor, null, null)
-                                editingAvatar = false
-                            },
-                            enabled = customHexValid,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.primaryAccent,
-                                contentColor = Color.White,
-                            ),
-                            shape = RoundedCornerShape(10.dp),
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(if (strings.isEnglish) "Save Avatar Style" else "保存智能体头像样式")
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.inputBg,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { cancelAvatarEdit() },
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = strings.cancel,
+                                        color = palette.primaryText,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    val resolvedColor = if (customHexInput.isNotBlank() && isValidHexColor(normalizedCustomHex)) {
+                                        normalizedCustomHex.uppercase(Locale.ROOT)
+                                    } else {
+                                        draftColor
+                                    }
+                                    onPatchBot(botIdKey, null, null, draftShape, resolvedColor, null, null)
+                                    editingAvatar = false
+                                },
+                                enabled = customHexValid,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primaryAccent,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1.4f),
+                            ) {
+                                Text(if (strings.isEnglish) "Save Avatar Style" else "保存头像样式")
+                            }
                         }
                     }
                 }

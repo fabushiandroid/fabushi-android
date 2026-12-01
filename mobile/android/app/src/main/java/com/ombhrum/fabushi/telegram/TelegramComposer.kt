@@ -101,6 +101,14 @@ fun TelegramComposer(
     onDragRecording: (Float, Float) -> Unit,
     onCancelRecording: () -> Unit,
     onFinishRecording: () -> Unit,
+    contextUsage: ContextUsageState? = null,
+    onOpenContextUsage: () -> Unit = {},
+    currentModel: String? = null,
+    onOpenModelPicker: () -> Unit = {},
+    isBotGenerating: Boolean = false,
+    onStopGeneration: () -> Unit = {},
+    mentionCandidates: List<Pair<String, String>> = emptyList(),
+    skillSuggestions: List<Pair<String, String>> = emptyList(),
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -143,6 +151,8 @@ fun TelegramComposer(
         } else {
             listOf(
                 SlashCommandSuggestion("/start", if (strings.isEnglish) "Start or restart bot" else "开始 / 重启机器人"),
+                SlashCommandSuggestion("/compact", if (strings.isEnglish) "Compact conversation context" else "压缩当前上下文"),
+                SlashCommandSuggestion("/new", if (strings.isEnglish) "Start a fresh context session" else "开启新对话上下文"),
                 SlashCommandSuggestion("/help", if (strings.isEnglish) "Show available commands" else "查看能力与帮助"),
                 SlashCommandSuggestion("/status", if (strings.isEnglish) "Check current status" else "查看运行状态"),
             )
@@ -157,6 +167,26 @@ fun TelegramComposer(
         }
     }
 
+    val activeToken = remember(tfv.text) {
+        tfv.text.substringAfterLast(' ', tfv.text)
+    }
+    val matchingMentions = remember(activeToken, mentionCandidates) {
+        if (activeToken.startsWith("@") && mentionCandidates.isNotEmpty()) {
+            val needle = activeToken.removePrefix("@")
+            mentionCandidates.filter { (handle, label) ->
+                needle.isEmpty() || handle.contains(needle, ignoreCase = true) || label.contains(needle, ignoreCase = true)
+            }.take(6)
+        } else emptyList()
+    }
+    val matchingSkills = remember(activeToken, skillSuggestions) {
+        if (activeToken.startsWith("$") && skillSuggestions.isNotEmpty()) {
+            val needle = activeToken.removePrefix("$")
+            skillSuggestions.filter { (slug, label) ->
+                needle.isEmpty() || slug.contains(needle, ignoreCase = true) || label.contains(needle, ignoreCase = true)
+            }.take(6)
+        } else emptyList()
+    }
+
     val canSend = canSubmitComposer(tfv.text, attachmentCount = 0)
 
     Column(
@@ -167,6 +197,147 @@ fun TelegramComposer(
             .navigationBarsPadding(),
     ) {
         TelegramHairlineDivider()
+
+        // OpenBot + Desktop v2.1.17 Compact Bot Strip (Context Ring | Model Chip | Stop button)
+        if (chat.isBot && !recordingState.isRecording) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                contextUsage?.let { usage ->
+                    ComposerContextRing(
+                        usage = usage,
+                        palette = palette,
+                        onClick = onOpenContextUsage,
+                    )
+                }
+                if (!currentModel.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.groupedRowBg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onOpenModelPicker),
+                    ) {
+                        Text(
+                            text = currentModel,
+                            color = palette.primaryText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (isBotGenerating) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.destructiveRed.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onStopGeneration),
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "Stop" else "停止生成",
+                            color = palette.destructiveRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // @ Mention Autocomplete Popup (supports @everyone in groups + agents/contacts)
+        if (matchingMentions.isNotEmpty()) {
+            Surface(
+                color = palette.modalBg,
+                shadowElevation = 4.dp,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp),
+            ) {
+                LazyColumn {
+                    items(matchingMentions, key = { it.first }) { (handle, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val prefix = tfv.text.removeSuffix(activeToken)
+                                    val inserted = "$prefix@${handle.trimStart('@')} "
+                                    tfv = TextFieldValue(inserted, TextRange(inserted.length))
+                                    onDraftChange(inserted)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "@${handle.trimStart('@')}",
+                                color = palette.primaryAccent,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = label,
+                                color = palette.secondaryText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                    }
+                }
+            }
+        }
+
+        // $ Skill / Connected App Autocomplete Popup
+        if (matchingSkills.isNotEmpty()) {
+            Surface(
+                color = palette.modalBg,
+                shadowElevation = 4.dp,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp),
+            ) {
+                LazyColumn {
+                    items(matchingSkills, key = { it.first }) { (slug, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val prefix = tfv.text.removeSuffix(activeToken)
+                                    val inserted = "$prefix\$$slug "
+                                    tfv = TextFieldValue(inserted, TextRange(inserted.length))
+                                    onDraftChange(inserted)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "\$$slug",
+                                color = palette.primaryAccent,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = label,
+                                color = palette.secondaryText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                    }
+                }
+            }
+        }
 
         // Slash Command Autocomplete Popup
         if (matchingCommands.isNotEmpty()) {

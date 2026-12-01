@@ -68,6 +68,9 @@ fun BotFatherWorkspaceScreen(
     onBotFatherNlCreate: (prompt: String) -> Unit = {},
     onRefreshBots: () -> Unit = {},
     onBack: () -> Unit,
+    onOpenMarketplace: () -> Unit = {},
+    onOpenUsage: () -> Unit = {},
+    onOpenRoutines: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -134,6 +137,43 @@ fun BotFatherWorkspaceScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // 0. OpenBot Workspace Quick Access Strip (Marketplace / Usage / Routines)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        (if (strings.isEnglish) "Marketplace" else "应用市场") to onOpenMarketplace,
+                        (if (strings.isEnglish) "Usage" else "用量报表") to onOpenUsage,
+                        (if (strings.isEnglish) "Routines" else "定时与审批") to onOpenRoutines,
+                    ).forEach { (label, action) ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.cardBg,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(onClick = action),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 11.dp, horizontal = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = palette.primaryText,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Android-Native Mika Phone Agent Card (mobile-native capability preserved)
             item {
                 val mikaReady = mikaSnapshot.accessibilityEnabled || mikaSnapshot.wirelessAdbPaired || mikaSnapshot.available

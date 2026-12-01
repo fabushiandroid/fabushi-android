@@ -199,9 +199,17 @@ data class TelegramThemeSettings(
     val wallpaperDimPercent: Int = 0,
     val animationsEnabled: Boolean = true,
     val autoNightMode: Boolean = false,
+    // OpenBot Mobile Appearance Studio (`DESIGN.md` & `appearance-settings-screen.tsx`)
+    val backdropScene: OpenBotBackdropScene = OpenBotBackdropScene.NONE,
+    val backdropStrength: Float = 0.55f,
+    val messageColorMode: MessageColorMode = MessageColorMode.AGENT,
+    val customMessageColorArgb: Long = 0xFF126FD4L,
+    val chatDetails: ChatDetailPreferences = ChatDetailPreferences(),
 ) {
     val boundedCornerDp: Dp get() = bubbleCornerRadiusDp.coerceIn(4, 18).dp
     val boundedFontSp: TextUnit get() = messageFontSizeSp.coerceIn(12, 22).sp
+    val boundedBackdropStrength: Float get() = backdropStrength.coerceIn(0f, 1f)
+    val hasActiveBackdrop: Boolean get() = backdropScene != OpenBotBackdropScene.NONE
     val isDarkEffective: Boolean
         get() = when (preset) {
             TelegramThemePreset.APPLE_DAY, TelegramThemePreset.DAY_BLUE, TelegramThemePreset.CLASSIC_GREEN -> false
@@ -287,6 +295,16 @@ data class TelegramPalette(
     val approveActionBg: Color = Color(0xFF1A7F37),
     val approveActionContent: Color = Color.White,
     val statusGreenText: Color = if (isDark) Color(0xFF30D158) else Color(0xFF146C2E),
+    // OpenBot Mobile semantic tokens (`packages/brand/src/tokens-native.css` & `apps/mobile/DESIGN.md`)
+    val sheetBg: Color = if (isDark) Color(0xFF141414) else Color(0xFFFCFCFC),
+    val groupedRowBg: Color = if (isDark) Color(0xFF212121) else Color(0xFFF2F2F2),
+    val groupedSecondaryText: Color = if (isDark) Color(0xFF96969B) else Color(0xFF69696E),
+    val groupedBorder: Color = if (isDark) Color(0xFF333335) else Color(0xFFDDDDDF),
+    val warningColor: Color = if (isDark) Color(0xFFFF9412) else Color(0xFFC58A23),
+    val warningTextColor: Color = if (isDark) Color(0xFFFF9412) else Color(0xFF865700),
+    val warningSoftBg: Color = if (isDark) Color(0x1FFF9412) else Color(0x24C58A23),
+    val sleepVioletColor: Color = Color(0xFF8E75B2),
+    val successSoftBg: Color = if (isDark) Color(0x1F31CF76) else Color(0x1F32A85D),
 ) {
     val outgoingBubbleBrush: Brush
         get() = Brush.verticalGradient(listOf(outgoingBubbleTop, outgoingBubbleBottom))
@@ -787,6 +805,18 @@ fun TelegramChatWallpaperBackground(
     content: @Composable () -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
+    if (palette.settings.hasActiveBackdrop) {
+        Box(modifier = modifier.fillMaxSize()) {
+            OpenBotBackdropLayer(
+                scene = palette.settings.backdropScene,
+                isDark = palette.isDark,
+                strength = palette.settings.boundedBackdropStrength,
+                animated = palette.settings.animationsEnabled && !palette.settings.chatDetails.reducedMotion,
+            )
+            content()
+        }
+        return
+    }
     val style = palette.settings.wallpaperStyle
     val dimAlpha = (palette.settings.wallpaperDimPercent.coerceIn(0, 80) / 100f)
 

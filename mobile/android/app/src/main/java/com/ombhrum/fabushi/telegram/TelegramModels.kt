@@ -853,6 +853,11 @@ data class TelegramMessageItem(
     val mikaStepLogs: List<String> = emptyList(),
     val mikaAskId: String? = null,
     val mikaRequiresConfirmation: Boolean = false,
+    // Desktop v2.1.9 / v2.1.17 & OpenBot Mobile rich turn attachments
+    val contextCompaction: ContextCompactionMarkerModel? = null,
+    val planCard: ChatPlanCardModel? = null,
+    val turnTrace: TurnTraceWaterfallModel? = null,
+    val askUiBlock: AskUiBlockModel? = null,
 ) {
     fun toLegacyChatMessage(): ChatMessage = ChatMessage(
         id = id,

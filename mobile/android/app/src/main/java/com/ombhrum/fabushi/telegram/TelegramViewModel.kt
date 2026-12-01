@@ -65,6 +65,9 @@ enum class TelegramSubScreen {
     CLOUD_COMPUTER,
     MIKA_WORKSPACE,
     SETTINGS,
+    MARKETPLACE,
+    USAGE_CREDITS,
+    ROUTINES_TASKS,
 }
 
 enum class TelegramSettingsPage(val title: String, val subtitle: String) {
@@ -178,6 +181,21 @@ data class TelegramUiState(
     val mikaSnapshot: MikaBridgeUiSnapshot = MikaBridgeUiSnapshot(),
     val composerAttachmentSheetOpen: Boolean = false,
     val toastBanner: String? = null,
+    // Desktop v2.1.18 + OpenBot Mobile unified workspace & chat intelligence state
+    val marketplace: MarketplaceUiState = MarketplaceUiState(),
+    val usageCredits: UsageAndCreditsUiState = UsageAndCreditsUiState(),
+    val routinesTasks: RoutinesAndTasksUiState = RoutinesAndTasksUiState(),
+    val contextUsageByChat: Map<String, ContextUsageState> = emptyMap(),
+    val planCardByChat: Map<String, ChatPlanCardModel> = emptyMap(),
+    val queuedMessagesByChat: Map<String, List<QueuedMessageItem>> = emptyMap(),
+    val backgroundTasks: List<BackgroundTaskItem> = emptyList(),
+    val multiBotFloorByChat: Map<String, MultiBotFloorState> = emptyMap(),
+    val inChatBrowser: InChatBrowserState = InChatBrowserState(),
+    val whatsNewVisible: Boolean = false,
+    val workspaceDrawerOpen: Boolean = false,
+    val activeTraceModal: TurnTraceWaterfallModel? = null,
+    val activeContextSheetChatId: String? = null,
+    val splitPaneRailCollapsed: Boolean = false,
 ) {
     val activeAccount: TelegramAccount?
         get() = accounts.firstOrNull { it.id == activeAccountId } ?: accounts.firstOrNull()
@@ -202,6 +220,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     @Volatile private var wsReconnectAttempt: Int = 0
     @Volatile private var wsReconnectJob: Job? = null
     @Volatile private var alipayAutoPollJob: Job? = null
+    @Volatile private var marketplaceOAuthPollJob: Job? = null
     @Volatile private var currentServerUserId: Long? = null
     private val wsConnectCounter = AtomicInteger(0)
     private val mikaStepCounter = AtomicInteger(0)
@@ -216,7 +235,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private val inFlightMessagePins = ConcurrentHashMap<String, Pair<Long, Set<String>>>()
     private val inFlightReactions = ConcurrentHashMap<String, Long>()
 
-    // Per-domain monotonic mutation epochs (prevents stale refresh overwrites across all 10 server domains)
+    // Per-domain monotonic mutation epochs (prevents stale refresh overwrites across all server domains)
     private val sessionsEpoch = AtomicLong(0L)
     private val contactsEpoch = AtomicLong(0L)
     private val foldersEpoch = AtomicLong(0L)
@@ -227,6 +246,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private val botsEpoch = AtomicLong(0L)
     private val profileEpoch = AtomicLong(0L)
     private val chatsEpoch = AtomicLong(0L)
+    private val marketplaceEpoch = AtomicLong(0L)
+    private val usageEpoch = AtomicLong(0L)
+    private val routinesEpoch = AtomicLong(0L)
     private val chatMessagesEpoch = ConcurrentHashMap<String, AtomicLong>()
     private val chatPinsEpoch = ConcurrentHashMap<String, AtomicLong>()
     private val chatDraftEpoch = ConcurrentHashMap<String, AtomicLong>()
@@ -444,6 +466,19 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val savedAutoTranslate = prefs.getBoolean("auto_translate_channels", false)
         val savedPowerThreshold = prefs.getInt("power_saving_threshold", 20).coerceIn(5, 80)
         val savedInAppSounds = prefs.getBoolean("in_app_sounds_enabled", true)
+        val savedBackdropScene = OpenBotBackdropScene.fromWire(prefs.getString("backdrop_scene", OpenBotBackdropScene.NONE.wire))
+        val savedBackdropStrength = prefs.getFloat("backdrop_strength", 0.55f).coerceIn(0f, 1f)
+        val savedColorMode = MessageColorMode.fromWire(prefs.getString("message_color_mode", MessageColorMode.AGENT.wire))
+        val savedCustomMsgColor = prefs.getLong("custom_message_color", 0xFF126FD4L)
+        val savedChatDetails = ChatDetailPreferences(
+            showThinkingSteps = prefs.getBoolean("chat_show_thinking", true),
+            showMemoryChanges = prefs.getBoolean("chat_show_memory", true),
+            collapseCompletedPlans = prefs.getBoolean("chat_collapse_plans", false),
+            seeThroughBubbles = prefs.getBoolean("chat_see_through_bubbles", false),
+            hapticsEnabled = prefs.getBoolean("chat_haptics_enabled", true),
+            reducedMotion = prefs.getBoolean("chat_reduced_motion", false),
+        )
+        val savedSplitRailCollapsed = prefs.getBoolean("split_pane_rail_collapsed", false)
         val actualCacheMb = measureLocalMediaCacheMb()
 
         _state.update { current ->
@@ -458,6 +493,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 storageCacheMb = actualCacheMb,
                 passcodeConfigured = passcodeEnabled,
                 isLocked = passcodeEnabled,
+                splitPaneRailCollapsed = savedSplitRailCollapsed,
                 themeSettings = current.themeSettings.copy(
                     preset = preset,
                     customAccentArgb = prefs.getLong("custom_accent", 0xFF007AFFL),
@@ -466,6 +502,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     messageFontSizeSp = prefs.getInt("font_size", 15).coerceIn(12, 22),
                     wallpaperStyle = wallpaper,
                     wallpaperDimPercent = prefs.getInt("wallpaper_dim", 0).coerceIn(0, 80),
+                    backdropScene = savedBackdropScene,
+                    backdropStrength = savedBackdropStrength,
+                    messageColorMode = savedColorMode,
+                    customMessageColorArgb = savedCustomMsgColor,
+                    chatDetails = savedChatDetails,
                 ),
             )
         }
@@ -956,6 +997,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         if (screen == TelegramSubScreen.MIKA_WORKSPACE || screen == TelegramSubScreen.CLOUD_COMPUTER) refreshMikaSnapshot()
         if (screen == TelegramSubScreen.CONTACTS && _state.value.isAuthenticated) refreshContacts()
         if (screen == TelegramSubScreen.BOTFATHER && _state.value.isAuthenticated) refreshServerBots()
+        if (screen == TelegramSubScreen.MARKETPLACE && _state.value.isAuthenticated) refreshMarketplace()
+        if (screen == TelegramSubScreen.USAGE_CREDITS && _state.value.isAuthenticated) refreshUsageAndCredits()
+        if (screen == TelegramSubScreen.ROUTINES_TASKS && _state.value.isAuthenticated) refreshRoutinesAndTasks()
         if (screen == TelegramSubScreen.CLOUD_COMPUTER && _state.value.isAuthenticated) {
             refreshComputers()
             refreshRemoteAssist()
@@ -973,6 +1017,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 settingsPage = settingsPage,
                 selectedChatIds = emptySet(),
                 composerAttachmentSheetOpen = false,
+                workspaceDrawerOpen = false,
             )
         }
     }
@@ -1163,6 +1208,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     bubbleCornerRadiusDp = raw.bubbleCornerRadiusDp.coerceIn(4, 18),
                     messageFontSizeSp = raw.messageFontSizeSp.coerceIn(12, 22),
                     wallpaperDimPercent = raw.wallpaperDimPercent.coerceIn(0, 80),
+                    backdropStrength = raw.backdropStrength.coerceIn(0f, 1f),
                 )
             }
             prefs.edit()
@@ -1173,6 +1219,16 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 .putInt("font_size", updated.messageFontSizeSp)
                 .putString("wallpaper_style", updated.wallpaperStyle.wire)
                 .putInt("wallpaper_dim", updated.wallpaperDimPercent)
+                .putString("backdrop_scene", updated.backdropScene.wire)
+                .putFloat("backdrop_strength", updated.backdropStrength)
+                .putString("message_color_mode", updated.messageColorMode.wire)
+                .putLong("custom_message_color", updated.customMessageColorArgb)
+                .putBoolean("chat_show_thinking", updated.chatDetails.showThinkingSteps)
+                .putBoolean("chat_show_memory", updated.chatDetails.showMemoryChanges)
+                .putBoolean("chat_collapse_plans", updated.chatDetails.collapseCompletedPlans)
+                .putBoolean("chat_see_through_bubbles", updated.chatDetails.seeThroughBubbles)
+                .putBoolean("chat_haptics_enabled", updated.chatDetails.hapticsEnabled)
+                .putBoolean("chat_reduced_motion", updated.chatDetails.reducedMotion)
                 .apply()
             current.copy(themeSettings = updated)
         }
@@ -7108,6 +7164,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun signOutToAuthWizard() {
         generationFence.advance()
         alipayAutoPollJob?.cancel()
+        marketplaceOAuthPollJob?.cancel()
+        marketplaceOAuthPollJob = null
         disconnectServerWebSocket()
         clearInFlightGuards()
         chatPtsMap.clear()
@@ -7881,12 +7939,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val execState = data.optNonNullString("state", "").trim().lowercase()
                 val detail = data.optNullableString("detail")
                 botsEpoch.incrementAndGet()
-                val subtitle = when (execState) {
-                    "", "idle" -> null
-                    "tool", "running_tool" -> "正在调用 ${detail ?: "工具"}..."
-                    "writing" -> detail ?: "正在组织回复..."
-                    else -> detail ?: "AI 正在思考..."
-                }
+                val uiLang = _state.value.uiLanguage
+                val subtitle = formatBotActivitySubtitle(execState, detail, uiLang)
+                val matchedChats = mutableListOf<Pair<String, String>>()
                 _state.update { cur ->
                     val updatedBots = cur.fabushiBots.map { b ->
                         if (botUserId > 0L && b.botUserId == botUserId) b.copy(executionState = execState) else b
@@ -7894,6 +7949,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     val updatedChats = cur.chats.map { c ->
                         val matches = (chatIdStr != null && c.id == chatIdStr) || (botUserId > 0L && c.peerUserId == botUserId)
                         if (matches) {
+                            matchedChats += (c.id to c.title)
                             c.copy(
                                 typingLabel = subtitle,
                                 botExecutionState = execState,
@@ -7902,6 +7958,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         } else c
                     }
                     cur.copy(fabushiBots = updatedBots, chats = updatedChats)
+                }
+                matchedChats.forEach { (cid, title) ->
+                    syncActiveSleepBackgroundTask(cid, title, execState, detail)
+                    if (execState.isEmpty() || execState == "idle") {
+                        drainNextQueuedMessageIfIdle(cid)
+                    }
                 }
             }
             "MiniAppControlStatus" -> {
@@ -7925,7 +7987,46 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
-            "CallUpdated", "AgentFloorChanged", "AgentWorkspaceUpdated", "AgentHandoffEvent",
+            "AgentFloorChanged" -> {
+                val cid = chatIdStr ?: return
+                val speaker = data.optNullableString("current_speaker")
+                    ?: data.optNullableString("speaker")
+                    ?: data.optNullableString("agent_name")
+                val queuedCount = data.optInt("queued_count", data.optInt("queue_len", 0)).coerceAtLeast(0)
+                val loopHops = data.optInt("loop_hops", data.optInt("hop", 0)).coerceAtLeast(0)
+                val maxHops = data.optInt("max_hops", 6).coerceAtLeast(1)
+                _state.update { cur ->
+                    val prev = cur.multiBotFloorByChat[cid] ?: MultiBotFloorState(chatId = cid)
+                    val next = prev.copy(
+                        currentSpeaker = speaker,
+                        queuedCount = queuedCount,
+                        loopHops = loopHops,
+                        maxHops = maxHops,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    cur.copy(multiBotFloorByChat = cur.multiBotFloorByChat + (cid to next))
+                }
+            }
+            "AgentHandoffEvent" -> {
+                val cid = chatIdStr ?: return
+                val fromAgent = data.optNullableString("from_agent") ?: data.optNullableString("from")
+                val toAgent = data.optNullableString("to_agent") ?: data.optNullableString("to")
+                val hop = data.optInt("hop", 1).coerceAtLeast(0)
+                val maxHops = data.optInt("max_hops", 6).coerceAtLeast(1)
+                _state.update { cur ->
+                    val prev = cur.multiBotFloorByChat[cid] ?: MultiBotFloorState(chatId = cid)
+                    val next = prev.copy(
+                        currentSpeaker = toAgent ?: prev.currentSpeaker,
+                        lastHandoffFrom = fromAgent,
+                        lastHandoffTo = toAgent,
+                        loopHops = hop,
+                        maxHops = maxHops,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    cur.copy(multiBotFloorByChat = cur.multiBotFloorByChat + (cid to next))
+                }
+            }
+            "CallUpdated", "AgentWorkspaceUpdated",
             "MiniAppWebMcpCommand", "CodingHostCommand" -> Unit
         }
     }
@@ -9130,8 +9231,1561 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private fun nowTimeLabel(epochMs: Long = System.currentTimeMillis()): String =
         TelegramLocalTimeFormatter.formatLocalTime(epochMs)
 
+    // ========================================================================
+    // Desktop v2.1.18 + OpenBot Mobile: Workspace, Context, Queue & Trace APIs
+    // ========================================================================
+
+    fun setWorkspaceDrawerOpen(open: Boolean) {
+        _state.update { it.copy(workspaceDrawerOpen = open) }
+    }
+
+    fun toggleSplitPaneRail() {
+        _state.update { cur ->
+            val next = !cur.splitPaneRailCollapsed
+            prefs.edit().putBoolean("split_pane_rail_collapsed", next).apply()
+            cur.copy(splitPaneRailCollapsed = next)
+        }
+    }
+
+    fun setWhatsNewVisible(visible: Boolean) {
+        _state.update { it.copy(whatsNewVisible = visible) }
+        if (!visible) {
+            prefs.edit().putString("whats_new_seen_version", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION).apply()
+        }
+    }
+
+    fun openInChatBrowser(url: String, title: String = "") {
+        val clean = url.trim()
+        if (!isSafeInChatBrowserUrl(clean)) {
+            postBanner(if (isEnglishLanguage(_state.value.uiLanguage)) "Blocked unsupported URL scheme" else "已拦截不安全的链接协议")
+            return
+        }
+        _state.update {
+            it.copy(
+                inChatBrowser = InChatBrowserState(
+                    visible = true,
+                    url = clean,
+                    title = title.ifBlank { clean },
+                    isLoading = true,
+                ),
+            )
+        }
+    }
+
+    fun updateInChatBrowserState(url: String? = null, title: String? = null, isLoading: Boolean? = null) {
+        _state.update { cur ->
+            val b = cur.inChatBrowser
+            cur.copy(
+                inChatBrowser = b.copy(
+                    url = url?.takeIf { isSafeInChatBrowserUrl(it) } ?: b.url,
+                    title = title?.ifBlank { b.title } ?: b.title,
+                    isLoading = isLoading ?: b.isLoading,
+                ),
+            )
+        }
+    }
+
+    fun closeInChatBrowser() {
+        _state.update { it.copy(inChatBrowser = InChatBrowserState()) }
+    }
+
+    // ------------------------------------------------------------------------
+    // Live Server Marketplace (GET/POST/DELETE /api/v1/marketplace/*)
+    // ------------------------------------------------------------------------
+
+    fun updateMarketplaceSearch(query: String) {
+        _state.update { it.copy(marketplace = it.marketplace.copy(searchQuery = query)) }
+    }
+
+    fun setMarketplaceFilterKind(kind: MarketplaceFilterKind) {
+        _state.update { it.copy(marketplace = it.marketplace.copy(filterKind = kind, selectedCategory = null)) }
+    }
+
+    fun setMarketplaceCategory(category: String?) {
+        _state.update { it.copy(marketplace = it.marketplace.copy(selectedCategory = category)) }
+    }
+
+    fun setMarketplaceInstalledOnly(installedOnly: Boolean) {
+        _state.update { it.copy(marketplace = it.marketplace.copy(installedOnly = installedOnly)) }
+    }
+
+    fun refreshMarketplace(queryOverride: String? = null) {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        val capturedEpoch = marketplaceEpoch.get()
+        val q = (queryOverride ?: _state.value.marketplace.searchQuery).trim()
+        _state.update { it.copy(marketplace = it.marketplace.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val (catalogRes, connRes) = withContext(Dispatchers.IO) {
+                val catParams = JSONObject()
+                if (q.isNotEmpty()) catParams.put("q", q)
+                val cat = hostRequestResult("telegram.server.marketplaceCatalog", catParams)
+                val conns = hostRequestResult("telegram.server.marketplaceConnections")
+                cat to conns
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val firstErr = catalogRes.exceptionOrNull() ?: connRes.exceptionOrNull()
+            if (isUnauthorizedError(firstErr)) {
+                handleUnauthorizedSession(firstErr?.message ?: "HTTP 401", capturedGen)
+                return@launch
+            }
+            val apps = catalogRes.getOrNull()?.let(::parseMarketplaceApps) ?: _state.value.marketplace.apps
+            val agents = catalogRes.getOrNull()?.let(::parseMarketplaceAgents) ?: _state.value.marketplace.agents
+            val skills = catalogRes.getOrNull()?.let(::parseMarketplaceSkills) ?: _state.value.marketplace.skills
+            val connections = connRes.getOrNull()?.let(::parseMarketplaceConnections) ?: _state.value.marketplace.connections
+            val errMsg = if (catalogRes.isFailure) catalogRes.exceptionOrNull()?.message else null
+            _state.update { cur ->
+                if (marketplaceEpoch.get() != capturedEpoch) {
+                    cur.copy(marketplace = cur.marketplace.copy(loading = false))
+                } else {
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(
+                            loading = false,
+                            error = errMsg,
+                            apps = apps,
+                            agents = agents,
+                            skills = skills,
+                            connections = connections,
+                            lastSyncedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectMarketplaceApp(
+        app: MarketplaceAppItem,
+        credential: String = "",
+        endpoint: String = "",
+    ) {
+        if (!_state.value.isAuthenticated) {
+            postBanner("请先登录服务器账号")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        marketplaceEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val payload = JSONObject()
+                    .put("appId", app.appId)
+                    .put("kind", app.kind)
+                    .put("name", app.name)
+                    .put("transport", app.transport)
+                val cleanUrl = endpoint.trim().ifBlank { app.url.orEmpty() }
+                if (cleanUrl.isNotBlank()) payload.put("endpoint", cleanUrl)
+                if (credential.isNotBlank()) payload.put("credential", credential.trim())
+                hostRequestResult("telegram.server.marketplaceConnect", payload)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val connObj = resp.optJSONObject("connection") ?: resp
+                val parsed = parseMarketplaceConnectionObj(connObj, fallbackAppId = app.appId, fallbackName = app.name)
+                _state.update { cur ->
+                    val merged = cur.marketplace.connections.filterNot { it.appId == parsed.appId } + parsed
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(connections = merged),
+                        toastBanner = if (isEnglishLanguage(cur.uiLanguage)) "Connected ${app.name}" else "已连接 ${app.name}",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("连接 ${app.name} 失败：${err.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun disconnectMarketplaceApp(appId: String) {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        marketplaceEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.marketplaceDisconnect", JSONObject().put("appId", appId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(
+                            connections = cur.marketplace.connections.filterNot { it.appId == appId },
+                        ),
+                        toastBanner = if (isEnglishLanguage(cur.uiLanguage)) "Disconnected" else "已断开连接",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("断开连接失败：${err.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun probeMarketplaceApp(appId: String) {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.marketplaceProbe", JSONObject().put("appId", appId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val toolsArr = resp.optJSONArray("tools") ?: resp.optJSONArray("discoveredTools")
+                val tools = parseMarketplaceTools(toolsArr)
+                _state.update { cur ->
+                    val updated = cur.marketplace.connections.map { c ->
+                        if (c.appId == appId) c.copy(discoveredTools = tools, status = "connected", lastError = null) else c
+                    }
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(connections = updated),
+                        toastBanner = if (isEnglishLanguage(cur.uiLanguage)) {
+                            "Probe succeeded (${tools.size} tools)"
+                        } else {
+                            "探测成功（发现 ${tools.size} 个可用工具）"
+                        },
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("探测连接失败：${err.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun installMarketplaceAgent(agent: MarketplaceAgentItem, openChatAfter: Boolean = true) {
+        if (!_state.value.isAuthenticated) {
+            postBanner("请先登录服务器账号")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        marketplaceEpoch.incrementAndGet()
+        botsEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.marketplaceInstallAgent", JSONObject().put("slug", agent.slug))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val botObj = resp.optJSONObject("bot")
+                val parsedBot = botObj?.let { parseFabushiBotObj(it) }
+                _state.update { cur ->
+                    val nextBots = if (parsedBot != null) {
+                        cur.fabushiBots.filterNot { it.botUserId == parsedBot.botUserId } + parsedBot
+                    } else cur.fabushiBots
+                    cur.copy(
+                        fabushiBots = nextBots,
+                        toastBanner = if (isEnglishLanguage(cur.uiLanguage)) {
+                            "Installed agent ${agent.name}"
+                        } else {
+                            "已安装智能体 ${agent.name}"
+                        },
+                    )
+                }
+                refreshServerBots()
+                if (openChatAfter && parsedBot != null) {
+                    openBotChat(parsedBot)
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("安装智能体失败：${err.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun installMarketplaceSkill(skill: MarketplaceSkillItem, botId: Long? = null) {
+        if (!_state.value.isAuthenticated) {
+            postBanner("请先登录服务器账号")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        marketplaceEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val payload = JSONObject().put("slug", skill.slug)
+                if (botId != null && botId > 0L) payload.put("botId", botId)
+                hostRequestResult("telegram.server.marketplaceInstallSkill", payload)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(
+                            installedSkillSlugs = cur.marketplace.installedSkillSlugs + skill.slug,
+                        ),
+                        toastBanner = if (isEnglishLanguage(cur.uiLanguage)) {
+                            "Installed skill ${skill.name}"
+                        } else {
+                            "已安装技能 ${skill.name}"
+                        },
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("安装技能失败：${err.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun startMarketplaceOAuth(app: MarketplaceAppItem, openInBrowser: Boolean = true) {
+        if (!_state.value.isAuthenticated) {
+            postBanner("请先登录服务器账号")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        marketplaceOAuthPollJob?.cancel()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.marketplaceOAuthStart", JSONObject().put("connector", app.slug.ifBlank { app.appId }))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val attemptId = resp.optNonNullString("attempt_id").ifBlank { resp.optNonNullString("attemptId") }
+                val authUrl = resp.optNonNullString("authorize_url").ifBlank { resp.optNonNullString("authorizeUrl") }
+                if (attemptId.isBlank()) {
+                    postBanner("OAuth 启动返回无效凭证")
+                    return@onSuccess
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        marketplace = cur.marketplace.copy(
+                            oauthPending = MarketplaceOAuthPendingState(
+                                connector = app.name,
+                                attemptId = attemptId,
+                                authorizeUrl = authUrl,
+                                status = "pending",
+                            ),
+                        ),
+                    )
+                }
+                if (openInBrowser && isSafeInChatBrowserUrl(authUrl)) {
+                    openInChatBrowser(authUrl, app.name)
+                }
+                pollMarketplaceOAuth(attemptId, capturedGen)
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    postBanner("启动 OAuth 授权失败：${err.message ?: "服务端未配置 OAuth"}")
+                }
+            }
+        }
+    }
+
+    private fun pollMarketplaceOAuth(attemptId: String, capturedGen: Long) {
+        marketplaceOAuthPollJob?.cancel()
+        marketplaceOAuthPollJob = viewModelScope.launch {
+            for (attempt in 0 until 45) {
+                delay(2_000L)
+                if (!generationFence.isCurrent(capturedGen) || !isActive) return@launch
+                val res = withContext(Dispatchers.IO) {
+                    hostRequestResult("telegram.server.marketplaceOAuthPoll", JSONObject().put("attemptId", attemptId))
+                }
+                val body = res.getOrNull() ?: continue
+                val status = body.optNonNullString("status", "pending").lowercase()
+                if (status == "completed" || status == "connected" || status == "authorized") {
+                    _state.update { cur ->
+                        cur.copy(
+                            marketplace = cur.marketplace.copy(oauthPending = null),
+                            inChatBrowser = InChatBrowserState(),
+                            toastBanner = if (isEnglishLanguage(cur.uiLanguage)) "OAuth connection complete" else "OAuth 授权已完成",
+                        )
+                    }
+                    refreshMarketplace()
+                    return@launch
+                } else if (status == "failed" || status == "expired" || status == "cancelled") {
+                    _state.update { cur ->
+                        cur.copy(
+                            marketplace = cur.marketplace.copy(oauthPending = null),
+                            toastBanner = "OAuth 授权未完成：$status",
+                        )
+                    }
+                    return@launch
+                }
+            }
+        }
+    }
+
+    fun cancelMarketplaceOAuth() {
+        marketplaceOAuthPollJob?.cancel()
+        marketplaceOAuthPollJob = null
+        _state.update { cur -> cur.copy(marketplace = cur.marketplace.copy(oauthPending = null)) }
+    }
+
+    fun tryMarketplacePromptInChat(promptText: String) {
+        val clean = promptText.trim()
+        if (clean.isEmpty()) return
+        val targetBotChat = _state.value.chats.firstOrNull { it.isBot && !it.isArchived }
+            ?: _state.value.chats.firstOrNull { !it.isArchived }
+        if (targetBotChat != null) {
+            openChat(targetBotChat.id)
+            updateDraft(targetBotChat.id, clean)
+        } else {
+            val bot = _state.value.fabushiBots.firstOrNull()
+            if (bot != null) {
+                openBotChat(bot)
+                postBanner("已填充提示词：$clean")
+            } else {
+                postBanner("请先打开或创建一个智能体会话")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Live Usage & Credits Report (GET /api/v1/hermes/usage + /api/v1/wallet/*)
+    // ------------------------------------------------------------------------
+
+    fun setUsageRangeDays(days: Int) {
+        val bounded = when (days) {
+            14 -> 14
+            30 -> 30
+            else -> 7
+        }
+        _state.update { it.copy(usageCredits = it.usageCredits.copy(rangeDays = bounded)) }
+        refreshUsageAndCredits(bounded)
+    }
+
+    fun refreshUsageAndCredits(daysOverride: Int? = null, botId: Long? = null) {
+        if (!_state.value.isAuthenticated) return
+        val days = daysOverride ?: _state.value.usageCredits.rangeDays
+        val capturedGen = generationFence.currentGeneration
+        val capturedEpoch = usageEpoch.get()
+        _state.update { it.copy(usageCredits = it.usageCredits.copy(loading = true, error = null, rangeDays = days)) }
+        viewModelScope.launch {
+            val (usageRes, balRes, txRes) = withContext(Dispatchers.IO) {
+                val uParams = JSONObject().put("days", days)
+                if (botId != null && botId > 0L) uParams.put("botId", botId)
+                val u = hostRequestResult("telegram.server.hermesUsage", uParams)
+                val b = hostRequestResult("telegram.server.walletBalance")
+                val t = hostRequestResult("telegram.server.walletTransactions", JSONObject().put("limit", 25))
+                Triple(u, b, t)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val authErr = listOf(usageRes, balRes, txRes).firstNotNullOfOrNull { r ->
+                r.exceptionOrNull()?.takeIf { isUnauthorizedError(it) }
+            }
+            if (authErr != null) {
+                handleUnauthorizedSession(authErr.message ?: "HTTP 401", capturedGen)
+                return@launch
+            }
+            val usageObj = usageRes.getOrNull()
+            val balObj = balRes.getOrNull()
+            val txObj = txRes.getOrNull()
+
+            val totalsObj = usageObj?.optJSONObject("totals") ?: usageObj
+            val totals = UsageTotals(
+                processedTokens = totalsObj?.optLong("processed_tokens", totalsObj.optLong("total_tokens", 0L)) ?: 0L,
+                uncachedInput = totalsObj?.optLong("uncached_input", totalsObj.optLong("input_tokens", 0L)) ?: 0L,
+                cachedInput = totalsObj?.optLong("cached_input", 0L) ?: 0L,
+                cacheCreation = totalsObj?.optLong("cache_creation", 0L) ?: 0L,
+                output = totalsObj?.optLong("output", totalsObj.optLong("output_tokens", 0L)) ?: 0L,
+                estimatedCostUsd = totalsObj?.optDouble("estimated_cost_usd", totalsObj.optDouble("cost_usd", 0.0))
+                    ?.takeIf { !it.isNaN() } ?: 0.0,
+                sessions = totalsObj?.optInt("sessions", 0) ?: 0,
+                userMessages = totalsObj?.optInt("user_messages", 0) ?: 0,
+                assistantMessages = totalsObj?.optInt("assistant_messages", 0) ?: 0,
+            )
+            val daily = parseUsageDaily(usageObj?.optJSONArray("daily"))
+            val providers = parseUsageProviders(usageObj?.optJSONArray("providers") ?: usageObj?.optJSONArray("by_provider"))
+            val starsBal = balObj?.optLong("stars_balance", balObj.optLong("stars", 0L)) ?: _state.value.usageCredits.starsBalance
+            val creditsBal = balObj?.optDouble("credits_balance", balObj.optDouble("credits", 0.0))
+                ?.takeIf { !it.isNaN() } ?: _state.value.usageCredits.creditsBalance
+            val currency = balObj?.optNonNullString("currency", "USD")?.ifBlank { "USD" } ?: "USD"
+            val txs = parseWalletTransactions(txObj?.optJSONArray("transactions") ?: txObj?.optJSONArray("items"))
+
+            _state.update { cur ->
+                if (usageEpoch.get() != capturedEpoch) {
+                    cur.copy(usageCredits = cur.usageCredits.copy(loading = false))
+                } else {
+                    cur.copy(
+                        usageCredits = cur.usageCredits.copy(
+                            loading = false,
+                            error = usageRes.exceptionOrNull()?.message,
+                            rangeDays = days,
+                            totals = totals,
+                            daily = daily,
+                            providers = providers,
+                            starsBalance = starsBal,
+                            creditsBalance = creditsBal,
+                            currency = currency,
+                            transactions = txs,
+                            lastUpdatedMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Live Routines (Cron), Pending Approvals & Background Tasks
+    // ------------------------------------------------------------------------
+
+    fun refreshRoutinesAndTasks() {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        val capturedEpoch = routinesEpoch.get()
+        _state.update { it.copy(routinesTasks = it.routinesTasks.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val (cronRes, appRes, tasksRes) = withContext(Dispatchers.IO) {
+                Triple(
+                    hostRequestResult("telegram.server.hermesCronList"),
+                    hostRequestResult("telegram.server.hermesApprovalsList"),
+                    hostRequestResult("telegram.server.tasksList"),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val authErr = listOf(cronRes, appRes, tasksRes).firstNotNullOfOrNull { r ->
+                r.exceptionOrNull()?.takeIf { isUnauthorizedError(it) }
+            }
+            if (authErr != null) {
+                handleUnauthorizedSession(authErr.message ?: "HTTP 401", capturedGen)
+                return@launch
+            }
+            val routines = cronRes.getOrNull()?.let(::parseServerRoutines) ?: _state.value.routinesTasks.routines
+            val approvals = appRes.getOrNull()?.let(::parseServerApprovals) ?: _state.value.routinesTasks.approvals
+            val serverTasks = tasksRes.getOrNull()?.let(::parseServerBackgroundTasks) ?: _state.value.routinesTasks.serverTasks
+            _state.update { cur ->
+                if (routinesEpoch.get() != capturedEpoch) {
+                    cur.copy(routinesTasks = cur.routinesTasks.copy(loading = false))
+                } else {
+                    val localNonServer = cur.backgroundTasks.filterNot { it.kind == BackgroundTaskKind.SERVER_TASK }
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(
+                            loading = false,
+                            error = cronRes.exceptionOrNull()?.message,
+                            routines = routines,
+                            approvals = approvals,
+                            serverTasks = serverTasks,
+                        ),
+                        backgroundTasks = localNonServer + serverTasks,
+                    )
+                }
+            }
+        }
+    }
+
+    fun createRoutineCron(name: String, schedule: String, prompt: String, botId: Long? = null) {
+        val cleanName = name.trim()
+        val cleanPrompt = prompt.trim()
+        val cleanSched = schedule.trim().ifBlank { "0 9 * * *" }
+        if (cleanName.isEmpty() || cleanPrompt.isEmpty()) {
+            postBanner("请填写定时任务名称与执行提示词")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val payload = JSONObject()
+                    .put("name", cleanName)
+                    .put("schedule", cleanSched)
+                    .put("prompt", cleanPrompt)
+                    .put("enabled", true)
+                if (botId != null && botId > 0L) payload.put("botId", botId)
+                hostRequestResult("telegram.server.hermesCronCreate", payload)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val obj = resp.optJSONObject("job") ?: resp
+                val item = RoutineCronItem(
+                    id = obj.optNonNullString("id").ifBlank { obj.optNonNullString("job_id", "cron-${UUID.randomUUID().toString().take(6)}") },
+                    name = obj.optNonNullString("name", cleanName).ifBlank { cleanName },
+                    schedule = obj.optNonNullString("schedule", cleanSched).ifBlank { cleanSched },
+                    prompt = obj.optNonNullString("prompt", cleanPrompt).ifBlank { cleanPrompt },
+                    enabled = obj.optBoolean("enabled", true),
+                    lastRunStatus = obj.optNonNullString("last_run_status"),
+                    botId = botId,
+                )
+                _state.update { cur ->
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(
+                            routines = listOf(item) + cur.routinesTasks.routines.filterNot { it.id == item.id },
+                        ),
+                        toastBanner = "已创建定时任务：$cleanName",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("创建定时任务失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun toggleRoutineCron(id: String, enabled: Boolean) {
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        _state.update { cur ->
+            cur.copy(
+                routinesTasks = cur.routinesTasks.copy(
+                    routines = cur.routinesTasks.routines.map { if (it.id == id) it.copy(enabled = enabled) else it },
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.hermesCronPatch", JSONObject().put("id", id).put("enabled", enabled))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else {
+                    _state.update { cur ->
+                        cur.copy(
+                            routinesTasks = cur.routinesTasks.copy(
+                                routines = cur.routinesTasks.routines.map { if (it.id == id) it.copy(enabled = !enabled) else it },
+                            ),
+                            toastBanner = "更新定时任务状态失败：${err.message ?: "网络异常"}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun deleteRoutineCron(id: String) {
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        val prev = _state.value.routinesTasks.routines
+        _state.update { cur ->
+            cur.copy(routinesTasks = cur.routinesTasks.copy(routines = cur.routinesTasks.routines.filterNot { it.id == id }))
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.hermesCronDelete", JSONObject().put("id", id))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else _state.update { cur ->
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(routines = prev),
+                        toastBanner = "删除定时任务失败：${err.message ?: "网络异常"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun runRoutineCronNow(id: String) {
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.hermesCronRun", JSONObject().put("id", id))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(
+                            routines = cur.routinesTasks.routines.map {
+                                if (it.id == id) it.copy(lastRunStatus = "已触发 · ${nowTimeLabel()}") else it
+                            },
+                        ),
+                        toastBanner = "已立即触发定时任务执行",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("触发定时任务失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun decideServerApproval(id: String, approved: Boolean) {
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        val nextStatus = if (approved) "approved" else "denied"
+        _state.update { cur ->
+            cur.copy(
+                routinesTasks = cur.routinesTasks.copy(
+                    approvals = cur.routinesTasks.approvals.map {
+                        if (it.id == id) it.copy(status = nextStatus) else it
+                    },
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.hermesApprovalDecide",
+                    JSONObject()
+                        .put("id", id)
+                        .put("approved", approved)
+                        .put("decision", if (approved) "approve" else "deny"),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess {
+                postBanner(if (approved) "已批准高风险执行请求" else "已拒绝高风险执行请求")
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("提交审批结果失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun createServerBackgroundTask(title: String, prompt: String = title, targetNodeId: String? = null) {
+        val clean = title.trim()
+        if (clean.isEmpty()) return
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val payload = JSONObject().put("title", clean).put("prompt", prompt.trim().ifBlank { clean })
+                if (!targetNodeId.isNullOrBlank()) payload.put("targetNodeId", targetNodeId)
+                hostRequestResult("telegram.server.tasksCreate", payload)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess { resp ->
+                val obj = resp.optJSONObject("task") ?: resp
+                val task = BackgroundTaskItem(
+                    id = obj.optNonNullString("id").ifBlank { obj.optNonNullString("task_id", "task-${UUID.randomUUID().toString().take(6)}") },
+                    title = obj.optNonNullString("title", clean).ifBlank { clean },
+                    kind = BackgroundTaskKind.SERVER_TASK,
+                    status = BackgroundTaskStatus.RUNNING,
+                    detail = obj.optNonNullString("status", "running"),
+                )
+                _state.update { cur ->
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(serverTasks = listOf(task) + cur.routinesTasks.serverTasks),
+                        backgroundTasks = listOf(task) + cur.backgroundTasks.filterNot { it.id == task.id },
+                        toastBanner = "已派发后台任务：$clean",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("派发后台任务失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun approveServerBackgroundTask(taskId: String, approved: Boolean = true) {
+        val capturedGen = generationFence.currentGeneration
+        routinesEpoch.incrementAndGet()
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.tasksApprove", JSONObject().put("taskId", taskId).put("approved", approved))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onSuccess {
+                _state.update { cur ->
+                    val nextStatus = if (approved) BackgroundTaskStatus.RUNNING else BackgroundTaskStatus.FAILED
+                    cur.copy(
+                        routinesTasks = cur.routinesTasks.copy(
+                            serverTasks = cur.routinesTasks.serverTasks.map {
+                                if (it.id == taskId) it.copy(status = nextStatus) else it
+                            },
+                        ),
+                        backgroundTasks = cur.backgroundTasks.map {
+                            if (it.id == taskId) it.copy(status = nextStatus) else it
+                        },
+                        toastBanner = if (approved) "已批准后台任务继续执行" else "已中止后台任务",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("审批后台任务失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Context Utilization & Compaction Engine (Desktop v2.1.17 + OpenBot)
+    // ------------------------------------------------------------------------
+
+    fun resolveContextUsageForChat(chatId: String): ContextUsageState {
+        val snap = _state.value
+        val chat = snap.chats.firstOrNull { it.id == chatId }
+            ?: return snap.contextUsageByChat[chatId] ?: ContextUsageState(chatId = chatId)
+        val bot = snap.fabushiBots.firstOrNull {
+            (chat.peerUserId != null && it.botUserId == chat.peerUserId) ||
+                matchesBotUsername(chat.username, it.username)
+        }
+        val messages = snap.messagesByChat[chatId].orEmpty()
+        val connectedTools = snap.marketplace.connections.sumOf { it.discoveredTools.size }
+        return ContextUsageEngine.computeForBotChat(
+            chat = chat,
+            messages = messages,
+            bot = bot,
+            connectedToolsCount = connectedTools,
+            existing = snap.contextUsageByChat[chatId],
+        )
+    }
+
+    fun openContextUsageSheet(chatId: String) {
+        val computed = resolveContextUsageForChat(chatId)
+        _state.update { cur ->
+            cur.copy(
+                contextUsageByChat = cur.contextUsageByChat + (chatId to computed),
+                activeContextSheetChatId = chatId,
+            )
+        }
+    }
+
+    fun closeContextUsageSheet() {
+        _state.update { it.copy(activeContextSheetChatId = null) }
+    }
+
+    fun compactChatContext(chatId: String, reason: ContextCompactionReason = ContextCompactionReason.MANUAL) {
+        val before = resolveContextUsageForChat(chatId)
+        if (before.compacting) return
+        val compactionId = "cmp-${UUID.randomUUID().toString().take(8)}"
+        val startedMs = System.currentTimeMillis()
+        val runningState = before.copy(
+            compacting = true,
+            compactionId = compactionId,
+            compactionStartedAtMs = startedMs,
+            compactionFinishedAtMs = null,
+            compactionStatus = ContextCompactionStatus.RUNNING,
+            compactionReason = reason,
+            manualError = null,
+        )
+        _state.update { cur ->
+            cur.copy(
+                contextUsageByChat = cur.contextUsageByChat + (chatId to runningState),
+                activeContextSheetChatId = null,
+            )
+        }
+        viewModelScope.launch {
+            // Send `/compact` to server bot when authenticated, then finalize deterministic marker & token drop
+            val numericChatId = chatId.toLongOrNull()
+            if (_state.value.isAuthenticated && numericChatId != null) {
+                withContext(Dispatchers.IO) {
+                    hostRequestResult(
+                        "telegram.server.sendMessage",
+                        JSONObject()
+                            .put("chatId", numericChatId)
+                            .put("text", "/compact")
+                            .put("silent", true),
+                    )
+                }
+            }
+            delay(450L)
+            val finishedMs = System.currentTimeMillis()
+            val targetAfterTokens = (before.usedTokens * 0.24).toLong().coerceAtLeast(850L).coerceAtMost(before.usedTokens)
+            val marker = ContextCompactionMarkerModel(
+                compactionId = compactionId,
+                status = ContextCompactionStatus.COMPLETED,
+                beforeTokens = before.usedTokens,
+                afterTokens = targetAfterTokens,
+                reason = reason,
+            )
+            val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+            val markerMsg = TelegramMessageItem(
+                id = "cmp-msg-$compactionId",
+                conversationId = chatId,
+                senderId = "system",
+                senderName = if (isZh) "上下文引擎" else "Context",
+                text = marker.summaryText(isZh),
+                contentType = "context_compaction",
+                outgoing = false,
+                time = nowTimeLabel(finishedMs),
+                timestampMs = finishedMs,
+                deliveryState = "sent",
+                contextCompaction = marker,
+            )
+            appendMessageToChat(chatId, markerMsg, clearDraft = false)
+            _state.update { cur ->
+                val refreshed = resolveContextUsageForChat(chatId).copy(
+                    compacting = false,
+                    compactionId = compactionId,
+                    compactionStartedAtMs = startedMs,
+                    compactionFinishedAtMs = finishedMs,
+                    compactionStatus = ContextCompactionStatus.COMPLETED,
+                    compactionReason = reason,
+                    lastCompactionBeforeTokens = before.usedTokens,
+                    lastCompactionAfterTokens = targetAfterTokens,
+                    usedTokens = targetAfterTokens,
+                )
+                cur.copy(
+                    contextUsageByChat = cur.contextUsageByChat + (chatId to refreshed),
+                    toastBanner = marker.summaryText(isZh),
+                )
+            }
+        }
+    }
+
+    fun startNewBotChatSession(chatId: String) {
+        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        _state.update { cur ->
+            cur.copy(
+                activeContextSheetChatId = null,
+                planCardByChat = cur.planCardByChat - chatId,
+                queuedMessagesByChat = cur.queuedMessagesByChat - chatId,
+                contextUsageByChat = cur.contextUsageByChat - chatId,
+            )
+        }
+        sendComposerMessage(chatId, "/new")
+        postBanner(if (isZh) "已开启全新上下文对话 (/new)" else "Started a fresh context session (/new)")
+    }
+
+    // ------------------------------------------------------------------------
+    // Staged Progress: ChatPlan Card & Turn Trace Waterfall (Desktop v2.1.9)
+    // ------------------------------------------------------------------------
+
+    fun upsertChatPlan(chatId: String, plan: ChatPlanCardModel) {
+        _state.update { cur ->
+            val autoCollapse = cur.themeSettings.chatDetails.collapseCompletedPlans &&
+                plan.steps.isNotEmpty() &&
+                plan.steps.all { it.status == ChatPlanStepStatus.COMPLETED }
+            cur.copy(
+                planCardByChat = cur.planCardByChat + (chatId to plan.copy(collapsed = plan.collapsed || autoCollapse)),
+            )
+        }
+    }
+
+    fun toggleChatPlanCollapsed(chatId: String) {
+        _state.update { cur ->
+            val existing = cur.planCardByChat[chatId] ?: return@update cur
+            cur.copy(planCardByChat = cur.planCardByChat + (chatId to existing.copy(collapsed = !existing.collapsed)))
+        }
+    }
+
+    fun openTurnTraceSheet(message: TelegramMessageItem) {
+        val trace = message.turnTrace ?: buildDerivedTraceForMessage(message)
+        _state.update { it.copy(activeTraceModal = trace) }
+    }
+
+    fun closeTurnTraceSheet() {
+        _state.update { it.copy(activeTraceModal = null) }
+    }
+
+    fun updateTraceSearchQuery(query: String) {
+        _state.update { cur ->
+            val active = cur.activeTraceModal ?: return@update cur
+            cur.copy(activeTraceModal = active.copy(searchQuery = query))
+        }
+    }
+
+    fun toggleTraceRootCollapsed() {
+        _state.update { cur ->
+            val active = cur.activeTraceModal ?: return@update cur
+            cur.copy(activeTraceModal = active.copy(rootCollapsed = !active.rootCollapsed))
+        }
+    }
+
+    fun cycleTraceReplaySpeed() {
+        _state.update { cur ->
+            val active = cur.activeTraceModal ?: return@update cur
+            cur.copy(activeTraceModal = active.cycleReplaySpeed())
+        }
+    }
+
+    private fun buildDerivedTraceForMessage(message: TelegramMessageItem): TurnTraceWaterfallModel {
+        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        var cursorMs = 0L
+        val steps = mutableListOf<TurnStepItem>()
+        val spans = mutableListOf<TraceSpanItem>()
+        val tokensEst = ContextUsageEngine.estimateTextTokens(message.text)
+
+        if (message.mikaStepLogs.isNotEmpty()) {
+            message.mikaStepLogs.forEachIndexed { idx, log ->
+                val dur = 900L + (idx * 350L)
+                val failed = log.contains("error", ignoreCase = true) || log.contains("失败")
+                steps += TurnStepItem(
+                    id = "step-${message.id}-$idx",
+                    kind = if (idx == 0) TurnStepKind.THINKING else TurnStepKind.PROGRESS,
+                    label = log.take(80),
+                    detail = log,
+                    failed = failed,
+                    stderr = if (failed) log else null,
+                    durationMs = dur,
+                )
+                spans += TraceSpanItem(
+                    id = "span-${message.id}-$idx",
+                    depth = if (idx == 0) 0 else 1,
+                    kind = if (idx == 0) TraceSpanKind.MODEL else TraceSpanKind.TOOL,
+                    label = log.take(44),
+                    detail = log,
+                    startMs = cursorMs,
+                    endMs = cursorMs + dur,
+                    failed = failed,
+                    tokens = if (idx == 0) tokensEst else null,
+                )
+                cursorMs += dur
+            }
+        } else {
+            val dur = (450L + tokensEst * 8L).coerceIn(450L, 18_000L)
+            steps += TurnStepItem(
+                id = "step-${message.id}-reply",
+                kind = TurnStepKind.THINKING,
+                label = if (isZh) "生成回复" else "Generated response",
+                detail = message.text.take(120),
+                durationMs = dur,
+            )
+            spans += TraceSpanItem(
+                id = "span-${message.id}-model",
+                depth = 0,
+                kind = TraceSpanKind.MODEL,
+                label = message.senderName.ifBlank { if (isZh) "模型推理" else "Model turn" },
+                startMs = 0L,
+                endMs = dur,
+                tokens = tokensEst,
+            )
+        }
+        return TurnTraceWaterfallModel(
+            messageId = message.id,
+            title = if (isZh) "执行追踪" else "Trace",
+            agentName = message.senderName,
+            steps = steps,
+            spans = spans,
+            totalTokens = tokensEst,
+            llmCalls = spans.count { it.kind == TraceSpanKind.MODEL }.coerceAtLeast(1),
+            toolCalls = spans.count { it.kind == TraceSpanKind.TOOL },
+            errorCount = spans.count { it.failed },
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Steerable FIFO Queue & Stop Generation (Desktop v2.0.24 / OpenBot)
+    // ------------------------------------------------------------------------
+
+    fun isBotChatBusy(chatId: String): Boolean {
+        val chat = _state.value.chats.firstOrNull { it.id == chatId } ?: return false
+        if (!chat.isBot) return false
+        val exec = chat.botExecutionState.trim().lowercase()
+        return exec.isNotEmpty() && exec !in setOf("idle", "sleeping", "active_sleep", "waiting", "watching")
+    }
+
+    fun enqueueOrSendMessage(
+        conversationId: String,
+        rawText: String,
+        silent: Boolean = false,
+        scheduledAtMs: Long? = null,
+    ) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return
+        if (scheduledAtMs == null && isBotChatBusy(conversationId) && _state.value.editTarget == null) {
+            enqueueBotMessage(conversationId, trimmed)
+            updateDraft(conversationId, "")
+        } else {
+            sendComposerMessage(conversationId, trimmed, silent = silent, scheduledAtMs = scheduledAtMs)
+        }
+    }
+
+    fun enqueueBotMessage(chatId: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val item = QueuedMessageItem(
+            id = "q-${UUID.randomUUID().toString().take(8)}",
+            chatId = chatId,
+            text = clean,
+        )
+        _state.update { cur ->
+            val next = cur.queuedMessagesByChat[chatId].orEmpty() + item
+            cur.copy(
+                queuedMessagesByChat = cur.queuedMessagesByChat + (chatId to next),
+                toastBanner = if (isEnglishLanguage(cur.uiLanguage)) {
+                    "Queued (${next.size} pending)"
+                } else {
+                    "已加入发送队列（共 ${next.size} 条待发送）"
+                },
+            )
+        }
+    }
+
+    fun steerQueuedMessage(chatId: String, queuedId: String) {
+        val list = _state.value.queuedMessagesByChat[chatId].orEmpty()
+        val item = list.firstOrNull { it.id == queuedId } ?: return
+        _state.update { cur ->
+            val remaining = cur.queuedMessagesByChat[chatId].orEmpty().filterNot { it.id == queuedId }
+            val nextMap = if (remaining.isEmpty()) cur.queuedMessagesByChat - chatId else cur.queuedMessagesByChat + (chatId to remaining)
+            cur.copy(queuedMessagesByChat = nextMap)
+        }
+        sendComposerMessage(chatId, item.text)
+    }
+
+    fun moveQueuedMessage(chatId: String, queuedId: String, moveUp: Boolean) {
+        _state.update { cur ->
+            val list = cur.queuedMessagesByChat[chatId].orEmpty().toMutableList()
+            val idx = list.indexOfFirst { it.id == queuedId }
+            if (idx < 0) return@update cur
+            val targetIdx = if (moveUp) idx - 1 else idx + 1
+            if (targetIdx !in list.indices) return@update cur
+            val item = list.removeAt(idx)
+            list.add(targetIdx, item)
+            cur.copy(queuedMessagesByChat = cur.queuedMessagesByChat + (chatId to list))
+        }
+    }
+
+    fun editQueuedMessage(chatId: String, queuedId: String, newText: String) {
+        val clean = newText.trim()
+        if (clean.isEmpty()) return
+        _state.update { cur ->
+            val updated = cur.queuedMessagesByChat[chatId].orEmpty().map {
+                if (it.id == queuedId) it.copy(text = clean) else it
+            }
+            cur.copy(queuedMessagesByChat = cur.queuedMessagesByChat + (chatId to updated))
+        }
+    }
+
+    fun deleteQueuedMessage(chatId: String, queuedId: String) {
+        _state.update { cur ->
+            val remaining = cur.queuedMessagesByChat[chatId].orEmpty().filterNot { it.id == queuedId }
+            val nextMap = if (remaining.isEmpty()) cur.queuedMessagesByChat - chatId else cur.queuedMessagesByChat + (chatId to remaining)
+            cur.copy(queuedMessagesByChat = nextMap)
+        }
+    }
+
+    fun stopBotGeneration(chatId: String) {
+        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        _state.update { cur ->
+            val updatedChats = cur.chats.map { c ->
+                if (c.id == chatId) c.copy(botExecutionState = "idle", botActivityDetail = null, typingLabel = null) else c
+            }
+            val updatedPlans = cur.planCardByChat[chatId]?.let { plan ->
+                cur.planCardByChat + (chatId to plan.copy(stopped = true))
+            } ?: cur.planCardByChat
+            cur.copy(
+                chats = updatedChats,
+                planCardByChat = updatedPlans,
+                toastBanner = if (isZh) "已请求停止生成" else "Requested generation stop",
+            )
+        }
+        val numericChatId = chatId.toLongOrNull()
+        if (_state.value.isAuthenticated && numericChatId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.sendMessage",
+                    JSONObject()
+                        .put("chatId", numericChatId)
+                        .put("text", "/stop")
+                        .put("silent", true),
+                )
+            }
+        }
+        mikaBridge?.let {
+            runCatching { it.stopActiveTask() }
+        }
+    }
+
+    private fun drainNextQueuedMessageIfIdle(chatId: String) {
+        val next = _state.value.queuedMessagesByChat[chatId]?.firstOrNull() ?: return
+        steerQueuedMessage(chatId, next.id)
+    }
+
+    // ------------------------------------------------------------------------
+    // Antigravity-Style Background Tasks & Active Sleep (Desktop v2.1.18)
+    // ------------------------------------------------------------------------
+
+    fun wakeBackgroundTask(taskId: String) {
+        val task = _state.value.backgroundTasks.firstOrNull { it.id == taskId } ?: return
+        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        _state.update { cur ->
+            cur.copy(
+                backgroundTasks = cur.backgroundTasks.map {
+                    if (it.id == taskId) it.copy(status = BackgroundTaskStatus.RUNNING, detail = if (isZh) "已提前唤醒" else "Woken up") else it
+                },
+                toastBanner = if (isZh) "已唤醒后台任务：${task.title}" else "Woke background task: ${task.title}",
+            )
+        }
+        val cid = task.chatId
+        if (!cid.isNullOrBlank()) {
+            sendComposerMessage(cid, if (isZh) "请立即汇报当前进度" else "Wake up and report progress", silent = true)
+        }
+    }
+
+    fun stopBackgroundTask(taskId: String) {
+        val task = _state.value.backgroundTasks.firstOrNull { it.id == taskId } ?: return
+        if (task.kind == BackgroundTaskKind.MIKA_PHONE) {
+            mikaBridge?.let { runCatching { it.stopActiveTask() } }
+        }
+        if (task.kind == BackgroundTaskKind.SERVER_TASK) {
+            approveServerBackgroundTask(taskId, approved = false)
+        }
+        _state.update { cur ->
+            cur.copy(
+                backgroundTasks = cur.backgroundTasks.filterNot { it.id == taskId },
+                toastBanner = if (isEnglishLanguage(cur.uiLanguage)) "Stopped ${task.title}" else "已停止后台任务：${task.title}",
+            )
+        }
+    }
+
+    private fun syncActiveSleepBackgroundTask(chatId: String, title: String, execState: String, detail: String?) {
+        val taskId = "sleep-$chatId"
+        val lower = execState.trim().lowercase()
+        _state.update { cur ->
+            if (lower in setOf("sleeping", "active_sleep", "waiting", "watching")) {
+                val status = if (lower in setOf("sleeping", "active_sleep")) {
+                    BackgroundTaskStatus.SLEEPING
+                } else {
+                    BackgroundTaskStatus.WAITING
+                }
+                val item = BackgroundTaskItem(
+                    id = taskId,
+                    chatId = chatId,
+                    title = title,
+                    kind = BackgroundTaskKind.ACTIVE_SLEEP_WATCH,
+                    status = status,
+                    detail = detail.orEmpty(),
+                )
+                cur.copy(backgroundTasks = cur.backgroundTasks.filterNot { it.id == taskId } + item)
+            } else {
+                cur.copy(backgroundTasks = cur.backgroundTasks.filterNot { it.id == taskId })
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Interactive ask_ui Card Resolution (OpenBot / Desktop OB-F15)
+    // ------------------------------------------------------------------------
+
+    fun resolveAskUiBlock(conversationId: String, messageId: String, option: AskUiOption) {
+        updateMessageInChat(conversationId, messageId) { msg ->
+            val block = msg.askUiBlock ?: return@updateMessageInChat msg
+            msg.copy(askUiBlock = block.copy(resolvedSelection = option.label))
+        }
+        sendComposerMessage(conversationId, option.label)
+    }
+
+    // ------------------------------------------------------------------------
+    // Parsers for Desktop v2.1.18 Live Server Payloads
+    // ------------------------------------------------------------------------
+
+    private fun parseMarketplaceApps(resp: JSONObject): List<MarketplaceAppItem> {
+        val arr = resp.optJSONArray("apps") ?: resp.optJSONArray("connectors") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val appId = o.optNonNullString("app_id").ifBlank { o.optNonNullString("appId").ifBlank { o.optNonNullString("id") } }
+                if (appId.isBlank()) continue
+                val promptsArr = o.optJSONArray("prompts")
+                val prompts = buildList {
+                    if (promptsArr != null) {
+                        for (j in 0 until promptsArr.length()) {
+                            val p = promptsArr.optJSONObject(j)
+                            if (p != null) {
+                                val text = p.optNonNullString("text").ifBlank { p.optNonNullString("prompt") }
+                                if (text.isNotBlank()) {
+                                    add(
+                                        MarketplacePromptItem(
+                                            id = p.optNonNullString("id", "p-$j"),
+                                            text = text,
+                                            zhText = p.optNullableString("zh_text") ?: p.optNullableString("zhText"),
+                                        ),
+                                    )
+                                }
+                            } else {
+                                val raw = promptsArr.optString(j).orEmpty().trim()
+                                if (raw.isNotBlank()) add(MarketplacePromptItem("p-$j", raw))
+                            }
+                        }
+                    }
+                }
+                add(
+                    MarketplaceAppItem(
+                        appId = appId,
+                        slug = o.optNonNullString("slug", appId.substringAfter(':')),
+                        kind = o.optNonNullString("kind", "connector"),
+                        name = o.optNonNullString("name", appId),
+                        tagline = o.optNonNullString("tagline"),
+                        zhTagline = o.optNullableString("zh_tagline") ?: o.optNullableString("zhTagline"),
+                        description = o.optNonNullString("description"),
+                        zhDescription = o.optNullableString("zh_description") ?: o.optNullableString("zhDescription"),
+                        category = o.optNonNullString("category", "General"),
+                        creatorName = o.optNonNullString("creator_name", o.optNonNullString("creatorName", "Fabushi")),
+                        version = o.optNonNullString("version", "1.0.0"),
+                        brandHex = o.optNonNullString("brand_hex", o.optNonNullString("brandHex", "#126FD4")),
+                        transport = o.optNonNullString("transport", "http"),
+                        url = o.optNullableString("url") ?: o.optNullableString("endpoint"),
+                        authKind = o.optNonNullString("auth_kind", o.optNonNullString("authKind", "open")),
+                        authLabel = o.optNullableString("auth_label") ?: o.optNullableString("authLabel"),
+                        authNote = o.optNullableString("auth_note") ?: o.optNullableString("authNote"),
+                        verified = o.optBoolean("verified", false),
+                        installCount = o.optLong("install_count", o.optLong("installCount", 0L)),
+                        prompts = prompts,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseMarketplaceAgents(resp: JSONObject): List<MarketplaceAgentItem> {
+        val arr = resp.optJSONArray("agents") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val slug = o.optNonNullString("slug").ifBlank { o.optNonNullString("id") }
+                if (slug.isBlank()) continue
+                val skillsArr = o.optJSONArray("skills")
+                val skills = buildList {
+                    if (skillsArr != null) {
+                        for (j in 0 until skillsArr.length()) {
+                            val s = skillsArr.optString(j).orEmpty().trim()
+                            if (s.isNotBlank()) add(s)
+                        }
+                    }
+                }
+                add(
+                    MarketplaceAgentItem(
+                        slug = slug,
+                        name = o.optNonNullString("name", slug),
+                        title = o.optNonNullString("title"),
+                        description = o.optNonNullString("description"),
+                        category = o.optNonNullString("category", "General"),
+                        creatorName = o.optNonNullString("creator_name", o.optNonNullString("creatorName", "Fabushi")),
+                        avatarHue = o.optInt("avatar_hue", o.optInt("avatarHue", 210)),
+                        skills = skills,
+                        verified = o.optBoolean("verified", false),
+                        featured = o.optBoolean("featured", false),
+                        installCount = o.optLong("install_count", o.optLong("installCount", 0L)),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseMarketplaceSkills(resp: JSONObject): List<MarketplaceSkillItem> {
+        val arr = resp.optJSONArray("skills") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val slug = o.optNonNullString("slug").ifBlank { o.optNonNullString("id") }
+                if (slug.isBlank()) continue
+                add(
+                    MarketplaceSkillItem(
+                        slug = slug,
+                        name = o.optNonNullString("name", slug),
+                        description = o.optNonNullString("description"),
+                        category = o.optNonNullString("category", "General"),
+                        creatorName = o.optNonNullString("creator_name", o.optNonNullString("creatorName", "Fabushi")),
+                        source = o.optNonNullString("source", "official"),
+                        verified = o.optBoolean("verified", false),
+                        featured = o.optBoolean("featured", false),
+                        installCount = o.optLong("install_count", o.optLong("installCount", 0L)),
+                        skillMd = o.optNonNullString("skill_md", o.optNonNullString("skillMd")),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseMarketplaceConnections(resp: JSONObject): List<MarketplaceConnectionItem> {
+        val arr = resp.optJSONArray("connections") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val item = parseMarketplaceConnectionObj(o)
+                if (item.appId.isNotBlank()) add(item)
+            }
+        }
+    }
+
+    private fun parseMarketplaceConnectionObj(
+        o: JSONObject,
+        fallbackAppId: String = "",
+        fallbackName: String = "",
+    ): MarketplaceConnectionItem {
+        val appId = o.optNonNullString("app_id").ifBlank { o.optNonNullString("appId", fallbackAppId) }
+        val tools = parseMarketplaceTools(o.optJSONArray("discovered_tools") ?: o.optJSONArray("discoveredTools") ?: o.optJSONArray("tools"))
+        return MarketplaceConnectionItem(
+            appId = appId,
+            kind = o.optNonNullString("kind", "connector"),
+            name = o.optNonNullString("name", fallbackName).ifBlank { appId },
+            status = o.optNonNullString("status", "connected"),
+            accountLabel = o.optNullableString("account_label") ?: o.optNullableString("accountLabel"),
+            endpoint = o.optNullableString("endpoint") ?: o.optNullableString("url"),
+            transport = o.optNonNullString("transport", "http"),
+            discoveredTools = tools,
+            lastError = o.optNullableString("last_error") ?: o.optNullableString("lastError"),
+        )
+    }
+
+    private fun parseMarketplaceTools(arr: JSONArray?): List<MarketplaceToolSchema> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i)
+                if (o != null) {
+                    val n = o.optNonNullString("name")
+                    if (n.isNotBlank()) add(MarketplaceToolSchema(n, o.optNonNullString("description")))
+                } else {
+                    val n = arr.optString(i).orEmpty().trim()
+                    if (n.isNotBlank()) add(MarketplaceToolSchema(n))
+                }
+            }
+        }
+    }
+
+    private fun parseFabushiBotObj(o: JSONObject): FabushiBotItem? {
+        val id = o.optLong("bot_user_id", o.optLong("id", 0L))
+        if (id <= 0L) return null
+        val username = o.optNonNullString("username").trimStart('@')
+        val name = o.optNonNullString("display_name", o.optNonNullString("name", username.ifBlank { "Bot #$id" }))
+        return FabushiBotItem(
+            botUserId = id,
+            agentId = o.optNonNullString("agent_id", o.optNonNullString("persona_id")),
+            username = username,
+            displayName = name,
+            description = o.optNonNullString("description"),
+            title = o.optNonNullString("title", name),
+            executionState = o.optNonNullString("execution_state", "idle"),
+            avatarShape = o.optNonNullString("avatar_shape", "circle"),
+            avatarColor = o.optNonNullString("avatar_color", o.optNonNullString("avatar_hue", "#007AFF")),
+            preferredModel = o.optNonNullString("preferred_model", "default"),
+            thinkingLevel = o.optNonNullString("thinking_level"),
+            approvalMode = o.optNonNullString("approval_mode", "ask"),
+            toolsetPreset = o.optNonNullString("toolset_preset"),
+            companionChatId = o.optLong("companion_chat_id").takeIf { it > 0L },
+            boundNodeId = o.optNonNullString("bound_node_id").ifBlank { null },
+            memoryEntriesCount = o.optInt("memory_entries_count", 0),
+            skillsCount = o.optInt("skills_count", 0),
+        )
+    }
+
+    private fun parseUsageDaily(arr: JSONArray?): List<UsageDailyPoint> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val date = o.optNonNullString("date", o.optNonNullString("day"))
+                if (date.isBlank()) continue
+                add(
+                    UsageDailyPoint(
+                        date = date,
+                        processedTokens = o.optLong("processed_tokens", o.optLong("tokens", 0L)),
+                        cachedInput = o.optLong("cached_input", 0L),
+                        estimatedCostUsd = o.optDouble("estimated_cost_usd", o.optDouble("cost_usd", 0.0))
+                            .takeIf { !it.isNaN() } ?: 0.0,
+                        sessions = o.optInt("sessions", 0),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseUsageProviders(arr: JSONArray?): List<UsageProviderSummary> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val provider = o.optNonNullString("provider", o.optNonNullString("name"))
+                if (provider.isBlank()) continue
+                add(
+                    UsageProviderSummary(
+                        provider = provider,
+                        tokens = o.optLong("tokens", o.optLong("processed_tokens", 0L)),
+                        costUsd = o.optDouble("cost_usd", o.optDouble("estimated_cost_usd", 0.0))
+                            .takeIf { !it.isNaN() } ?: 0.0,
+                        requests = o.optLong("requests", o.optLong("calls", 0L)),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseWalletTransactions(arr: JSONArray?): List<WalletTxItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNonNullString("id", "tx-$i")
+                val ts = o.optLong("created_at_ms", o.optLong("timestamp_ms", 0L))
+                add(
+                    WalletTxItem(
+                        id = id,
+                        title = o.optNonNullString("title", o.optNonNullString("description", "交易 #$id")),
+                        kind = o.optNonNullString("kind", "stars"),
+                        amount = o.optLong("amount", 0L),
+                        timeLabel = if (ts > 0L) nowTimeLabel(ts) else o.optNonNullString("created_at"),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseServerRoutines(resp: JSONObject): List<RoutineCronItem> {
+        val arr = resp.optJSONArray("jobs") ?: resp.optJSONArray("routines") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNonNullString("id").ifBlank { o.optNonNullString("job_id") }
+                if (id.isBlank()) continue
+                val prompt = o.optNonNullString("prompt")
+                add(
+                    RoutineCronItem(
+                        id = id,
+                        name = o.optNonNullString("name", o.optNonNullString("title", prompt.take(32))),
+                        schedule = o.optNonNullString("schedule", o.optNonNullString("schedule_expr", "0 9 * * *")),
+                        prompt = prompt,
+                        enabled = o.optBoolean("enabled", true),
+                        lastRunStatus = o.optNonNullString("last_run_status"),
+                        botId = o.optLong("bot_id", 0L).takeIf { it > 0L },
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseServerApprovals(resp: JSONObject): List<PendingServerApprovalItem> {
+        val arr = resp.optJSONArray("approvals") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNonNullString("id").ifBlank { o.optNonNullString("approval_id") }
+                if (id.isBlank()) continue
+                add(
+                    PendingServerApprovalItem(
+                        id = id,
+                        toolName = o.optNonNullString("tool_name", o.optNonNullString("toolName", "tool")),
+                        summary = o.optNonNullString("summary", o.optNonNullString("command_summary")),
+                        riskTier = o.optNonNullString("risk_tier", o.optNonNullString("risk_level", "R3")),
+                        status = o.optNonNullString("status", "pending"),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseServerBackgroundTasks(resp: JSONObject): List<BackgroundTaskItem> {
+        val arr = resp.optJSONArray("tasks") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNonNullString("id").ifBlank { o.optNonNullString("task_id") }
+                if (id.isBlank()) continue
+                val stRaw = o.optNonNullString("status", "running").lowercase()
+                val status = when (stRaw) {
+                    "sleeping", "active_sleep" -> BackgroundTaskStatus.SLEEPING
+                    "waiting", "pending", "awaiting_approval" -> BackgroundTaskStatus.WAITING
+                    "anomaly", "anomaly_detected" -> BackgroundTaskStatus.ANOMALY_DETECTED
+                    "completed", "done" -> BackgroundTaskStatus.COMPLETED
+                    "failed", "error", "cancelled" -> BackgroundTaskStatus.FAILED
+                    else -> BackgroundTaskStatus.RUNNING
+                }
+                add(
+                    BackgroundTaskItem(
+                        id = id,
+                        chatId = o.optLong("chat_id", 0L).takeIf { it > 0L }?.toString(),
+                        title = o.optNonNullString("title", o.optNonNullString("prompt", "Task #$id")),
+                        kind = BackgroundTaskKind.SERVER_TASK,
+                        status = status,
+                        detail = o.optNonNullString("detail", stRaw),
+                        progressPercent = o.optInt("progress_percent", 0).coerceIn(0, 100),
+                        outputPreview = o.optNonNullString("output_preview"),
+                    ),
+                )
+            }
+        }
+    }
+
     override fun onCleared() {
         generationFence.advance()
+        marketplaceOAuthPollJob?.cancel()
         disconnectServerWebSocket()
         typingTimeoutJobs.values.forEach { it.cancel() }
         typingTimeoutJobs.clear()

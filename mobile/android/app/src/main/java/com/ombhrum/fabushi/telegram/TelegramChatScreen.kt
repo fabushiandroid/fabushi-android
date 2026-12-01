@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -171,6 +172,22 @@ fun TelegramChatScreen(
     onBindBotComputer: (botId: String, nodeId: String?, clear: Boolean) -> Unit,
     onRefreshBotComputer: (botId: String) -> Unit = {},
     onToast: (String) -> Unit,
+    contextUsage: ContextUsageState? = null,
+    onOpenContextUsage: () -> Unit = {},
+    onStartNewChat: () -> Unit = {},
+    onOpenUsageReport: () -> Unit = {},
+    onToggleChatPlanCollapsed: () -> Unit = {},
+    onOpenTurnTrace: (TelegramMessageItem) -> Unit = {},
+    onSteerQueuedMessage: (String) -> Unit = {},
+    onMoveQueuedMessage: (String, Boolean) -> Unit = { _, _ -> },
+    onEditQueuedMessage: (String, String) -> Unit = { _, _ -> },
+    onDeleteQueuedMessage: (String) -> Unit = {},
+    onStopBotGeneration: () -> Unit = {},
+    onWakeBackgroundTask: (String) -> Unit = {},
+    onStopBackgroundTask: (String) -> Unit = {},
+    onOpenBackgroundTaskChat: (String) -> Unit = {},
+    onResolveAskUiBlock: (String, AskUiOption) -> Unit = { _, _ -> },
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -180,6 +197,7 @@ fun TelegramChatScreen(
 
     var showMuseInspector by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
     var contextMenuMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var forwardMessageTarget by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var showPollCreator by remember { mutableStateOf(false) }
@@ -734,8 +752,36 @@ fun TelegramChatScreen(
                 !state.inChatSearchActive &&
                 chat.id !in state.startedBotChatIds
 
-            // 3. Monochrome Apple iOS Message Stage (weight(1f))
-            TelegramChatWallpaperBackground(modifier = Modifier.weight(1f)) {
+            // Optional Multi-Bot Group Orchestration Floor Banner (Desktop v2.0.24)
+            MultiBotFloorBanner(
+                floor = state.multiBotFloorByChat[chat.id],
+                palette = palette,
+                isZh = !strings.isEnglish,
+            )
+
+            // Optional Collapsible Live Task Checklist (`ChatPlanCard`, Desktop v2.1.9)
+            state.planCardByChat[chat.id]?.let { activePlan ->
+                ChatPlanCard(
+                    plan = activePlan,
+                    palette = palette,
+                    isZh = !strings.isEnglish,
+                    onToggleCollapse = onToggleChatPlanCollapsed,
+                )
+            }
+
+            // 3. Monochrome Apple iOS + OpenBot Ambient Backdrop Message Stage (weight(1f))
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (state.themeSettings.hasActiveBackdrop) {
+                    OpenBotBackdropLayer(
+                        scene = state.themeSettings.backdropScene,
+                        isDark = palette.isDark,
+                        strength = state.themeSettings.boundedBackdropStrength,
+                        animated = state.themeSettings.animationsEnabled && !state.themeSettings.chatDetails.reducedMotion,
+                    )
+                }
+                TelegramChatWallpaperBackground(
+                    modifier = Modifier.fillMaxSize(),
+                ) {
                 if (timelineItems.isEmpty()) {
                     if (isUnstartedBot) {
                         val botDescription = matchingFabushiBot?.description?.takeIf { it.isNotBlank() }
@@ -883,7 +929,13 @@ fun TelegramChatScreen(
 
                                 is ChatTimelineItem.MessageEntry -> {
                                     val msg = entry.message
-                                    if (msg.contentType == "service") {
+                                    if (msg.contentType == "context_compaction" && msg.contextCompaction != null) {
+                                        ContextCompactionMarkerPill(
+                                            marker = msg.contextCompaction,
+                                            palette = palette,
+                                            isZh = !strings.isEnglish,
+                                        )
+                                    } else if (msg.contentType == "service") {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -903,35 +955,84 @@ fun TelegramChatScreen(
                                             }
                                         }
                                     } else {
-                                        AppleMessageRow(
-                                            chat = chat,
-                                            message = msg,
-                                            groupedPrev = entry.isGroupedWithPrev,
-                                            groupedNext = entry.isGroupedWithNext,
-                                            audioPlayback = state.audioPlayback,
-                                            onLongClick = { contextMenuMessage = msg },
-                                            onOpenMedia = { onOpenMediaViewer(msg) },
-                                            onToggleReaction = { emoji -> onToggleReaction(msg.id, emoji) },
-                                            onVotePoll = { optId -> onVotePoll(msg.id, optId) },
-                                            onPlayAudio = { frac -> onPlayOrToggleAudio(msg, frac) },
-                                            onClickInlineButton = { btn -> onClickInlineButton(msg.id, btn) },
-                                            onResolveMikaConfirmation = { approved ->
-                                                onResolveMikaConfirmation(approved, msg.mikaTaskId ?: chat.id, msg.mikaAskId)
-                                            },
-                                            onRetryFailed = { onRetryFailedMessage(msg.id) },
-                                            onOpenDiscussion = { onOpenDiscussion(msg) },
-                                            onCopyCode = { code ->
-                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                                                onToast(strings.copied)
-                                            },
-                                        )
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            AppleMessageRow(
+                                                chat = chat,
+                                                message = msg,
+                                                groupedPrev = entry.isGroupedWithPrev,
+                                                groupedNext = entry.isGroupedWithNext,
+                                                audioPlayback = state.audioPlayback,
+                                                onLongClick = { contextMenuMessage = msg },
+                                                onOpenMedia = { onOpenMediaViewer(msg) },
+                                                onToggleReaction = { emoji -> onToggleReaction(msg.id, emoji) },
+                                                onVotePoll = { optId -> onVotePoll(msg.id, optId) },
+                                                onPlayAudio = { frac -> onPlayOrToggleAudio(msg, frac) },
+                                                onClickInlineButton = { btn -> onClickInlineButton(msg.id, btn) },
+                                                onResolveMikaConfirmation = { approved ->
+                                                    onResolveMikaConfirmation(approved, msg.mikaTaskId ?: chat.id, msg.mikaAskId)
+                                                },
+                                                onRetryFailed = { onRetryFailedMessage(msg.id) },
+                                                onOpenDiscussion = { onOpenDiscussion(msg) },
+                                                onCopyCode = { code ->
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("code", code))
+                                                    onToast(strings.copied)
+                                                },
+                                                onOpenUrl = onOpenUrl,
+                                            )
+                                            if (state.themeSettings.chatDetails.showThinkingSteps && msg.turnTrace != null) {
+                                                ChatTurnStepsRow(
+                                                    trace = msg.turnTrace,
+                                                    palette = palette,
+                                                    isZh = !strings.isEnglish,
+                                                    onClick = { onOpenTurnTrace(msg) },
+                                                    modifier = Modifier.padding(start = 6.dp, top = 2.dp, bottom = 4.dp),
+                                                )
+                                            }
+                                            msg.askUiBlock?.let { askBlock ->
+                                                AskUiInteractiveCard(
+                                                    block = askBlock,
+                                                    palette = palette,
+                                                    isZh = !strings.isEnglish,
+                                                    onSelectOption = { opt -> onResolveAskUiBlock(msg.id, opt) },
+                                                    modifier = Modifier.padding(vertical = 4.dp),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                }
+            }
+
+            // Antigravity-Style Background Tasks Bar & Steerable FIFO Queue & Compaction Progress Banner
+            BackgroundTasksComposerBar(
+                tasks = state.backgroundTasks,
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onWakeTask = onWakeBackgroundTask,
+                onStopTask = onStopBackgroundTask,
+                onOpenTaskChat = onOpenBackgroundTaskChat,
+            )
+            QueuedMessagesBarAndSheet(
+                chatId = chat.id,
+                queued = state.queuedMessagesByChat[chat.id].orEmpty(),
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onSteerNow = onSteerQueuedMessage,
+                onMove = onMoveQueuedMessage,
+                onEdit = onEditQueuedMessage,
+                onDelete = onDeleteQueuedMessage,
+            )
+            contextUsage?.let { usage ->
+                ComposerCompactionNotice(
+                    usage = usage,
+                    palette = palette,
+                    isZh = !strings.isEnglish,
+                )
             }
 
             // 4. Desktop v1.6.9 Pre-Start Bot Bar OR Floating Apple Capsule Composer
@@ -961,6 +1062,32 @@ fun TelegramChatScreen(
                     }
                 }
             } else {
+                val mentionCandidates = remember(chat.kind, state.fabushiBots, state.serverContacts, strings.isEnglish) {
+                    buildList {
+                        if (chat.kind == ConversationKind.GROUP) {
+                            add("everyone" to (if (strings.isEnglish) "Notify all members & bots" else "提及所有成员与智能体"))
+                        }
+                        state.fabushiBots.forEach { b ->
+                            if (b.username.isNotBlank()) add(b.username to b.displayName)
+                        }
+                        state.serverContacts.forEach { c ->
+                            if (c.username.isNotBlank()) add(c.username to c.displayName)
+                        }
+                    }.distinctBy { it.first.lowercase() }
+                }
+                val skillSuggestions = remember(state.marketplace.connections, state.marketplace.skills) {
+                    buildList {
+                        state.marketplace.connections.forEach { conn ->
+                            add(conn.appId.substringAfter(':') to (conn.name.ifBlank { conn.appId }))
+                        }
+                        state.marketplace.skills.forEach { sk ->
+                            add(sk.slug to sk.name)
+                        }
+                    }.distinctBy { it.first.lowercase() }
+                }
+                val isGenerating = chat.isBot && chat.botExecutionState.trim().lowercase()
+                    .let { it.isNotEmpty() && it !in setOf("idle", "sleeping", "active_sleep", "waiting", "watching") }
+
                 TelegramComposer(
                     chat = chat,
                     draftText = chat.draftText,
@@ -986,6 +1113,14 @@ fun TelegramChatScreen(
                     onDragRecording = onDragRecording,
                     onCancelRecording = onCancelRecording,
                     onFinishRecording = onFinishRecording,
+                    contextUsage = if (chat.isBot) contextUsage else null,
+                    onOpenContextUsage = onOpenContextUsage,
+                    currentModel = matchingFabushiBot?.preferredModel?.ifBlank { "default" },
+                    onOpenModelPicker = { showModelPicker = true },
+                    isBotGenerating = isGenerating,
+                    onStopGeneration = onStopBotGeneration,
+                    mentionCandidates = mentionCandidates,
+                    skillSuggestions = skillSuggestions,
                 )
             }
         }
@@ -1023,7 +1158,7 @@ fun TelegramChatScreen(
             },
         )
 
-        // 2. Desktop v1.6.6 Muse 4-Tab Peer/Bot Inspector
+        // 2. Desktop v1.6.6 / v2.1.8 Muse 4-Tab Peer/Bot Inspector
         MuseInspectorSheet(
             visible = showMuseInspector,
             chat = chat,
@@ -1044,7 +1179,23 @@ fun TelegramChatScreen(
             onPatchBot = onPatchFabushiBot,
             onBindBotComputer = onBindBotComputer,
             onToast = onToast,
+            onOpenContextUsage = onOpenContextUsage,
+            onStartNewChat = onStartNewChat,
+            onOpenUsageReport = onOpenUsageReport,
         )
+
+        // 2b. Model Picker Sheet for Bot chats
+        if (showModelPicker && matchingFabushiBot != null) {
+            ComposerModelPickerSheet(
+                currentModel = matchingFabushiBot.preferredModel,
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onSelectModel = { model ->
+                    onPatchFabushiBot(botIdKey, null, null, null, null, model, null)
+                },
+                onDismiss = { showModelPicker = false },
+            )
+        }
 
         // 3. Message Long-Press Context Menu + Quick Tapback Strip
         contextMenuMessage?.let { msg ->
@@ -1080,6 +1231,12 @@ fun TelegramChatScreen(
                     ContextMenuRow(TelegramGlyph.REPLY_ARROW, if (strings.isEnglish) "Reply" else "回复") {
                         onSetReplyTarget(msg)
                         contextMenuMessage = null
+                    }
+                    if (!msg.outgoing && (chat.isBot || msg.turnTrace != null || msg.mikaStepLogs.isNotEmpty())) {
+                        ContextMenuRow(TelegramGlyph.HERMES_SPARK, if (strings.isEnglish) "Thinking & Trace Waterfall" else "思考过程与执行追踪") {
+                            onOpenTurnTrace(msg)
+                            contextMenuMessage = null
+                        }
                     }
                     if (msg.outgoing && msg.text.isNotBlank()) {
                         ContextMenuRow(TelegramGlyph.PENCIL, if (strings.isEnglish) "Edit" else "编辑") {
@@ -1282,6 +1439,7 @@ private fun AppleMessageRow(
     onRetryFailed: () -> Unit,
     onOpenDiscussion: () -> Unit,
     onCopyCode: (String) -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -1351,20 +1509,34 @@ private fun AppleMessageRow(
 
             // Bubble + Floating 26dp Tapbacks wrapper
             Box(modifier = Modifier.widthIn(min = 44.dp, max = 304.dp)) {
+                val seeThrough = palette.settings.hasActiveBackdrop && palette.settings.chatDetails.seeThroughBubbles
                 val outgoingBotHue = if (outgoing && chat.isBot && chat.kind == ConversationKind.DIRECT) {
                     chat.avatarColor?.takeIf { isTintedBotHue(it) }?.let { resolveBotHueColors(it, palette.isDark) }
                 } else {
                     null
                 }
-                val resolvedOutgoingBrush = outgoingBotHue?.let {
-                    Brush.verticalGradient(listOf(it.bubbleTop, it.bubbleFill))
-                } ?: palette.outgoingBubbleBrush
+                val resolvedOutgoingBrush = when {
+                    palette.settings.messageColorMode == MessageColorMode.CUSTOM -> {
+                        val c = Color(palette.settings.customMessageColorArgb.toInt())
+                        val alpha = if (seeThrough) 0.84f else 1f
+                        Brush.verticalGradient(listOf(c.copy(alpha = alpha), c.copy(alpha = alpha)))
+                    }
+                    outgoingBotHue != null && palette.settings.messageColorMode == MessageColorMode.AGENT -> {
+                        val alpha = if (seeThrough) 0.84f else 1f
+                        Brush.verticalGradient(listOf(outgoingBotHue.bubbleTop.copy(alpha = alpha), outgoingBotHue.bubbleFill.copy(alpha = alpha)))
+                    }
+                    seeThrough -> Brush.verticalGradient(
+                        listOf(palette.outgoingBubbleTop.copy(alpha = 0.84f), palette.outgoingBubbleBottom.copy(alpha = 0.84f)),
+                    )
+                    else -> palette.outgoingBubbleBrush
+                }
+                val resolvedIncomingBg = if (seeThrough) palette.incomingBubble.copy(alpha = 0.78f) else palette.incomingBubble
                 val bubbleModifier = Modifier
                     .padding(top = if (message.reactions.isNotEmpty()) 10.dp else 0.dp)
                     .clip(bubbleShape)
                     .let { base ->
                         if (outgoing) base.background(resolvedOutgoingBrush)
-                        else base.background(palette.incomingBubble)
+                        else base.background(resolvedIncomingBg)
                     }
                     .combinedClickable(
                         onClick = {
@@ -1583,20 +1755,28 @@ private fun AppleMessageRow(
                                             textColor = textColor,
                                             spoilerMaskColor = metaColor.copy(alpha = 0.45f),
                                             revealSpoilers = spoilersRevealed,
-                                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                            onOpenUrl = { url ->
+                                                if (onOpenUrl != null && isSafeInChatBrowserUrl(url)) {
+                                                    onOpenUrl(url)
+                                                } else {
+                                                    runCatching { uriHandler.openUri(url) }
+                                                }
+                                            },
                                         )
                                     }
-                                    Text(
-                                        text = annotated,
-                                        color = textColor,
-                                        fontSize = palette.settings.boundedFontSp,
-                                        lineHeight = (palette.settings.messageFontSizeSp.coerceIn(12, 22) + 5).sp,
-                                        modifier = if (hasSpoiler && !spoilersRevealed) {
-                                            Modifier.clickable { spoilersRevealed = true }
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = annotated,
+                                            color = textColor,
+                                            fontSize = palette.settings.boundedFontSp,
+                                            lineHeight = (palette.settings.messageFontSizeSp.coerceIn(12, 22) + 5).sp,
+                                            modifier = if (hasSpoiler && !spoilersRevealed) {
+                                                Modifier.clickable { spoilersRevealed = true }
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                    }
                                 }
 
                                 is MessageContentSegment.CodeBlockSegment -> {

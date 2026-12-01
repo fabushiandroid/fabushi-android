@@ -3904,6 +3904,345 @@ pub fn handle_server_rpc(
             )
         }
 
+        // ====================================================================
+        // Desktop v2.1.18 OpenBot Parity: Marketplace, Usage, Routines, Tasks, Approvals, Wallet
+        // ====================================================================
+        "marketplaceCatalog" => {
+            let mut path = "/api/v1/marketplace/catalog".to_string();
+            let mut qs: Vec<String> = Vec::new();
+            if let Some(q) = param_str(params, &["q", "query"]).filter(|s| !s.trim().is_empty()) {
+                qs.push(format!("q={}", url_encode_query(q.trim())));
+            }
+            if let Some(kind) = param_str(params, &["kind"]).filter(|s| !s.trim().is_empty()) {
+                qs.push(format!("kind={}", url_encode_query(kind.trim())));
+            }
+            if let Some(cat) = param_str(params, &["category"]).filter(|s| !s.trim().is_empty()) {
+                qs.push(format!("category={}", url_encode_query(cat.trim())));
+            }
+            if !qs.is_empty() {
+                path.push('?');
+                path.push_str(&qs.join("&"));
+            }
+            authed_http_json(db, params, "GET", &path, None, None, 20)
+        }
+
+        "marketplaceConnections" => {
+            authed_http_json(db, params, "GET", "/api/v1/marketplace/connections", None, None, 15)
+        }
+
+        "marketplaceConnect" => {
+            let app_id = param_str(params, &["appId", "app_id"])
+                .ok_or_else(|| "marketplaceConnect requires 'appId'".to_string())?;
+            let mut body = serde_json::Map::new();
+            body.insert("appId".into(), json!(app_id));
+            if let Some(v) = param_str(params, &["kind"]) {
+                body.insert("kind".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["name"]) {
+                body.insert("name".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["endpoint", "url"]) {
+                body.insert("endpoint".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["transport"]) {
+                body.insert("transport".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["credential", "apiKey", "token"]) {
+                body.insert("credential".into(), json!(v));
+            }
+            if let Some(hdrs) = params.get("headers").filter(|v| v.is_array()) {
+                body.insert("headers".into(), hdrs.clone());
+            }
+            if let Some(meta) = params.get("metadata").filter(|v| v.is_object()) {
+                body.insert("metadata".into(), meta.clone());
+            }
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                "/api/v1/marketplace/connections/connect",
+                Some(Value::Object(body)),
+                None,
+                25,
+            )
+        }
+
+        "marketplaceDisconnect" => {
+            let app_id = param_str(params, &["appId", "app_id"])
+                .ok_or_else(|| "marketplaceDisconnect requires 'appId'".to_string())?;
+            let encoded = url_encode_path_segment(app_id);
+            authed_http_json(
+                db,
+                params,
+                "DELETE",
+                &format!("/api/v1/marketplace/connections/{encoded}"),
+                None,
+                None,
+                15,
+            )
+        }
+
+        "marketplaceProbe" => {
+            let app_id = param_str(params, &["appId", "app_id"])
+                .ok_or_else(|| "marketplaceProbe requires 'appId'".to_string())?;
+            let encoded = url_encode_path_segment(app_id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/marketplace/connections/{encoded}/probe"),
+                Some(json!({})),
+                None,
+                20,
+            )
+        }
+
+        "marketplaceInstallAgent" => {
+            let slug = param_str(params, &["slug", "id"])
+                .ok_or_else(|| "marketplaceInstallAgent requires 'slug'".to_string())?;
+            let encoded = url_encode_path_segment(slug);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/marketplace/agents/{encoded}/install"),
+                Some(json!({})),
+                None,
+                20,
+            )
+        }
+
+        "marketplaceInstallSkill" => {
+            let slug = param_str(params, &["slug", "id"])
+                .ok_or_else(|| "marketplaceInstallSkill requires 'slug'".to_string())?;
+            let encoded = url_encode_path_segment(slug);
+            let mut body = serde_json::Map::new();
+            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                body.insert("bot_id".into(), json!(bot_id));
+            }
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/marketplace/skills/{encoded}/install"),
+                Some(Value::Object(body)),
+                None,
+                20,
+            )
+        }
+
+        "marketplaceOAuthStart" => {
+            let connector = param_str(params, &["connector", "appId", "id"])
+                .ok_or_else(|| "marketplaceOAuthStart requires 'connector'".to_string())?;
+            let clean = connector.trim().strip_prefix("connector:").unwrap_or(connector.trim());
+            let encoded = url_encode_path_segment(clean);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/marketplace/oauth/{encoded}/start"),
+                Some(json!({})),
+                None,
+                20,
+            )
+        }
+
+        "marketplaceOAuthPoll" => {
+            let attempt_id = param_str(params, &["attemptId", "attempt_id"])
+                .ok_or_else(|| "marketplaceOAuthPoll requires 'attemptId'".to_string())?;
+            let encoded = url_encode_path_segment(attempt_id);
+            authed_http_json(
+                db,
+                params,
+                "GET",
+                &format!("/api/v1/marketplace/oauth/attempts/{encoded}"),
+                None,
+                None,
+                15,
+            )
+        }
+
+        "hermesUsage" => {
+            let days = param_u64(params, &["days"]).unwrap_or(7).clamp(1, 365);
+            let mut path = format!("/api/v1/hermes/usage?days={days}");
+            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                path.push_str(&format!("&bot_id={bot_id}"));
+            }
+            authed_http_json(db, params, "GET", &path, None, None, 20)
+        }
+
+        "hermesCronList" => {
+            let mut path = "/api/v1/hermes/cron".to_string();
+            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                path.push_str(&format!("?bot_id={bot_id}"));
+            }
+            authed_http_json(db, params, "GET", &path, None, None, 15)
+        }
+
+        "hermesCronCreate" => {
+            let name = param_str(params, &["name", "title"])
+                .ok_or_else(|| "hermesCronCreate requires 'name' or 'title'".to_string())?;
+            let schedule = param_str(params, &["schedule", "scheduleExpr", "schedule_expr"])
+                .unwrap_or("0 9 * * *");
+            let prompt = param_str(params, &["prompt"])
+                .ok_or_else(|| "hermesCronCreate requires 'prompt'".to_string())?;
+            let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let mut body = json!({
+                "name": name,
+                "title": name,
+                "schedule": schedule,
+                "prompt": prompt,
+                "enabled": enabled,
+            });
+            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                body["bot_id"] = json!(bot_id);
+            }
+            if let Some(chat_id) = param_i64(params, &["chatId", "chat_id"]) {
+                body["chat_id"] = json!(chat_id);
+            }
+            authed_http_json(db, params, "POST", "/api/v1/hermes/cron", Some(body), None, 15)
+        }
+
+        "hermesCronPatch" => {
+            let id = param_str(params, &["id", "jobId", "job_id"])
+                .ok_or_else(|| "hermesCronPatch requires 'id'".to_string())?;
+            let encoded = url_encode_path_segment(id);
+            let mut body = serde_json::Map::new();
+            if let Some(v) = param_str(params, &["name", "title"]) {
+                body.insert("name".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["schedule", "scheduleExpr", "schedule_expr"]) {
+                body.insert("schedule".into(), json!(v));
+            }
+            if let Some(v) = param_str(params, &["prompt"]) {
+                body.insert("prompt".into(), json!(v));
+            }
+            if let Some(v) = params.get("enabled").and_then(Value::as_bool) {
+                body.insert("enabled".into(), json!(v));
+            }
+            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                body.insert("bot_id".into(), json!(bot_id));
+            }
+            authed_http_json(
+                db,
+                params,
+                "PATCH",
+                &format!("/api/v1/hermes/cron/{encoded}"),
+                Some(Value::Object(body)),
+                None,
+                15,
+            )
+        }
+
+        "hermesCronDelete" => {
+            let id = param_str(params, &["id", "jobId", "job_id"])
+                .ok_or_else(|| "hermesCronDelete requires 'id'".to_string())?;
+            let encoded = url_encode_path_segment(id);
+            authed_http_json(
+                db,
+                params,
+                "DELETE",
+                &format!("/api/v1/hermes/cron/{encoded}"),
+                None,
+                None,
+                15,
+            )
+        }
+
+        "hermesCronRun" => {
+            let id = param_str(params, &["id", "jobId", "job_id"])
+                .ok_or_else(|| "hermesCronRun requires 'id'".to_string())?;
+            let encoded = url_encode_path_segment(id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/hermes/cron/{encoded}/run"),
+                Some(json!({})),
+                None,
+                25,
+            )
+        }
+
+        "hermesApprovalsList" => {
+            authed_http_json(db, params, "GET", "/api/v1/hermes/approvals", None, None, 15)
+        }
+
+        "hermesApprovalDecide" => {
+            let id = param_str(params, &["id", "approvalId", "approval_id"])
+                .ok_or_else(|| "hermesApprovalDecide requires 'id'".to_string())?;
+            let approved = params
+                .get("approved")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    param_str(params, &["decision"])
+                        .map(|d| d.eq_ignore_ascii_case("approve") || d.eq_ignore_ascii_case("approved"))
+                        .unwrap_or(false)
+                });
+            let decision = param_str(params, &["decision"])
+                .unwrap_or(if approved { "approve" } else { "deny" });
+            let encoded = url_encode_path_segment(id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/hermes/approvals/{encoded}/decide"),
+                Some(json!({ "decision": decision, "approved": approved })),
+                None,
+                15,
+            )
+        }
+
+        "tasksList" => {
+            authed_http_json(db, params, "GET", "/api/v1/tasks", None, None, 15)
+        }
+
+        "tasksCreate" => {
+            let title = param_str(params, &["title", "prompt"])
+                .ok_or_else(|| "tasksCreate requires 'title'".to_string())?;
+            let mut body = json!({
+                "title": title,
+                "prompt": param_str(params, &["prompt"]).unwrap_or(title),
+            });
+            if let Some(node_id) = param_str(params, &["targetNodeId", "target_node_id"]) {
+                body["target_node_id"] = json!(node_id);
+            }
+            authed_http_json(db, params, "POST", "/api/v1/tasks", Some(body), None, 15)
+        }
+
+        "tasksApprove" => {
+            let task_id = param_str(params, &["taskId", "task_id", "id"])
+                .ok_or_else(|| "tasksApprove requires 'taskId'".to_string())?;
+            let approved = params.get("approved").and_then(Value::as_bool).unwrap_or(true);
+            let encoded = url_encode_path_segment(task_id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/tasks/{encoded}/approve"),
+                Some(json!({ "approved": approved })),
+                None,
+                15,
+            )
+        }
+
+        "walletBalance" => {
+            authed_http_json(db, params, "GET", "/api/v1/wallet/balance", None, None, 15)
+        }
+
+        "walletTransactions" => {
+            let limit = param_u64(params, &["limit"]).unwrap_or(30);
+            authed_http_json(
+                db,
+                params,
+                "GET",
+                &format!("/api/v1/wallet/transactions?limit={limit}"),
+                None,
+                None,
+                15,
+            )
+        }
+
         other => Err(format!("Unsupported telegram.server method: {other}")),
     }
 }

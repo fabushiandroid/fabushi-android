@@ -347,6 +347,12 @@ class MockGpuiTelegramServer : AutoCloseable {
     private val knownDirectoryUsers = LinkedHashMap<String, MockUser>()
     private val localCommandsQueue = mutableListOf<JSONObject>()
     private val userSettingsByUser = LinkedHashMap<Long, JSONObject>()
+    private val marketplaceConnections = LinkedHashMap<String, JSONObject>()
+    private val marketplaceOAuthAttempts = LinkedHashMap<String, String>()
+    private val installedSkillSlugs = LinkedHashSet<String>()
+    private val hermesCronJobs = LinkedHashMap<String, JSONObject>()
+    private val hermesApprovals = LinkedHashMap<String, JSONObject>()
+    private val serverTasks = LinkedHashMap<String, JSONObject>()
 
     @Volatile var overrideNextLoginToken: String? = null
     @Volatile var codingAgentProbes: JSONArray = JSONArray()
@@ -1963,6 +1969,226 @@ class MockGpuiTelegramServer : AutoCloseable {
         }
         if (method == "GET" && path == "/api/v1/mcp/audit") {
             return@synchronized HttpResult.json(JSONObject().put("entries", JSONArray()))
+        }
+
+        // ---- Desktop v2.1.18 Live Marketplace, Usage, Wallet, Routines, Approvals & Tasks ----
+        if (method == "GET" && path == "/api/v1/marketplace/catalog") {
+            val apps = JSONArray()
+                .put(
+                    JSONObject()
+                        .put("app_id", "connector:github")
+                        .put("slug", "github")
+                        .put("kind", "connector")
+                        .put("name", "GitHub")
+                        .put("tagline", "Pull requests, issues and code search")
+                        .put("zh_tagline", "代码仓库、PR 与 Issue 管理")
+                        .put("category", "Developer")
+                        .put("brand_hex", "#24292F")
+                        .put("auth_kind", "link")
+                        .put("verified", true)
+                        .put("prompts", JSONArray().put(JSONObject().put("id", "p1").put("text", "List my open pull requests"))),
+                )
+            val agents = JSONArray()
+                .put(
+                    JSONObject()
+                        .put("slug", "code-reviewer")
+                        .put("name", "Code Reviewer")
+                        .put("title", "Senior PR Reviewer")
+                        .put("description", "Audits diffs and suggests fixes")
+                        .put("category", "Engineering")
+                        .put("verified", true)
+                        .put("skills", JSONArray().put("git-diff").put("security-audit")),
+                )
+            val skills = JSONArray()
+                .put(
+                    JSONObject()
+                        .put("slug", "daily-brief")
+                        .put("name", "Daily Brief")
+                        .put("description", "Summarizes overnight tasks and alerts")
+                        .put("category", "Productivity")
+                        .put("verified", true),
+                )
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("apps", apps)
+                    .put("agents", agents)
+                    .put("skills", skills),
+            )
+        }
+        if (method == "GET" && path == "/api/v1/marketplace/connections") {
+            val arr = JSONArray()
+            marketplaceConnections.values.forEach { arr.put(it) }
+            return@synchronized HttpResult.json(JSONObject().put("connections", arr))
+        }
+        if (method == "POST" && path == "/api/v1/marketplace/connections/connect") {
+            val appId = body.optString("appId").ifBlank { body.optString("app_id") }
+            val conn = JSONObject()
+                .put("app_id", appId)
+                .put("kind", body.optString("kind", "connector"))
+                .put("name", body.optString("name", appId))
+                .put("status", "connected")
+                .put("endpoint", body.optString("endpoint"))
+                .put("discovered_tools", JSONArray())
+            marketplaceConnections[appId] = conn
+            return@synchronized HttpResult.json(JSONObject().put("connection", conn))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/probe")) {
+            val rawId = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/probe")
+            val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
+            val tools = JSONArray()
+                .put(JSONObject().put("name", "list_pull_requests").put("description", "List repository PRs"))
+                .put(JSONObject().put("name", "search_code").put("description", "Search repository code"))
+            marketplaceConnections[appId]?.put("discovered_tools", tools)
+            return@synchronized HttpResult.json(JSONObject().put("ok", true).put("tools", tools))
+        }
+        if (method == "DELETE" && path.startsWith("/api/v1/marketplace/connections/")) {
+            val rawId = path.removePrefix("/api/v1/marketplace/connections/")
+            val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
+            marketplaceConnections.remove(appId)
+            return@synchronized HttpResult.json(JSONObject().put("disconnected", true).put("app_id", appId))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/agents/") && path.endsWith("/install")) {
+            val slug = path.removePrefix("/api/v1/marketplace/agents/").removeSuffix("/install")
+            val botId = idGen.incrementAndGet()
+            val chatId = idGen.incrementAndGet()
+            val bot = MockBot(
+                botUserId = botId,
+                ownerUserId = me.userId,
+                agentId = "mp-$slug-$botId",
+                username = "${slug.replace('-', '_')}_bot",
+                displayName = "Agent $slug",
+                description = "Installed from marketplace",
+                botToken = "tok_mp_$botId",
+                companionChatId = chatId,
+                isFabushi = true,
+            )
+            bots[botId] = bot
+            chats[chatId] = MockChat(chatId, me.userId, bot.displayName, "direct", lastMessageDateMs = System.currentTimeMillis(), isBot = true, peerUserId = botId)
+            return@synchronized HttpResult.json(JSONObject().put("installed", true).put("bot", botToJson(bot)))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/skills/") && path.endsWith("/install")) {
+            val slug = path.removePrefix("/api/v1/marketplace/skills/").removeSuffix("/install")
+            installedSkillSlugs.add(slug)
+            return@synchronized HttpResult.json(JSONObject().put("installed", true).put("slug", slug))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/oauth/") && path.endsWith("/start")) {
+            val connector = path.removePrefix("/api/v1/marketplace/oauth/").removeSuffix("/start")
+            val attemptId = "oauth-${idGen.incrementAndGet()}"
+            marketplaceOAuthAttempts[attemptId] = "completed"
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("attempt_id", attemptId)
+                    .put("authorize_url", "https://auth.example.com/oauth/$connector?attempt=$attemptId")
+                    .put("status", "pending"),
+            )
+        }
+        if (method == "GET" && path.startsWith("/api/v1/marketplace/oauth/attempts/")) {
+            val attemptId = path.removePrefix("/api/v1/marketplace/oauth/attempts/")
+            val st = marketplaceOAuthAttempts[attemptId] ?: "completed"
+            return@synchronized HttpResult.json(JSONObject().put("attempt_id", attemptId).put("status", st))
+        }
+        if (method == "GET" && path == "/api/v1/hermes/usage") {
+            val totals = JSONObject()
+                .put("processed_tokens", 125_400L)
+                .put("uncached_input", 48_000L)
+                .put("cached_input", 52_400L)
+                .put("output", 25_000L)
+                .put("estimated_cost_usd", 0.42)
+                .put("sessions", 9)
+            val daily = JSONArray()
+                .put(JSONObject().put("date", "2026-11-29").put("processed_tokens", 42_000L).put("estimated_cost_usd", 0.14))
+                .put(JSONObject().put("date", "2026-11-30").put("processed_tokens", 83_400L).put("estimated_cost_usd", 0.28))
+            val providers = JSONArray()
+                .put(JSONObject().put("provider", "Anthropic").put("tokens", 90_000L).put("cost_usd", 0.31).put("requests", 24))
+                .put(JSONObject().put("provider", "OpenAI").put("tokens", 35_400L).put("cost_usd", 0.11).put("requests", 12))
+            return@synchronized HttpResult.json(
+                JSONObject().put("totals", totals).put("daily", daily).put("providers", providers),
+            )
+        }
+        if (method == "GET" && path == "/api/v1/wallet/balance") {
+            return@synchronized HttpResult.json(
+                JSONObject().put("stars_balance", 680L).put("credits_balance", 14.50).put("currency", "USD"),
+            )
+        }
+        if (method == "GET" && path == "/api/v1/wallet/transactions") {
+            val txs = JSONArray()
+                .put(JSONObject().put("id", "tx-1").put("title", "Top-up Stars").put("kind", "stars").put("amount", 500L))
+            return@synchronized HttpResult.json(JSONObject().put("transactions", txs))
+        }
+        if (method == "GET" && path == "/api/v1/hermes/cron") {
+            val arr = JSONArray()
+            hermesCronJobs.values.forEach { arr.put(it) }
+            return@synchronized HttpResult.json(JSONObject().put("jobs", arr))
+        }
+        if (method == "POST" && path == "/api/v1/hermes/cron") {
+            val cid = "cron-${idGen.incrementAndGet()}"
+            val job = JSONObject()
+                .put("id", cid)
+                .put("name", body.optString("name", "Routine"))
+                .put("schedule", body.optString("schedule", "0 9 * * *"))
+                .put("prompt", body.optString("prompt"))
+                .put("enabled", body.optBoolean("enabled", true))
+            hermesCronJobs[cid] = job
+            return@synchronized HttpResult.json(JSONObject().put("job", job))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/hermes/cron/") && path.endsWith("/run")) {
+            val cid = path.removePrefix("/api/v1/hermes/cron/").removeSuffix("/run")
+            hermesCronJobs[cid]?.put("last_run_status", "triggered")
+            return@synchronized HttpResult.json(JSONObject().put("triggered", true).put("id", cid))
+        }
+        if (method == "PATCH" && path.startsWith("/api/v1/hermes/cron/")) {
+            val cid = path.removePrefix("/api/v1/hermes/cron/")
+            val job = hermesCronJobs[cid] ?: JSONObject().put("id", cid)
+            if (body.has("enabled")) job.put("enabled", body.optBoolean("enabled"))
+            if (body.has("name")) job.put("name", body.optString("name"))
+            if (body.has("schedule")) job.put("schedule", body.optString("schedule"))
+            hermesCronJobs[cid] = job
+            return@synchronized HttpResult.json(JSONObject().put("job", job))
+        }
+        if (method == "DELETE" && path.startsWith("/api/v1/hermes/cron/")) {
+            val cid = path.removePrefix("/api/v1/hermes/cron/")
+            hermesCronJobs.remove(cid)
+            return@synchronized HttpResult.json(JSONObject().put("deleted", true).put("id", cid))
+        }
+        if (method == "GET" && path == "/api/v1/hermes/approvals") {
+            if (hermesApprovals.isEmpty()) {
+                hermesApprovals["appr-1"] = JSONObject()
+                    .put("id", "appr-1")
+                    .put("tool_name", "deploy_release")
+                    .put("summary", "Publish signed APK artifact to GitHub Release")
+                    .put("risk_tier", "R3")
+                    .put("status", "pending")
+            }
+            val arr = JSONArray()
+            hermesApprovals.values.forEach { arr.put(it) }
+            return@synchronized HttpResult.json(JSONObject().put("approvals", arr))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/hermes/approvals/") && path.endsWith("/decide")) {
+            val aid = path.removePrefix("/api/v1/hermes/approvals/").removeSuffix("/decide")
+            val approved = body.optBoolean("approved", false)
+            hermesApprovals[aid]?.put("status", if (approved) "approved" else "denied")
+            return@synchronized HttpResult.json(JSONObject().put("id", aid).put("status", if (approved) "approved" else "denied"))
+        }
+        if (method == "GET" && path == "/api/v1/tasks") {
+            val arr = JSONArray()
+            serverTasks.values.forEach { arr.put(it) }
+            return@synchronized HttpResult.json(JSONObject().put("tasks", arr))
+        }
+        if (method == "POST" && path == "/api/v1/tasks") {
+            val tid = "task-${idGen.incrementAndGet()}"
+            val task = JSONObject()
+                .put("id", tid)
+                .put("title", body.optString("title", "Background Task"))
+                .put("prompt", body.optString("prompt"))
+                .put("status", "running")
+            serverTasks[tid] = task
+            return@synchronized HttpResult.json(JSONObject().put("task", task))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/tasks/") && path.endsWith("/approve")) {
+            val tid = path.removePrefix("/api/v1/tasks/").removeSuffix("/approve")
+            val approved = body.optBoolean("approved", true)
+            serverTasks[tid]?.put("status", if (approved) "running" else "cancelled")
+            return@synchronized HttpResult.json(JSONObject().put("id", tid).put("approved", approved))
         }
 
         HttpResult.error(404, "not_found", "Unhandled route $method $path")
