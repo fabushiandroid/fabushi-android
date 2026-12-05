@@ -666,7 +666,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to $GITHUB_ENV file to append validated RELEASE_TAG, RELEASE_VER, RELEASE_VCODE.",
     )
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--repository", default="fabu-android/fabushi-android")
+    parser.add_argument("--repository", default="fabushiandroid/fabushi-android")
     parser.add_argument("--tag", default=None)
     parser.add_argument("--version", default=None)
     parser.add_argument("--version-code", type=str, default=None)

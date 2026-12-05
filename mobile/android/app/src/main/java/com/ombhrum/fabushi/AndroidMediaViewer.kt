@@ -1,16 +1,21 @@
 package com.ombhrum.fabushi
 
 import android.content.ActivityNotFoundException
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,17 +38,26 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -51,21 +65,46 @@ import androidx.core.content.FileProvider
 import com.ombhrum.fabushi.telegram.TelegramGlyph
 import com.ombhrum.fabushi.telegram.TelegramIcon
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun AndroidMediaViewer(
     message: ChatMessage,
     onLoadBlob: (String, Int, (Result<ByteArray>) -> Unit) -> Unit,
     onClose: () -> Unit,
+    cachedLocalPath: String? = null,
+    onToast: (String) -> Unit = {},
 ) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
-    var bytes by remember(message.id) { mutableStateOf<ByteArray?>(null) }
-    var file by remember(message.id) { mutableStateOf<File?>(null) }
-    var error by remember(message.id) { mutableStateOf<String?>(null) }
-    var loading by remember(message.id) { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+    var bytes by remember(message.id, cachedLocalPath) { mutableStateOf<ByteArray?>(null) }
+    var file by remember(message.id, cachedLocalPath) { mutableStateOf<File?>(null) }
+    var error by remember(message.id, cachedLocalPath) { mutableStateOf<String?>(null) }
+    var loading by remember(message.id, cachedLocalPath) { mutableStateOf(true) }
+    var saveStatusMessage by remember(message.id) { mutableStateOf<String?>(null) }
+    var saving by remember(message.id) { mutableStateOf(false) }
 
-    LaunchedEffect(message.id) {
+    LaunchedEffect(message.id, cachedLocalPath) {
+        loading = true
+        error = null
+        val diskFile = cachedLocalPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.isFile && it.length() > 0L }
+        if (diskFile != null) {
+            val loaded = withContext(Dispatchers.IO) { runCatching { diskFile.readBytes() } }
+            loaded.onSuccess { data ->
+                if (data.isNotEmpty()) {
+                    bytes = data
+                    file = diskFile
+                    loading = false
+                    return@LaunchedEffect
+                }
+            }
+        }
         val blobId = message.mediaBlobId
         if (blobId.isNullOrBlank()) {
             error = "媒体文件不可用"
@@ -73,11 +112,16 @@ internal fun AndroidMediaViewer(
         } else {
             onLoadBlob(blobId, message.mediaSizeBytes) { result ->
                 result.onSuccess { loaded ->
-                    bytes = loaded
-                    runCatching { writeMediaCache(context, message, loaded) }
-                        .onSuccess { file = it }
-                        .onFailure { error = it.message }
-                    loading = false
+                    if (loaded.isEmpty()) {
+                        error = "媒体内容为空"
+                        loading = false
+                    } else {
+                        bytes = loaded
+                        runCatching { writeMediaCache(context, message, loaded) }
+                            .onSuccess { file = it }
+                            .onFailure { error = it.message }
+                        loading = false
+                    }
                 }.onFailure {
                     error = it.message ?: "无法读取媒体"
                     loading = false
@@ -91,14 +135,15 @@ internal fun AndroidMediaViewer(
             .fillMaxSize()
             .background(Color.Black)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .testTag("android-media-viewer"),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -119,7 +164,8 @@ internal fun AndroidMediaViewer(
             Text(
                 text = message.mediaFileName ?: when (message.contentType) {
                     "photo" -> "图片"
-                    "video" -> "视频"
+                    "video", "videoNote" -> "视频"
+                    "voice", "audio" -> "音频"
                     else -> "文件"
                 },
                 color = Color.White,
@@ -132,21 +178,81 @@ internal fun AndroidMediaViewer(
             if (file != null) {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
+                    color = Color.White.copy(alpha = 0.18f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable(enabled = !saving) {
+                            val sourceFile = file ?: return@clickable
+                            saving = true
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    saveMediaToGalleryOrDownloads(
+                                        context = context,
+                                        sourceFile = sourceFile,
+                                        contentType = message.contentType,
+                                        mimeType = message.mediaMimeType,
+                                        displayName = sanitizeMediaCacheFileName(message.mediaFileName, message.id),
+                                    )
+                                }
+                                saving = false
+                                val msg = res.fold(
+                                    onSuccess = { destination -> "已保存到系统相册/下载 ($destination)" },
+                                    onFailure = { err -> "保存失败：${err.message ?: err.javaClass.simpleName}" },
+                                )
+                                saveStatusMessage = msg
+                                onToast(msg)
+                            }
+                        }
+                        .testTag("media-viewer-save-button"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (saving) "保存中…" else "保存",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
                     color = Color(0xFF0A84FF),
                     modifier = Modifier
                         .clip(RoundedCornerShape(18.dp))
-                        .clickable { shareMediaFile(context, file!!, message.mediaMimeType) },
+                        .clickable {
+                            val sourceFile = file ?: return@clickable
+                            scope.launch {
+                                val staged = withContext(Dispatchers.IO) {
+                                    stageMediaFileForSharing(context, sourceFile, message.mediaFileName, message.id)
+                                }
+                                shareMediaFile(context, staged, message.mediaMimeType, message.mediaFileName, message.id)
+                            }
+                        },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TelegramIcon(TelegramGlyph.SHARE_IOS, tint = Color.White, size = 15.dp)
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text("分享", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
+        }
+        saveStatusMessage?.let { statusText ->
+            Text(
+                text = statusText,
+                color = Color(0xFF9CD1FF),
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            )
         }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             when {
@@ -155,16 +261,75 @@ internal fun AndroidMediaViewer(
                 message.contentType == "photo" && bytes != null -> {
                     val bitmap = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes!!.size) }
                     if (bitmap != null) {
-                        Image(
-                            bitmap.asImageBitmap(),
-                            contentDescription = message.mediaFileName ?: "图片",
-                            modifier = Modifier.fillMaxSize().padding(8.dp),
-                        )
+                        var scale by remember(message.id) { mutableFloatStateOf(1f) }
+                        var offset by remember(message.id) { mutableStateOf(Offset.Zero) }
+                        var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .onSizeChanged { viewportSize = it }
+                                .pointerInput(message.id) {
+                                    detectTapGestures(
+                                        onDoubleTap = { tapOffset ->
+                                            if (scale > 1.05f) {
+                                                scale = 1f
+                                                offset = Offset.Zero
+                                            } else {
+                                                val targetScale = 2.5f
+                                                scale = targetScale
+                                                offset = clampMediaPanOffset(
+                                                    proposed = Offset(
+                                                        x = (viewportSize.width / 2f - tapOffset.x) * (targetScale - 1f),
+                                                        y = (viewportSize.height / 2f - tapOffset.y) * (targetScale - 1f),
+                                                    ),
+                                                    scale = targetScale,
+                                                    viewportWidth = viewportSize.width,
+                                                    viewportHeight = viewportSize.height,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                                .pointerInput(message.id) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        val nextScale = clampMediaZoomScale(scale * zoom)
+                                        val nextOffset = if (nextScale <= 1.01f) {
+                                            Offset.Zero
+                                        } else {
+                                            clampMediaPanOffset(
+                                                proposed = offset + pan,
+                                                scale = nextScale,
+                                                viewportWidth = viewportSize.width,
+                                                viewportHeight = viewportSize.height,
+                                            )
+                                        }
+                                        scale = nextScale
+                                        offset = nextOffset
+                                    }
+                                }
+                                .testTag("media-viewer-zoomable-photo"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = bitmap.asImageBitmap(),
+                                contentDescription = message.mediaFileName ?: "图片",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(8.dp)
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        translationX = offset.x
+                                        translationY = offset.y
+                                    },
+                            )
+                        }
                     } else {
                         Text("无法解码图片", color = Color.White)
                     }
                 }
-                message.contentType == "video" && file != null -> {
+                (message.contentType == "video" || message.contentType == "videoNote") && file != null -> {
                     AndroidView(
                         factory = { viewContext ->
                             VideoView(viewContext).apply {
@@ -206,7 +371,7 @@ internal fun AndroidMediaViewer(
                         val displayBytes = if (message.mediaSizeBytes > 0) {
                             message.mediaSizeBytes.toLong()
                         } else {
-                            bytes?.size?.toLong() ?: 0L
+                            bytes?.size?.toLong() ?: file?.length() ?: 0L
                         }
                         Text(
                             android.text.format.Formatter.formatFileSize(context, displayBytes),
@@ -219,7 +384,15 @@ internal fun AndroidMediaViewer(
                                 color = Color(0xFF0A84FF),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { openMediaFile(context, file!!, message.mediaMimeType) },
+                                    .clickable {
+                                        val sourceFile = file ?: return@clickable
+                                        scope.launch {
+                                            val staged = withContext(Dispatchers.IO) {
+                                                stageMediaFileForSharing(context, sourceFile, message.mediaFileName, message.id)
+                                            }
+                                            openMediaFile(context, staged, message.mediaMimeType, message.mediaFileName, message.id)
+                                        }
+                                    },
                             ) {
                                 Text(
                                     "用其他 App 打开",
@@ -234,7 +407,15 @@ internal fun AndroidMediaViewer(
                                 color = Color.White.copy(alpha = 0.16f),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { shareMediaFile(context, file!!, message.mediaMimeType) },
+                                    .clickable {
+                                        val sourceFile = file ?: return@clickable
+                                        scope.launch {
+                                            val staged = withContext(Dispatchers.IO) {
+                                                stageMediaFileForSharing(context, sourceFile, message.mediaFileName, message.id)
+                                            }
+                                            shareMediaFile(context, staged, message.mediaMimeType, message.mediaFileName, message.id)
+                                        }
+                                    },
                             ) {
                                 Text(
                                     "分享文件",
@@ -249,6 +430,75 @@ internal fun AndroidMediaViewer(
                 }
             }
         }
+    }
+}
+
+internal fun clampMediaZoomScale(rawScale: Float): Float =
+    if (!rawScale.isFinite()) 1f else rawScale.coerceIn(1f, 5f)
+
+internal fun clampMediaPanOffset(
+    proposed: Offset,
+    scale: Float,
+    viewportWidth: Int,
+    viewportHeight: Int,
+): Offset {
+    val safeScale = clampMediaZoomScale(scale)
+    if (safeScale <= 1f || viewportWidth <= 0 || viewportHeight <= 0) return Offset.Zero
+    val maxX = ((viewportWidth * (safeScale - 1f)) / 2f).coerceAtLeast(0f)
+    val maxY = ((viewportHeight * (safeScale - 1f)) / 2f).coerceAtLeast(0f)
+    val safeX = if (proposed.x.isFinite()) proposed.x else 0f
+    val safeY = if (proposed.y.isFinite()) proposed.y else 0f
+    return Offset(
+        x = safeX.coerceIn(-maxX, maxX),
+        y = safeY.coerceIn(-maxY, maxY),
+    )
+}
+
+internal fun saveMediaToGalleryOrDownloads(
+    context: Context,
+    sourceFile: File,
+    contentType: String,
+    mimeType: String?,
+    displayName: String,
+): Result<String> = runCatching {
+    require(sourceFile.isFile && sourceFile.length() > 0L) { "媒体文件不存在或为空" }
+    val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: when {
+        contentType == "photo" -> "image/jpeg"
+        contentType == "video" || contentType == "videoNote" -> "video/mp4"
+        contentType == "voice" || contentType == "audio" -> "audio/mp4"
+        else -> "application/octet-stream"
+    }
+    val (collectionUri, relativePath, bucketLabel) = when {
+        contentType == "photo" || resolvedMime.startsWith("image/", ignoreCase = true) ->
+            Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_PICTURES}/Fabushi", "Pictures/Fabushi")
+        contentType == "video" || contentType == "videoNote" || resolvedMime.startsWith("video/", ignoreCase = true) ->
+            Triple(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/Fabushi", "Movies/Fabushi")
+        else ->
+            Triple(MediaStore.Downloads.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_DOWNLOADS}/Fabushi", "Downloads/Fabushi")
+    }
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+        put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val insertedUri = resolver.insert(collectionUri, values)
+        ?: error("MediaStore 拒绝创建目标条目")
+    try {
+        resolver.openOutputStream(insertedUri)?.use { output ->
+            sourceFile.inputStream().buffered().use { input ->
+                input.copyTo(output)
+            }
+        } ?: error("无法打开 MediaStore 输出流")
+        val finalizeValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        resolver.update(insertedUri, finalizeValues, null, null)
+        "$bucketLabel/$displayName"
+    } catch (err: Throwable) {
+        runCatching { resolver.delete(insertedUri, null, null) }
+        throw err
     }
 }
 
@@ -316,25 +566,61 @@ private fun writeMediaCache(context: Context, message: ChatMessage, bytes: ByteA
     return File(directory, name).apply { writeBytes(bytes) }
 }
 
+internal fun stageMediaFileForSharing(
+    context: Context,
+    file: File,
+    rawFileName: String?,
+    messageId: String,
+): File {
+    val mediaCacheDir = runCatching { File(context.filesDir, "media_cache").canonicalFile }.getOrNull()
+    val canonicalFile = runCatching { file.canonicalFile }.getOrNull()
+    val isInRustMediaCache = mediaCacheDir != null && canonicalFile != null && (
+        canonicalFile.parentFile == mediaCacheDir ||
+            canonicalFile.path.startsWith(mediaCacheDir.path + File.separator)
+        )
+    if (!isInRustMediaCache) return file
+    return runCatching {
+        val stageDir = File(context.cacheDir, "fabushi-media").apply { mkdirs() }
+        val safeName = sanitizeMediaCacheFileName(rawFileName, messageId)
+        val staged = File(stageDir, safeName)
+        file.copyTo(staged, overwrite = true)
+        if (staged.isFile && staged.length() == file.length()) staged else file
+    }.getOrDefault(file)
+}
+
 private fun mediaUri(context: Context, file: File): Uri =
     FileProvider.getUriForFile(context, "${context.packageName}.media", file)
 
-private fun openMediaFile(context: Context, file: File, mimeType: String?) {
+private fun openMediaFile(
+    context: Context,
+    file: File,
+    mimeType: String?,
+    rawFileName: String? = null,
+    messageId: String = "",
+) {
+    val resolvedFile = stageMediaFileForSharing(context, file, rawFileName, messageId)
     val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(mediaUri(context, file), mimeType ?: "application/octet-stream")
+        setDataAndType(mediaUri(context, resolvedFile), mimeType ?: "application/octet-stream")
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     try {
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
-        shareMediaFile(context, file, mimeType)
+        shareMediaFile(context, resolvedFile, mimeType, rawFileName, messageId)
     }
 }
 
-private fun shareMediaFile(context: Context, file: File, mimeType: String?) {
+private fun shareMediaFile(
+    context: Context,
+    file: File,
+    mimeType: String?,
+    rawFileName: String? = null,
+    messageId: String = "",
+) {
+    val resolvedFile = stageMediaFileForSharing(context, file, rawFileName, messageId)
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = mimeType ?: "application/octet-stream"
-        putExtra(Intent.EXTRA_STREAM, mediaUri(context, file))
+        putExtra(Intent.EXTRA_STREAM, mediaUri(context, resolvedFile))
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(Intent.createChooser(intent, "分享文件"))

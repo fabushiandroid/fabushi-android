@@ -70,6 +70,8 @@ fun TonWalletScreen(
     onEmulateTonConnect: (String) -> Unit,
     onResolveTonConnect: (Boolean) -> Unit,
     onBack: () -> Unit,
+    billingState: BillingSubscriptionUiState? = null,
+    onOpenBilling: (() -> Unit)? = null,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -150,6 +152,48 @@ fun TonWalletScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (billingState != null || onOpenBilling != null) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.modalBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(16.dp)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = if (strings.isEnglish) "Subscription & Stars" else "订阅额度与 Stars",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                )
+                                val planLine = if (billingState != null && billingState.lastSyncedAtMs > 0L) {
+                                    "${billingState.activePlanId.uppercase()} · ${formatBillingCents(billingState.creditBalanceCents, billingState.currency)} · Stars: ${walletState.starsBalance}"
+                                } else {
+                                    "Stars: ${walletState.starsBalance}"
+                                }
+                                Text(
+                                    text = planLine,
+                                    color = palette.secondaryText,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (onOpenBilling != null) {
+                                OutlinedButton(onClick = onOpenBilling) {
+                                    Text(if (strings.isEnglish) "Manage" else "管理", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!hasAddress) {
                 item {
                     Surface(
@@ -359,7 +403,11 @@ fun TonWalletScreen(
                                     glyph = TelegramGlyph.RETRY_REFRESH,
                                     onClick = {
                                         onSwapTonToUsdt(0.0)
-                                        showUnavailableInfo = "DEX 闪兑合约暂未接入链上执行，已保持真实余额不变。"
+                                        showUnavailableInfo = if (strings.isEnglish) {
+                                            "On-chain DEX swap is not connected on this build. Your real balance remains unchanged."
+                                        } else {
+                                            "DEX 闪兑合约暂未接入链上执行，已保持真实余额不变。"
+                                        }
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -368,7 +416,11 @@ fun TonWalletScreen(
                                     glyph = TelegramGlyph.LOCK_CLOSED,
                                     onClick = {
                                         onStakeTon(0.0)
-                                        showUnavailableInfo = "TON 流动性质押合约暂未接入链上执行，已保持真实余额不变。"
+                                        showUnavailableInfo = if (strings.isEnglish) {
+                                            "On-chain TON liquid staking is not connected on this build. Your real balance remains unchanged."
+                                        } else {
+                                            "TON 流动性质押合约暂未接入链上执行，已保持真实余额不变。"
+                                        }
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -798,7 +850,7 @@ fun TonWalletScreen(
             containerColor = palette.modalBg,
             titleContentColor = palette.primaryText,
             textContentColor = palette.secondaryText,
-            title = { Text("功能暂未开放") },
+            title = { Text(if (strings.isEnglish) "Feature Unavailable" else "功能暂未开放") },
             text = { Text(msg) },
             confirmButton = {
                 TextButton(onClick = { showUnavailableInfo = null }) {

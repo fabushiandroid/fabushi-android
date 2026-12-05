@@ -298,14 +298,23 @@ object ContextUsageEngine {
             ContextCategorySlice(ContextCategory.OTHER, otherTokens),
         ).filter { it.tokens > 0L }
 
-        val totalUsed = rawSlices.sumOf { it.tokens }.coerceAtMost(window)
+        val preserveServerReported = existing != null &&
+            !existing.estimated &&
+            existing.usedTokens >= 0L &&
+            (lastCompactionIdx >= 0 && activeMessages.none { it.contentType != "service" && it.contentType != "context_compaction" })
+
+        val totalUsed = if (preserveServerReported) {
+            existing!!.usedTokens.coerceAtMost(window)
+        } else {
+            rawSlices.sumOf { it.tokens }.coerceAtMost(window)
+        }
 
         return (existing ?: ContextUsageState(chatId = chat.id)).copy(
             chatId = chat.id,
             model = model,
             usedTokens = totalUsed,
             windowTokens = window,
-            estimated = true,
+            estimated = !preserveServerReported,
             categories = rawSlices,
         )
     }

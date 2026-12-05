@@ -73,12 +73,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONObject
 
-private enum class DharmaWorkspaceTab(val label: String) {
-    GLOBE("🌍 3D 地球供养"),
-    PRAYER_WHEEL("☸️ 摩尼转经轮"),
-    SUTRAS_TIMER("📖 经藏禅修"),
-    MERIT_AI("🏆 功德与法义AI"),
+private enum class DharmaWorkspaceTab(
+    val labelZh: String,
+    val labelEn: String,
+    val glyph: TelegramGlyph,
+) {
+    GLOBE("3D 地球供养", "3D Offering Globe", TelegramGlyph.LOCATION_PIN),
+    PRAYER_WHEEL("摩尼转经轮", "Prayer Wheel", TelegramGlyph.DHARMA_WHEEL),
+    SUTRAS_TIMER("经藏禅修", "Sutras & Timer", TelegramGlyph.BOOKMARK_SAVED),
+    MERIT_AI("功德与法义 AI", "Merit & Dharma AI", TelegramGlyph.HERMES_SPARK),
 }
+
+internal fun resolveGlobalDharmaTabLabels(isEnglish: Boolean): List<String> =
+    DharmaWorkspaceTab.entries.map { if (isEnglish) it.labelEn else it.labelZh }
 
 @Composable
 fun GlobalDharmaMiniAppScreen(
@@ -91,7 +98,9 @@ fun GlobalDharmaMiniAppScreen(
     onAskDharmaAi: (String) -> Unit,
     onMinimizeToPip: () -> Unit = {},
     onBack: () -> Unit,
+    uiLanguage: String? = null,
 ) {
+    val isEnglish = uiLanguage?.let(::isEnglishLanguage) ?: LocalAppleUiStrings.current.isEnglish
     var showWebMcpHost by remember { mutableStateOf(false) }
     if (showWebMcpHost) {
         val plugin = remember {
@@ -164,15 +173,23 @@ fun GlobalDharmaMiniAppScreen(
             Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "全球法布施 · 十方光明坛城",
+                    text = if (isEnglish) "Global Dandelion · Dharma Mandala" else "全球法布施 · 十方光明坛城",
                     color = Color(0xFFFFF4D4),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "全球累计供养 ${"%,d".format(dharmaState.totalGlobalOfferings)} 盏 · 我的功德 ${dharmaState.myMeritPoints}",
+                    text = if (isEnglish) {
+                        "Global ${"%,d".format(dharmaState.totalGlobalOfferings)} lamps · My Merit ${dharmaState.myMeritPoints}"
+                    } else {
+                        "全球累计供养 ${"%,d".format(dharmaState.totalGlobalOfferings)} 盏 · 我的功德 ${dharmaState.myMeritPoints}"
+                    },
                     color = Color(0xFFD9B468),
                     fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Surface(
@@ -183,7 +200,7 @@ fun GlobalDharmaMiniAppScreen(
                     .testTag("global-dharma-minimize-pip"),
             ) {
                 Text(
-                    text = "悬浮 PiP",
+                    text = if (isEnglish) "PiP" else "悬浮 PiP",
                     color = Color(0xFF9CD1FF),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -208,7 +225,7 @@ fun GlobalDharmaMiniAppScreen(
             }
         }
 
-        // 4 Sub-Tab Switcher
+        // 4 Sub-Tab Switcher (localized EN/ZH with crisp vector icons, zero raw emoji chrome)
         LazyRow(
             contentPadding = PaddingValues(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -216,18 +233,25 @@ fun GlobalDharmaMiniAppScreen(
         ) {
             items(DharmaWorkspaceTab.entries) { tab ->
                 val selected = activeTab == tab
+                val contentTint = if (selected) Color(0xFF1A1205) else Color(0xFFE8DFC8)
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = if (selected) Color(0xFFD99B26) else Color.White.copy(alpha = 0.08f),
                     modifier = Modifier.clickable { activeTab = tab },
                 ) {
-                    Text(
-                        text = tab.label,
-                        color = if (selected) Color(0xFF1A1205) else Color(0xFFE8DFC8),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TelegramIcon(glyph = tab.glyph, tint = contentTint, size = 15.dp)
+                        Text(
+                            text = if (isEnglish) tab.labelEn else tab.labelZh,
+                            color = contentTint,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                    }
                 }
             }
         }
@@ -235,23 +259,27 @@ fun GlobalDharmaMiniAppScreen(
         when (activeTab) {
             DharmaWorkspaceTab.GLOBE -> EarthOfferingGlobeTab(
                 dharmaState = dharmaState,
+                isEnglish = isEnglish,
                 onSelectCountry = onSelectCountry,
                 onOfferDharma = onOfferDharma,
             )
 
             DharmaWorkspaceTab.PRAYER_WHEEL -> ZenSpinningPrayerWheelTab(
                 dharmaState = dharmaState,
+                isEnglish = isEnglish,
                 onRecordWheelSpin = onRecordWheelSpin,
             )
 
             DharmaWorkspaceTab.SUTRAS_TIMER -> SutrasAndMeditationTab(
                 dharmaState = dharmaState,
+                isEnglish = isEnglish,
                 onTapWoodenFish = onTapWoodenFish,
                 onCompletePractice = onCompletePractice,
             )
 
             DharmaWorkspaceTab.MERIT_AI -> MeritLeaderboardAndAiTab(
                 dharmaState = dharmaState,
+                isEnglish = isEnglish,
                 onAskDharmaAi = onAskDharmaAi,
             )
         }
@@ -272,6 +300,7 @@ private data class ProjectedNode(
 @Composable
 private fun EarthOfferingGlobeTab(
     dharmaState: GlobalDharmaUiState,
+    isEnglish: Boolean,
     onSelectCountry: (String) -> Unit,
     onOfferDharma: (String, String) -> Unit,
 ) {
@@ -481,7 +510,7 @@ private fun EarthOfferingGlobeTab(
                     color = Color.Black.copy(alpha = 0.48f),
                 ) {
                     Text(
-                        text = "已收录 ${dharmaState.countries.size} 个国家与地区",
+                        text = if (isEnglish) "${dharmaState.countries.size} countries & regions" else "已收录 ${dharmaState.countries.size} 个国家与地区",
                         color = Color(0xFFF7D070),
                         fontSize = 11.sp,
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
@@ -501,7 +530,11 @@ private fun EarthOfferingGlobeTab(
                     modifier = Modifier.clickable { autoRotate = !autoRotate },
                 ) {
                     Text(
-                        text = if (autoRotate) "⏸ 暂停自转" else "▶ 自动自转",
+                        text = if (autoRotate) {
+                            if (isEnglish) "Pause Spin" else "暂停自转"
+                        } else {
+                            if (isEnglish) "Auto Spin" else "自动自转"
+                        },
                         color = Color.White,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -545,13 +578,17 @@ private fun EarthOfferingGlobeTab(
             if (selectedCountry == null) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "正在加载真实国家/地区地理数据…",
+                        text = if (isEnglish) "Loading country & region geo data…" else "正在加载真实国家/地区地理数据…",
                         color = Color(0xFFFFF4D4),
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 15.sp,
                     )
                     Text(
-                        text = "国家列表来自本地 Rust 地理数据库，加载完成后即可选择任意国家点亮法灯。",
+                        text = if (isEnglish) {
+                            "Countries load from the local Rust geo database. Select any country once loaded to light a Dharma lamp."
+                        } else {
+                            "国家列表来自本地 Rust 地理数据库，加载完成后即可选择任意国家点亮法灯。"
+                        },
                         color = Color(0xFFB8C7DC),
                         fontSize = 12.sp,
                     )
@@ -565,23 +602,39 @@ private fun EarthOfferingGlobeTab(
                     ) {
                         Column {
                             Text(
-                                text = "${selectedCountry.nameZh} · ${selectedCountry.nameEn} (${selectedCountry.code})",
+                                text = if (isEnglish) {
+                                    "${selectedCountry.nameEn} (${selectedCountry.code})"
+                                } else {
+                                    "${selectedCountry.nameZh} · ${selectedCountry.nameEn} (${selectedCountry.code})"
+                                },
                                 color = Color(0xFFFFF4D4),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp,
                             )
                             Text(
-                                text = "${selectedCountry.region} · 坐标 (%.1f°, %.1f°) · 已点亮 ${"%,d".format(selectedCountry.offeringsCount)} 盏".format(
-                                    selectedCountry.latitude,
-                                    selectedCountry.longitude,
-                                ),
+                                text = if (isEnglish) {
+                                    "${selectedCountry.region} · (%.1f°, %.1f°) · ${"%,d".format(selectedCountry.offeringsCount)} lamps lit".format(
+                                        selectedCountry.latitude,
+                                        selectedCountry.longitude,
+                                    )
+                                } else {
+                                    "${selectedCountry.region} · 坐标 (%.1f°, %.1f°) · 已点亮 ${"%,d".format(selectedCountry.offeringsCount)} 盏".format(
+                                        selectedCountry.latitude,
+                                        selectedCountry.longitude,
+                                    )
+                                },
                                 color = Color(0xFFB8C7DC),
                                 fontSize = 12.sp,
                             )
                         }
                         if (selectedCountry.lampLitByMe) {
                             Surface(shape = RoundedCornerShape(10.dp), color = Color(0x33FFB300)) {
-                                Text("已供灯", color = Color(0xFFFFD54F), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                                Text(
+                                    text = if (isEnglish) "Lamp Lit" else "已供灯",
+                                    color = Color(0xFFFFD54F),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
                             }
                         }
                     }
@@ -589,8 +642,17 @@ private fun EarthOfferingGlobeTab(
                     OutlinedTextField(
                         value = blessingInput,
                         onValueChange = { blessingInput = it },
-                        label = { Text("回向祈愿文") },
-                        placeholder = { Text("愿以此心灯遍照十方，世界和平，众生安乐", color = Color(0x88FFF4D4)) },
+                        label = { Text(if (isEnglish) "Dedication & Blessing" else "回向祈愿文") },
+                        placeholder = {
+                            Text(
+                                text = if (isEnglish) {
+                                    "May this lamp illuminate all directions with peace and well-being"
+                                } else {
+                                    "愿以此心灯遍照十方，世界和平，众生安乐"
+                                },
+                                color = Color(0x88FFF4D4),
+                            )
+                        },
                         singleLine = true,
                         colors = dharmaInputColors,
                         modifier = Modifier.fillMaxWidth(),
@@ -603,7 +665,14 @@ private fun EarthOfferingGlobeTab(
                             .fillMaxWidth()
                             .testTag("global-dharma-offer-button"),
                     ) {
-                        Text("向 ${selectedCountry.nameZh} 点亮祈福法灯 (+18 功德)", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (isEnglish) {
+                                "Light Dharma Lamp for ${selectedCountry.nameEn} (+18 Merit)"
+                            } else {
+                                "向 ${selectedCountry.nameZh} 点亮祈福法灯 (+18 功德)"
+                            },
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
@@ -616,9 +685,13 @@ private fun EarthOfferingGlobeTab(
             placeholder = {
                 Text(
                     text = if (dharmaState.countries.isNotEmpty()) {
-                        "搜索 ${dharmaState.countries.size} 个国家/地区名称或 ISO 代码…"
+                        if (isEnglish) {
+                            "Search ${dharmaState.countries.size} countries or ISO codes…"
+                        } else {
+                            "搜索 ${dharmaState.countries.size} 个国家/地区名称或 ISO 代码…"
+                        }
                     } else {
-                        "搜索国家/地区名称或 ISO 代码…"
+                        if (isEnglish) "Search countries or ISO codes…" else "搜索国家/地区名称或 ISO 代码…"
                     },
                     color = Color(0x88FFF4D4),
                 )
@@ -642,7 +715,7 @@ private fun EarthOfferingGlobeTab(
                     },
                 ) {
                     Text(
-                        text = "${c.nameZh} (${c.code})",
+                        text = if (isEnglish) "${c.nameEn} (${c.code})" else "${c.nameZh} (${c.code})",
                         color = if (isSel) Color(0xFF1A1205) else Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -663,6 +736,7 @@ private fun EarthOfferingGlobeTab(
 @Composable
 private fun ZenSpinningPrayerWheelTab(
     dharmaState: GlobalDharmaUiState,
+    isEnglish: Boolean,
     onRecordWheelSpin: (Int) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -702,7 +776,7 @@ private fun ZenSpinningPrayerWheelTab(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
-            text = "嗡 嘛 呢 叭 咪 吽 · OM MANI PADME HUM",
+            text = if (isEnglish) "OM MANI PADME HUM" else "嗡 嘛 呢 叭 咪 吽 · OM MANI PADME HUM",
             color = Color(0xFFF7D070),
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,
@@ -751,16 +825,33 @@ private fun ZenSpinningPrayerWheelTab(
             }
         }
 
+        val rpm = (abs(angularVelocity) * 9.55f).toInt()
         Text(
-            text = "左右滑动或轻触经轮加速顺时针旋转 · 当前转速 ${(abs(angularVelocity) * 9.55f).toInt()} RPM",
+            text = if (isEnglish) {
+                "Swipe or tap the wheel to spin clockwise · $rpm RPM"
+            } else {
+                "左右滑动或轻触经轮加速顺时针旋转 · 当前转速 $rpm RPM"
+            },
             color = Color(0xFFB8C7DC),
             fontSize = 12.sp,
         )
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-            DharmaMetricBox("转经总圈数", "${dharmaState.prayerWheelSpins} 圈", Modifier.weight(1f))
-            DharmaMetricBox("持诵真言数", "${dharmaState.mantraCount} 遍", Modifier.weight(1f))
-            DharmaMetricBox("累积功德", "${dharmaState.myMeritPoints}", Modifier.weight(1f))
+            DharmaMetricBox(
+                label = if (isEnglish) "Total Spins" else "转经总圈数",
+                value = if (isEnglish) "${dharmaState.prayerWheelSpins}" else "${dharmaState.prayerWheelSpins} 圈",
+                modifier = Modifier.weight(1f),
+            )
+            DharmaMetricBox(
+                label = if (isEnglish) "Mantras" else "持诵真言数",
+                value = if (isEnglish) "${dharmaState.mantraCount}" else "${dharmaState.mantraCount} 遍",
+                modifier = Modifier.weight(1f),
+            )
+            DharmaMetricBox(
+                label = if (isEnglish) "Merit" else "累积功德",
+                value = "${dharmaState.myMeritPoints}",
+                modifier = Modifier.weight(1f),
+            )
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -769,14 +860,20 @@ private fun ZenSpinningPrayerWheelTab(
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD99B26), contentColor = Color(0xFF1A1205)),
                 modifier = Modifier.weight(1f),
             ) {
-                Text("🙏 拨动经轮祈福", fontWeight = FontWeight.Bold)
+                Text(if (isEnglish) "Spin Wheel" else "拨动经轮祈福", fontWeight = FontWeight.Bold)
             }
             Button(
                 onClick = { autoSpinConstant = !autoSpinConstant },
                 colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.14f), contentColor = Color.White),
                 modifier = Modifier.weight(1f),
             ) {
-                Text(if (autoSpinConstant) "♾ 恒转模式：开启" else "♾ 恒转模式：手动")
+                Text(
+                    text = if (autoSpinConstant) {
+                        if (isEnglish) "Continuous: On" else "恒转模式：开启"
+                    } else {
+                        if (isEnglish) "Continuous: Manual" else "恒转模式：手动"
+                    },
+                )
             }
         }
     }
@@ -789,6 +886,7 @@ private fun ZenSpinningPrayerWheelTab(
 @Composable
 private fun SutrasAndMeditationTab(
     dharmaState: GlobalDharmaUiState,
+    isEnglish: Boolean,
     onTapWoodenFish: () -> Unit,
     onCompletePractice: (Int) -> Unit,
 ) {
@@ -844,7 +942,7 @@ private fun SutrasAndMeditationTab(
         Surface(shape = RoundedCornerShape(18.dp), color = Color.White.copy(alpha = 0.07f), modifier = Modifier.fillMaxWidth()) {
             if (activeSutra == null) {
                 Box(modifier = Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                    Text("暂无经典文本", color = Color(0xFFB8C7DC), fontSize = 13.sp)
+                    Text(if (isEnglish) "No sutra texts loaded" else "暂无经典文本", color = Color(0xFFB8C7DC), fontSize = 13.sp)
                 }
             } else {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -870,7 +968,7 @@ private fun SutrasAndMeditationTab(
                     )
                     Surface(shape = RoundedCornerShape(10.dp), color = Color(0x26FFD54F), modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "回向偈：${activeSutra.dedicationVerse}",
+                            text = if (isEnglish) "Dedication: ${activeSutra.dedicationVerse}" else "回向偈：${activeSutra.dedicationVerse}",
                             color = Color(0xFFFFECB3),
                             fontSize = 13.sp,
                             modifier = Modifier.padding(10.dp),
@@ -896,10 +994,10 @@ private fun SutrasAndMeditationTab(
                     modifier = Modifier.padding(14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text("🪵 电子木鱼", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(if (isEnglish) "Wooden Fish" else "电子木鱼", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.height(6.dp))
                     Text("${dharmaState.woodenFishHits}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 26.sp)
-                    Text("轻触敲击 · 功德 +1", color = Color(0xFFB8C7DC), fontSize = 11.sp)
+                    Text(if (isEnglish) "Tap to strike · Merit +1" else "轻触敲击 · 功德 +1", color = Color(0xFFB8C7DC), fontSize = 11.sp)
                 }
             }
 
@@ -909,7 +1007,16 @@ private fun SutrasAndMeditationTab(
                 modifier = Modifier.weight(1.3f),
             ) {
                 Column(modifier = Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("🪷 正念共修计时 (累计 ${dharmaState.practiceMinutesTotal}m)", color = Color(0xFFF7D070), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isEnglish) {
+                            "Meditation Timer (Total ${dharmaState.practiceMinutesTotal}m)"
+                        } else {
+                            "正念共修计时 (累计 ${dharmaState.practiceMinutesTotal}m)"
+                        },
+                        color = Color(0xFFF7D070),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = "%02d:%02d".format(remainingSeconds / 60, remainingSeconds % 60),
@@ -939,7 +1046,15 @@ private fun SutrasAndMeditationTab(
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD99B26), contentColor = Color.Black),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            Text(if (timerRunning) "暂停" else "开始", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (timerRunning) {
+                                    if (isEnglish) "Pause" else "暂停"
+                                } else {
+                                    if (isEnglish) "Start" else "开始"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
                         Button(
                             onClick = {
@@ -949,7 +1064,7 @@ private fun SutrasAndMeditationTab(
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.14f), contentColor = Color.White),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            Text("圆满回向", fontSize = 12.sp)
+                            Text(if (isEnglish) "Dedicate" else "圆满回向", fontSize = 12.sp)
                         }
                     }
                 }
@@ -965,6 +1080,7 @@ private fun SutrasAndMeditationTab(
 @Composable
 private fun MeritLeaderboardAndAiTab(
     dharmaState: GlobalDharmaUiState,
+    isEnglish: Boolean,
     onAskDharmaAi: (String) -> Unit,
 ) {
     var question by remember { mutableStateOf("") }
@@ -983,12 +1099,16 @@ private fun MeritLeaderboardAndAiTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Text("修行成就勋章", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(if (isEnglish) "Practice Achievements" else "修行成就勋章", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
             Spacer(Modifier.height(8.dp))
             if (dharmaState.achievements.isEmpty()) {
                 Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "开始供灯、转经或禅修后将记录您的真实修行成就。",
+                        text = if (isEnglish) {
+                            "Your real practice milestones will appear here as you offer lamps, spin the wheel, or meditate."
+                        } else {
+                            "开始供灯、转经或禅修后将记录您的真实修行成就。"
+                        },
                         color = Color(0xFFB8C7DC),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(12.dp),
@@ -1013,13 +1133,13 @@ private fun MeritLeaderboardAndAiTab(
         }
 
         item {
-            Text("全球共修功德随喜榜", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(if (isEnglish) "Global Merit Leaderboard" else "全球共修功德随喜榜", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
         }
         if (dharmaState.leaderboard.isEmpty()) {
             item {
                 Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "暂无共修排行数据。",
+                        text = if (isEnglish) "No leaderboard entries yet." else "暂无共修排行数据。",
                         color = Color(0xFFB8C7DC),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(12.dp),
@@ -1038,23 +1158,32 @@ private fun MeritLeaderboardAndAiTab(
                             Text("#${row.rank}", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.width(32.dp))
                             Column {
                                 Text("${row.name} (${row.countryCode})", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Text("转经 ${row.wheelsSpun} 圈", color = Color(0xFFB8C7DC), fontSize = 11.sp)
+                                Text(if (isEnglish) "${row.wheelsSpun} spins" else "转经 ${row.wheelsSpun} 圈", color = Color(0xFFB8C7DC), fontSize = 11.sp)
                             }
                         }
-                        Text("${"%,d".format(row.meritPoints)} 功德", color = Color(0xFFFFD54F), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = if (isEnglish) "${"%,d".format(row.meritPoints)} Merit" else "${"%,d".format(row.meritPoints)} 功德",
+                            color = Color(0xFFFFD54F),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
                     }
                 }
             }
         }
 
         item {
-            Text("AI 法义问答", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(if (isEnglish) "Dharma AI Q&A" else "AI 法义问答", color = Color(0xFFF7D070), fontWeight = FontWeight.Bold, fontSize = 15.sp)
         }
         if (dharmaState.aiDharmaMessages.isEmpty()) {
             item {
                 Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "法义问答通过已配置的 Magpie AI 网关通道实时调用大模型；若尚未配置 API Key，将返回明确提示而非预设话术。",
+                        text = if (isEnglish) {
+                            "Questions route live through your configured Magpie AI gateway; if no API key is set, a clear setup notice is shown instead of canned text."
+                        } else {
+                            "法义问答通过已配置的 Magpie AI 网关通道实时调用大模型；若尚未配置 API Key，将返回明确提示而非预设话术。"
+                        },
                         color = Color(0xFFB8C7DC),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(12.dp),
@@ -1069,7 +1198,7 @@ private fun MeritLeaderboardAndAiTab(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "${if (isUser) "请益：" else "答疑："}$msg",
+                        text = "${if (isEnglish) (if (isUser) "Ask: " else "Answer: ") else (if (isUser) "请益：" else "答疑：")}$msg",
                         color = Color.White,
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
@@ -1083,7 +1212,16 @@ private fun MeritLeaderboardAndAiTab(
                 OutlinedTextField(
                     value = question,
                     onValueChange = { question = it },
-                    placeholder = { Text("请益《心经》《金刚经》或日常正念修持…", color = Color(0x88FFF4D4)) },
+                    placeholder = {
+                        Text(
+                            text = if (isEnglish) {
+                                "Ask about the Heart Sutra, Diamond Sutra, or mindfulness…"
+                            } else {
+                                "请益《心经》《金刚经》或日常正念修持…"
+                            },
+                            color = Color(0x88FFF4D4),
+                        )
+                    },
                     singleLine = true,
                     colors = aiInputColors,
                     modifier = Modifier.weight(1f),
@@ -1097,7 +1235,7 @@ private fun MeritLeaderboardAndAiTab(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD99B26), contentColor = Color.Black),
                 ) {
-                    Text("请益", fontWeight = FontWeight.Bold)
+                    Text(if (isEnglish) "Ask" else "请益", fontWeight = FontWeight.Bold)
                 }
             }
         }

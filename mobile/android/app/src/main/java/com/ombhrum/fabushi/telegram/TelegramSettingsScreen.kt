@@ -1,6 +1,14 @@
 package com.ombhrum.fabushi.telegram
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,13 +56,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ombhrum.fabushi.AndroidUpdatePhase
 import com.ombhrum.fabushi.AndroidUpdateUiState
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
- * Apple iOS Grouped Inset Settings Screen (`F15`, Master Spec §8.8).
- * Features truthful authenticated profile, real server active sessions (`GET/DELETE /api/v1/auth/sessions*`),
- * working Sign Out, live `zh-CN` <-> `en-US` language switching, Apple Day/Night/Tinted + Desktop v1.6.6
- * 8 accent swatches, and real `cacheDir` measurement/clearing.
+ * Apple iOS Grouped Inset Settings Screen (`F15`, `F02`, `F10`, `F34`):
+ * Features truthful authenticated profile, Multi-Account Plush Switcher, real server active sessions,
+ * working Sign Out, live `zh-CN` <-> `en-US` switching, 4-tab Appearance Studio + Custom JSON Themes,
+ * haptics & reduced-motion controls, and real `cacheDir` measurement/clearing.
  */
 @Composable
 fun TelegramSettingsScreen(
@@ -90,72 +99,112 @@ fun TelegramSettingsScreen(
     onOpenUsage: () -> Unit = {},
     onOpenRoutines: () -> Unit = {},
     onOpenWhatsNew: () -> Unit = {},
+    onValidateCustomTheme: ((String) -> Result<JSONObject>)? = null,
+    onSaveCustomTheme: (String) -> Unit = {},
+    onDeleteCustomTheme: (String) -> Unit = {},
+    onRefreshCustomThemes: () -> Unit = {},
+    onSwitchAccount: (String) -> Unit = {},
+    onAddAccount: (displayName: String, phone: String, username: String) -> Unit = { _, _, _ -> },
+    onOpenBilling: () -> Unit = {},
+    onOpenCommunity: () -> Unit = {},
+    onOpenContentHub: () -> Unit = {},
+    onOpenOrca: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
     val page = state.settingsPage
+    val reducedMotion = state.themeSettings.chatDetails.reducedMotion
 
     BackHandler {
         if (page == TelegramSettingsPage.OVERVIEW) onBackToHome()
         else onSelectPage(TelegramSettingsPage.OVERVIEW)
     }
 
-    Column(
+    AnimatedContent(
+        targetState = page,
+        transitionSpec = {
+            if (reducedMotion) {
+                fadeIn(snap(0)) togetherWith fadeOut(snap(0))
+            } else {
+                val forward = targetState != TelegramSettingsPage.OVERVIEW && initialState == TelegramSettingsPage.OVERVIEW
+                if (forward) {
+                    (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(150)))
+                } else {
+                    (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(tween(200)) { it / 6 } + fadeOut(tween(150)))
+                }
+            }
+        },
+        label = "settingsPageTransition",
         modifier = Modifier
             .fillMaxSize()
             .background(palette.groupedBackground)
             .testTag("telegram-settings-screen"),
-    ) {
-        if (page == TelegramSettingsPage.OVERVIEW) {
-            SettingsOverviewContent(
-                state = state,
-                updateState = updateState,
-                onSelectPage = onSelectPage,
-                onOpenTonWallet = onOpenTonWallet,
-                onOpenGlobalDharma = onOpenGlobalDharma,
-                onCheckForUpdates = onCheckForUpdates,
-                onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
-                onSignOut = onSignOut,
-                onOpenMarketplace = onOpenMarketplace,
-                onOpenUsage = onOpenUsage,
-                onOpenRoutines = onOpenRoutines,
-                onOpenWhatsNew = onOpenWhatsNew,
-            )
-        } else {
-            AppleSubPageHeader(
-                title = localizedPageTitle(page, strings),
-                backLabel = strings.settingsTitle,
-                onBack = { onSelectPage(TelegramSettingsPage.OVERVIEW) },
-            )
-            if (page == TelegramSettingsPage.AI_PROVIDERS) {
-                AiProvidersSettingsContent(
-                    gatewayState = state.magpieGateway,
-                    onSetStrategy = onSetMagpieStrategy,
-                    onConfigureProvider = onConfigureAiProvider,
-                    onSyncModelsDev = onSyncModelsDev,
+    ) { targetPage ->
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (targetPage == TelegramSettingsPage.OVERVIEW) {
+                SettingsOverviewContent(
+                    state = state,
+                    updateState = updateState,
+                    onSelectPage = onSelectPage,
+                    onOpenTonWallet = onOpenTonWallet,
+                    onOpenGlobalDharma = onOpenGlobalDharma,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+                    onSignOut = onSignOut,
+                    onOpenMarketplace = onOpenMarketplace,
+                    onOpenUsage = onOpenUsage,
+                    onOpenRoutines = onOpenRoutines,
+                    onOpenWhatsNew = onOpenWhatsNew,
+                    onSwitchAccount = onSwitchAccount,
+                    onAddAccount = onAddAccount,
+                    onOpenBilling = onOpenBilling,
+                    onOpenCommunity = onOpenCommunity,
+                    onOpenContentHub = onOpenContentHub,
+                    onOpenOrca = onOpenOrca,
                 )
             } else {
-                SettingsSubPageContent(
-                    page = page,
-                    state = state,
-                    onUpdateProfile = onUpdateProfile,
-                    onUpdateTheme = onUpdateTheme,
-                    onConfigurePasscode = onConfigurePasscode,
-                    onDisablePasscode = onDisablePasscode,
-                    onLockAppNow = onLockAppNow,
-                    onClearLocalMediaCache = onClearLocalMediaCache,
-                    onUpsertCustomFolder = onUpsertCustomFolder,
-                    onDeleteCustomFolder = onDeleteCustomFolder,
-                    onUpdatePowerAndNotifications = onUpdatePowerAndNotifications,
-                    onUpdateLanguageAndTranslate = onUpdateLanguageAndTranslate,
-                    onConfigureServerEndpoint = onConfigureServerEndpoint,
-                    onOpenTonWallet = onOpenTonWallet,
-                    onInitSplitKeyVault = onInitSplitKeyVault,
-                    onRequestDeviceVaultSync = onRequestDeviceVaultSync,
-                    onRefreshSessions = onRefreshSessions,
-                    onRevokeSession = onRevokeSession,
-                    onRevokeOtherSessions = onRevokeOtherSessions,
+                AppleSubPageHeader(
+                    title = localizedPageTitle(targetPage, strings),
+                    backLabel = strings.settingsTitle,
+                    onBack = { onSelectPage(TelegramSettingsPage.OVERVIEW) },
                 )
+                if (targetPage == TelegramSettingsPage.AI_PROVIDERS) {
+                    AiProvidersSettingsContent(
+                        gatewayState = state.magpieGateway,
+                        onSetStrategy = onSetMagpieStrategy,
+                        onConfigureProvider = onConfigureAiProvider,
+                        onSyncModelsDev = onSyncModelsDev,
+                    )
+                } else {
+                    SettingsSubPageContent(
+                        page = targetPage,
+                        state = state,
+                        onUpdateProfile = onUpdateProfile,
+                        onUpdateTheme = onUpdateTheme,
+                        onConfigurePasscode = onConfigurePasscode,
+                        onDisablePasscode = onDisablePasscode,
+                        onLockAppNow = onLockAppNow,
+                        onClearLocalMediaCache = onClearLocalMediaCache,
+                        onUpsertCustomFolder = onUpsertCustomFolder,
+                        onDeleteCustomFolder = onDeleteCustomFolder,
+                        onUpdatePowerAndNotifications = onUpdatePowerAndNotifications,
+                        onUpdateLanguageAndTranslate = onUpdateLanguageAndTranslate,
+                        onConfigureServerEndpoint = onConfigureServerEndpoint,
+                        onOpenTonWallet = onOpenTonWallet,
+                        onInitSplitKeyVault = onInitSplitKeyVault,
+                        onRequestDeviceVaultSync = onRequestDeviceVaultSync,
+                        onRefreshSessions = onRefreshSessions,
+                        onRevokeSession = onRevokeSession,
+                        onRevokeOtherSessions = onRevokeOtherSessions,
+                        onValidateCustomTheme = onValidateCustomTheme,
+                        onSaveCustomTheme = onSaveCustomTheme,
+                        onDeleteCustomTheme = onDeleteCustomTheme,
+                        onRefreshCustomThemes = onRefreshCustomThemes,
+                        onOpenBilling = onOpenBilling,
+                    )
+                }
             }
         }
     }
@@ -230,10 +279,17 @@ private fun SettingsOverviewContent(
     onOpenUsage: () -> Unit = {},
     onOpenRoutines: () -> Unit = {},
     onOpenWhatsNew: () -> Unit = {},
+    onSwitchAccount: (String) -> Unit = {},
+    onAddAccount: (displayName: String, phone: String, username: String) -> Unit = { _, _, _ -> },
+    onOpenBilling: () -> Unit = {},
+    onOpenCommunity: () -> Unit = {},
+    onOpenContentHub: () -> Unit = {},
+    onOpenOrca: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
     val account = state.activeAccount
+    var showAddAccountDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -329,9 +385,128 @@ private fun SettingsOverviewContent(
             }
         }
 
-        // OpenBot Workspace Group (Marketplace, Usage & Credits, Routines & Tasks, What's New)
+        // Multi-Account Plush Switcher Inset Group (`F10`, up to 4 accounts)
         item {
             SettingsInsetGroup {
+                Column(modifier = Modifier.testTag("settings-accounts-group")) {
+                    state.accounts.forEachIndexed { idx, acc ->
+                        val isActive = acc.id == state.activeAccountId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSwitchAccount(acc.id) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            FlowerFruitPlushAvatar(
+                                seed = acc.id,
+                                size = 34.dp,
+                                ringKind = SidebarPlushRingKind.RAISED,
+                                isDark = palette.isDark,
+                                reducedMotion = state.themeSettings.chatDetails.reducedMotion,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = acc.displayName.ifBlank { acc.username.ifBlank { acc.id } },
+                                    color = palette.primaryText,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sub = acc.username.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" }
+                                    ?: acc.phone.takeIf { it.isNotBlank() }
+                                if (sub != null) {
+                                    Text(text = sub, color = palette.secondaryText, fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+                            if (isActive) {
+                                TelegramIcon(TelegramGlyph.CHECK_CIRCLE, tint = palette.primaryAccent, size = 18.dp)
+                            }
+                        }
+                        if (idx < state.accounts.lastIndex || state.accounts.size < 4) {
+                            SettingsRowDivider()
+                        }
+                    }
+                    if (state.accounts.size < 4) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAddAccountDialog = true }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(29.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(palette.primaryAccent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TelegramIcon(TelegramGlyph.PLUS, tint = Color.White, size = 16.dp)
+                            }
+                            Text(
+                                text = if (strings.isEnglish) "Add Account (${state.accounts.size}/4)" else "添加账号 (${state.accounts.size}/4)",
+                                color = palette.primaryAccent,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+            if (showAddAccountDialog) {
+                MultiAccountAddDialog(
+                    onDismiss = { showAddAccountDialog = false },
+                    onAddAccount = { name, phone, uname ->
+                        onAddAccount(name, phone, uname)
+                        showAddAccountDialog = false
+                    },
+                )
+            }
+        }
+
+        // OpenBot Workspace & Desktop v2.2.6+ Super-App Group
+        item {
+            val syncedBilling = state.billingState.takeIf { it.lastSyncedAtMs > 0L }
+            val billingTrailing = if (syncedBilling != null) {
+                "${syncedBilling.activePlanId.uppercase()} · ${formatBillingCents(syncedBilling.creditBalanceCents, syncedBilling.currency)}"
+            } else ""
+            SettingsInsetGroup {
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.TON_DIAMOND,
+                    badgeColor = Color(0xFF0A84FF),
+                    title = if (strings.isEnglish) "Subscriptions & Billing" else "订阅套餐与多通道计费",
+                    trailingValue = billingTrailing,
+                    onClick = onOpenBilling,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.SHARE_IOS,
+                    badgeColor = Color(0xFF0066CC),
+                    title = if (strings.isEnglish) "Community (Bluesky)" else "Bluesky 社区动态",
+                    trailingValue = state.communityState.unreadNotificationCount.takeIf { it > 0 }?.toString().orEmpty(),
+                    onClick = onOpenCommunity,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.MUSIC_NOTE,
+                    badgeColor = Color(0xFFFF2D55),
+                    title = if (strings.isEnglish) "Content Hub" else "内容与创作中心",
+                    trailingValue = if (state.contentHubState.nowPlaying != null) "♪" else "",
+                    onClick = onOpenContentHub,
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.BELL,
+                    badgeColor = Color(0xFFFF9500),
+                    title = if (strings.isEnglish) "Orca Inbox & Gallery" else "Orca 收件箱与 24 模板",
+                    trailingValue = state.orcaInboxState.needsYouItems.size.takeIf { it > 0 }?.toString().orEmpty(),
+                    onClick = onOpenOrca,
+                )
+                SettingsRowDivider()
                 SettingsInsetRow(
                     glyph = TelegramGlyph.BOT_ROBOT,
                     badgeColor = Color(0xFF126FD4),
@@ -349,7 +524,7 @@ private fun SettingsOverviewContent(
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
-                    glyph = TelegramGlyph.BELL,
+                    glyph = TelegramGlyph.CLOCK_SENDING,
                     badgeColor = Color(0xFFD2550A),
                     title = if (strings.isEnglish) "Routines & Tasks" else "定时任务与审批",
                     trailingValue = state.routinesTasks.routines.size.takeIf { it > 0 }?.toString().orEmpty(),
@@ -630,6 +805,11 @@ private fun SettingsSubPageContent(
     onRefreshSessions: () -> Unit,
     onRevokeSession: (String) -> Unit,
     onRevokeOtherSessions: () -> Unit,
+    onValidateCustomTheme: ((String) -> Result<JSONObject>)? = null,
+    onSaveCustomTheme: (String) -> Unit = {},
+    onDeleteCustomTheme: (String) -> Unit = {},
+    onRefreshCustomThemes: () -> Unit = {},
+    onOpenBilling: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -703,6 +883,11 @@ private fun SettingsSubPageContent(
                         palette = palette,
                         isZh = !strings.isEnglish,
                         onUpdateTheme = onUpdateTheme,
+                        customThemes = state.customThemes,
+                        onValidateCustomTheme = onValidateCustomTheme,
+                        onSaveCustomTheme = onSaveCustomTheme,
+                        onDeleteCustomTheme = onDeleteCustomTheme,
+                        onRefreshCustomThemes = onRefreshCustomThemes,
                     )
                 }
             }
@@ -1043,22 +1228,44 @@ private fun SettingsSubPageContent(
             TelegramSettingsPage.NOTIFICATIONS_SOUNDS -> {
                 item {
                     SettingsInsetGroup {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = if (strings.isEnglish) "In-App Notification Sounds" else "应用内消息提示音",
-                                color = palette.primaryText,
-                                fontSize = 15.sp,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = state.inAppSoundsEnabled,
-                                onCheckedChange = { onUpdatePowerAndNotifications(state.powerSavingThreshold, it) },
-                            )
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (strings.isEnglish) "In-App Notification Sounds" else "应用内消息提示音",
+                                    color = palette.primaryText,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = state.inAppSoundsEnabled,
+                                    onCheckedChange = { onUpdatePowerAndNotifications(state.powerSavingThreshold, it) },
+                                )
+                            }
+                            SettingsRowDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (strings.isEnglish) "Haptic Feedback" else "触感振动反馈",
+                                    color = palette.primaryText,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = state.themeSettings.chatDetails.hapticsEnabled,
+                                    onCheckedChange = { v ->
+                                        onUpdateTheme { it.copy(chatDetails = it.chatDetails.copy(hapticsEnabled = v)) }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -1067,7 +1274,7 @@ private fun SettingsSubPageContent(
             TelegramSettingsPage.POWER_SAVING -> {
                 item {
                     SettingsInsetGroup {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
                                 text = if (strings.isEnglish) "Low-Battery Threshold: ${state.powerSavingThreshold}%" else "自动省电电量阈值：${state.powerSavingThreshold}%",
                                 color = palette.primaryText,
@@ -1079,6 +1286,24 @@ private fun SettingsSubPageContent(
                                 onValueChange = { onUpdatePowerAndNotifications(it.roundToInt(), state.inAppSoundsEnabled) },
                                 valueRange = 0f..50f,
                             )
+                            TelegramHairlineDivider()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (strings.isEnglish) "Reduced Motion (Static Backdrops)" else "减弱动态效果（静止背景省电）",
+                                    color = palette.primaryText,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = state.themeSettings.chatDetails.reducedMotion,
+                                    onCheckedChange = { v ->
+                                        onUpdateTheme { it.copy(chatDetails = it.chatDetails.copy(reducedMotion = v)) }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -1166,6 +1391,12 @@ private fun SettingsSubPageContent(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(if (strings.isEnglish) "Open TON Wallet" else "打开 TON 自托管钱包")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenBilling,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (strings.isEnglish) "Manage Subscriptions & Credits" else "管理订阅套餐与多通道计费")
                             }
                         }
                     }

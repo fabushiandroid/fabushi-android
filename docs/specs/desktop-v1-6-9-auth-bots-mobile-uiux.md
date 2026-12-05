@@ -1,9 +1,11 @@
 # Desktop v1.6.9 Auth Parity, Responsive Bots & Mobile-Native UI/UX Alignment (v2.4.0) — Specification
 
-Status: active
+Status: superseded
 Owner: fabushi-android maintainers
-Last updated: 2026-11-23
-Related issue/task/PR: User request — Split-Key V2 login/logout parity, responsive bots, desktop-only feature pruning, Desktop v1.6.9 UI/UX alignment, and v2.4.0 release
+Last updated: 2026-12-04
+Related issue/task/PR: User request — Split-Key V2 login/logout parity, responsive bots, desktop-only feature pruning, Desktop v1.6.9 UI/UX alignment, and v2.4.0 release; superseded on 2026-12-04 by `docs/specs/desktop-v2-2-6-flagship-android-alignment.md` (`v2.6.0`, `bhrumom/gpui-telegram@25fd2165`, `v2.2.6+`).
+
+> **Supersession & Audit Notice (2026-12-04)**: This specification targeted `v2.4.0` (`versionCode 20400`) and desktop `v1.6.9` (`57a62ef`) and has been superseded by the `v2.6.0` (`v2.2.6+`) alignment cycle. Its enduring contracts — bit-exact Split-Key V2 Argon2id + HKDF (`salt=None`, `gpui-telegram/auth-verifier/v2` & `gpui-telegram/vault-kek/v2`) auth parity, 3-tab auth wizard with 2FA and Alipay auto-poll QR, responsive bot materialization + pre-start `START`, the mobile-native 4-tab `AppleShellTab` (`MESSAGES`/`CONTACTS`/`AGENTS`/`SETTINGS`) contract with desktop-only pruning, WCAG 2.1 contrast oracles (`>= 4.5:1` primary/incoming, `>= 3.0:1` outgoing/secondary/pills), 9-hue bot tinting, and `MuseInspectorSheet` tab separation — are carried forward and extended in the new canonical master spec. All requirements are now governed by **`docs/specs/desktop-v2-2-6-flagship-android-alignment.md`**.
 
 ## 1. Context / problem
 

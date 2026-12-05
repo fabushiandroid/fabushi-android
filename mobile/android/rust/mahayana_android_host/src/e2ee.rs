@@ -187,6 +187,8 @@ pub struct X3dhInitHeader {
     pub one_time_prekey_id: Option<u32>,
 }
 
+pub const SERVER_SPK_SIGNATURE_DOMAIN: &[u8] = b"gpui-e2ee-spk-v1";
+
 pub fn verify_prekey_bundle(bundle: &PrekeyBundlePublic) -> Result<(), String> {
     let vk = VerifyingKey::from_bytes(&bundle.identity_sign_pub)
         .map_err(|e| format!("Invalid identity verifying key: {e}"))?;
@@ -196,7 +198,15 @@ pub fn verify_prekey_bundle(bundle: &PrekeyBundlePublic) -> Result<(), String> {
         .try_into()
         .map_err(|_| "Signed prekey signature must be 64 bytes".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(&bundle.signed_prekey_pub, &sig)
+    // Accept both legacy raw Ed25519(spk_pub) signatures and canonical upstream server
+    // domain-separated Ed25519(b"gpui-e2ee-spk-v1" || spk_pub) signatures.
+    if vk.verify(&bundle.signed_prekey_pub, &sig).is_ok() {
+        return Ok(());
+    }
+    let mut domain_msg = Vec::with_capacity(SERVER_SPK_SIGNATURE_DOMAIN.len() + 32);
+    domain_msg.extend_from_slice(SERVER_SPK_SIGNATURE_DOMAIN);
+    domain_msg.extend_from_slice(&bundle.signed_prekey_pub);
+    vk.verify(&domain_msg, &sig)
         .map_err(|_| "Signed prekey Ed25519 signature verification failed".to_string())
 }
 
@@ -783,7 +793,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize E2EE schema: {e}"))
 }
 
-fn load_or_create_device(conn: &Connection, device_id: &str) -> Result<DeviceKeyMaterial, String> {
+pub(crate) fn load_or_create_device(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<DeviceKeyMaterial, String> {
+    init_schema(conn)?;
     if let Some(raw) = conn
         .query_row(
             "SELECT material_json FROM e2ee_devices WHERE device_id = ?1",
@@ -803,6 +817,261 @@ fn load_or_create_device(conn: &Connection, device_id: &str) -> Result<DeviceKey
     )
     .map_err(|e| e.to_string())?;
     Ok(mat)
+}
+
+pub(crate) fn has_local_device(conn: &Connection, device_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM e2ee_devices WHERE device_id = ?1",
+        params![device_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+pub(crate) fn export_public_prekey_bundle_for_server(
+    conn: &Connection,
+    device_id: &str,
+    device_name: Option<&str>,
+) -> Result<Value, String> {
+    let mat = load_or_create_device(conn, device_id)?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let sign_key = SigningKey::from_bytes(&mat.identity_sign_secret);
+    let mut spk_msg = Vec::with_capacity(16 + 32);
+    spk_msg.extend_from_slice(b"gpui-e2ee-spk-v1");
+    spk_msg.extend_from_slice(&mat.signed_prekey_pub);
+    let spk_server_sig = sign_key.sign(&spk_msg).to_bytes();
+
+    Ok(json!({
+        "device_id": mat.device_id,
+        "device_name": device_name.unwrap_or("Fabushi Android"),
+        "identity_key": b64.encode(mat.identity_dh_pub),
+        "identity_signing_key": b64.encode(mat.identity_sign_pub),
+        "identity_dh_pub_hex": encode_hex(&mat.identity_dh_pub),
+        "identity_sign_pub_hex": encode_hex(&mat.identity_sign_pub),
+        "signed_prekey": {
+            "key_id": mat.signed_prekey_id,
+            "public_key": b64.encode(mat.signed_prekey_pub),
+            "public_key_hex": encode_hex(&mat.signed_prekey_pub),
+            "signature": b64.encode(spk_server_sig),
+            "raw_signature_hex": encode_hex(&mat.signed_prekey_sig),
+        },
+        "one_time_prekeys": [{
+            "key_id": mat.one_time_prekey_id,
+            "public_key": b64.encode(mat.one_time_prekey_pub),
+            "public_key_hex": encode_hex(&mat.one_time_prekey_pub),
+        }],
+    }))
+}
+
+pub(crate) fn parse_peer_prekey_bundle(val: &Value) -> Result<PrekeyBundlePublic, String> {
+    if let Ok(direct) = serde_json::from_value::<PrekeyBundlePublic>(val.clone()) {
+        return Ok(direct);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "peerBundle must be a JSON object".to_string())?;
+    let device_id = obj
+        .get("deviceId")
+        .or_else(|| obj.get("device_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("remote-peer-device")
+        .to_string();
+
+    let decode_32_field = |hex_keys: &[&str], b64_keys: &[&str], label: &str| -> Result<[u8; 32], String> {
+        for k in hex_keys {
+            if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+                return decode_hex_32(s);
+            }
+        }
+        for k in b64_keys {
+            if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(s.trim())
+                    .map_err(|e| format!("Invalid base64 for {label}: {e}"))?;
+                return raw
+                    .try_into()
+                    .map_err(|_| format!("{label} must decode to 32 bytes"));
+            }
+        }
+        Err(format!("peerBundle missing required key '{label}'"))
+    };
+
+    let identity_dh_pub = decode_32_field(
+        &["identityDhPubHex", "identity_dh_pub_hex"],
+        &["identityKey", "identity_key"],
+        "identity_dh_pub",
+    )?;
+    let identity_sign_pub = decode_32_field(
+        &["identitySignPubHex", "identity_sign_pub_hex"],
+        &["identitySigningKey", "identity_signing_key"],
+        "identity_sign_pub",
+    )?;
+    let spk_obj = obj.get("signedPrekey").or_else(|| obj.get("signed_prekey"));
+    let signed_prekey_id = obj
+        .get("signedPrekeyId")
+        .or_else(|| obj.get("signed_prekey_id"))
+        .or_else(|| spk_obj.and_then(|s| s.get("key_id").or_else(|| s.get("keyId"))))
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    let signed_prekey_pub = if let Some(s) = obj
+        .get("signedPrekeyPubHex")
+        .or_else(|| obj.get("signed_prekey_pub_hex"))
+        .and_then(Value::as_str)
+    {
+        decode_hex_32(s)?
+    } else if let Some(s) = spk_obj
+        .and_then(|o| o.get("public_key_hex").or_else(|| o.get("publicKeyHex")))
+        .and_then(Value::as_str)
+    {
+        decode_hex_32(s)?
+    } else if let Some(s) = spk_obj
+        .and_then(|o| o.get("public_key").or_else(|| o.get("publicKey")))
+        .and_then(Value::as_str)
+    {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .map_err(|e| format!("Invalid signed_prekey public_key base64: {e}"))?;
+        raw.try_into()
+            .map_err(|_| "signed_prekey public_key must be 32 bytes".to_string())?
+    } else {
+        return Err("peerBundle missing signed prekey public key".into());
+    };
+    let signed_prekey_sig = if let Some(s) = obj
+        .get("signedPrekeySigHex")
+        .or_else(|| obj.get("signed_prekey_sig_hex"))
+        .and_then(Value::as_str)
+    {
+        decode_hex_64(s)?.to_vec()
+    } else if let Some(s) = spk_obj
+        .and_then(|o| o.get("raw_signature_hex").or_else(|| o.get("signatureHex")))
+        .and_then(Value::as_str)
+    {
+        decode_hex_64(s)?.to_vec()
+    } else if let Some(s) = spk_obj
+        .and_then(|o| o.get("signature"))
+        .and_then(Value::as_str)
+    {
+        base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .map_err(|e| format!("Invalid signed_prekey signature base64: {e}"))?
+    } else {
+        return Err("peerBundle missing signed prekey signature".into());
+    };
+
+    let one_time_prekey = if let (Some(id), Some(pub_hex)) = (
+        obj.get("oneTimePrekeyId")
+            .or_else(|| obj.get("one_time_prekey_id"))
+            .and_then(Value::as_u64),
+        obj.get("oneTimePrekeyPubHex")
+            .or_else(|| obj.get("one_time_prekey_pub_hex"))
+            .and_then(Value::as_str),
+    ) {
+        Some((id as u32, decode_hex_32(pub_hex)?))
+    } else if let Some(opk_obj) = obj
+        .get("oneTimePrekey")
+        .or_else(|| obj.get("one_time_prekey"))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            obj.get("oneTimePrekeys")
+                .or_else(|| obj.get("one_time_prekeys"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+        })
+    {
+        let opk_id = opk_obj
+            .get("key_id")
+            .or_else(|| opk_obj.get("keyId"))
+            .or_else(|| opk_obj.get("id"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1001) as u32;
+        if let Some(hex_s) = opk_obj
+            .get("public_key_hex")
+            .or_else(|| opk_obj.get("publicKeyHex"))
+            .and_then(Value::as_str)
+        {
+            Some((opk_id, decode_hex_32(hex_s)?))
+        } else if let Some(b64_s) = opk_obj
+            .get("public_key")
+            .or_else(|| opk_obj.get("publicKey"))
+            .and_then(Value::as_str)
+        {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(b64_s.trim())
+                .map_err(|e| format!("Invalid one_time_prekey public_key base64: {e}"))?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| "one_time_prekey public_key must be 32 bytes".to_string())?;
+            Some((opk_id, arr))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(PrekeyBundlePublic {
+        device_id,
+        identity_dh_pub,
+        identity_sign_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_sig,
+        one_time_prekey,
+    })
+}
+
+pub(crate) fn store_precomputed_initiator_secret_chat(
+    conn: &Connection,
+    chat_id: &str,
+    peer_id: &str,
+    local: &DeviceKeyMaterial,
+    peer_bundle: &PrekeyBundlePublic,
+    sk_alice: &mut [u8; 32],
+) -> Result<CallsEmojiFingerprint, String> {
+    init_schema(conn)?;
+    let initiator = DoubleRatchetSession::init_initiator(*sk_alice, peer_bundle.signed_prekey_pub);
+    sk_alice.zeroize();
+    let fp = compute_safety_fingerprint(&local.identity_dh_pub, &peer_bundle.identity_dh_pub);
+    let init_json = serde_json::to_string(&initiator).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO e2ee_secret_chats
+        (chat_id, peer_id, local_identity_hex, peer_identity_hex, initiator_session_json, responder_session_json, safety_emojis, created_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+        params![
+            chat_id,
+            peer_id,
+            encode_hex(&local.identity_dh_pub),
+            encode_hex(&peer_bundle.identity_dh_pub),
+            init_json,
+            fp.emoji_display,
+            chrono::Utc::now().timestamp_millis(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(fp)
+}
+
+pub(crate) fn store_initiator_only_secret_chat(
+    conn: &Connection,
+    chat_id: &str,
+    peer_id: &str,
+    local: &DeviceKeyMaterial,
+    peer_bundle: &PrekeyBundlePublic,
+) -> Result<(X3dhInitHeader, CallsEmojiFingerprint), String> {
+    let (mut sk_alice, hdr) = x3dh_initiator(&local.identity_dh_secret, peer_bundle)?;
+    let fp = store_precomputed_initiator_secret_chat(
+        conn,
+        chat_id,
+        peer_id,
+        local,
+        peer_bundle,
+        &mut sk_alice,
+    )?;
+    Ok((hdr, fp))
 }
 
 pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<Value, String> {
@@ -847,6 +1116,43 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 .unwrap_or_else(|| format!("secret_{}", uuid::Uuid::new_v4().simple()));
 
             let local = load_or_create_device(conn, local_device_id)?;
+
+            // Path 1: Real supplied remote `peerBundle` (initiator-only; responder_session_json = NULL)
+            if let Some(bundle_val) = params.get("peerBundle").or_else(|| params.get("peer_bundle"))
+            {
+                let peer_bundle = parse_peer_prekey_bundle(bundle_val)?;
+                let (hdr, fp) =
+                    store_initiator_only_secret_chat(conn, &chat_id, peer_id, &local, &peer_bundle)?;
+                return Ok(json!({
+                    "chatId": chat_id,
+                    "peerId": peer_id,
+                    "protocol": "X3DH+DoubleRatchet-ChaCha20Poly1305",
+                    "localIdentityHex": encode_hex(&local.identity_dh_pub),
+                    "peerIdentityHex": encode_hex(&peer_bundle.identity_dh_pub),
+                    "safetyFingerprint": fp,
+                    "x3dhHeader": hdr,
+                    "localSimulation": false,
+                    "serverBacked": false,
+                    "remoteDelivery": false,
+                    "remotePeerVerified": true,
+                    "transport": "peer_prekey_bundle",
+                }));
+            }
+
+            // Path 2: Fail-closed server prekey enforcement mode (`requireServerPrekey: true`)
+            let require_server_prekey = params
+                .get("requireServerPrekey")
+                .or_else(|| params.get("require_server_prekey"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if require_server_prekey {
+                return Err(
+                    "E2EE_PEER_PREKEY_REQUIRED: Remote peer prekey bundle required; use telegram.server.initSecretChat"
+                        .into(),
+                );
+            }
+
+            // Path 3: Legacy Contract #11 local crypto self-test mode (honestly tagged!)
             let peer_device_key = format!("peer:{peer_id}");
             let peer = load_or_create_device(conn, &peer_device_key)?;
             let peer_bundle = peer.public_bundle();
@@ -893,6 +1199,10 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "localIdentityHex": encode_hex(&local.identity_dh_pub),
                 "peerIdentityHex": encode_hex(&peer.identity_dh_pub),
                 "safetyFingerprint": fp,
+                "localSimulation": true,
+                "serverBacked": false,
+                "remoteDelivery": false,
+                "transport": "local_loopback_crypto_only",
             }))
         }
 
@@ -949,6 +1259,10 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                     "nonceHex": encode_hex(&encrypted.nonce),
                     "signatureHex": encode_hex(&encrypted.signature),
                     "verifiedRoundtrip": String::from_utf8_lossy(&verified_bytes) == plaintext,
+                    "localSimulation": true,
+                    "serverBacked": false,
+                    "remoteDelivery": false,
+                    "transport": "local_loopback_crypto_only",
                 }));
             }
 
@@ -966,6 +1280,7 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Secret chat '{chat_id}' not found"))?;
 
+            let has_local_responder = resp_raw.is_some();
             let mut initiator: DoubleRatchetSession =
                 serde_json::from_str(&init_raw).map_err(|e| e.to_string())?;
             let encrypted = initiator.encrypt(plaintext.as_bytes(), chat_id.as_bytes())?;
@@ -996,6 +1311,10 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "nonceHex": encode_hex(&encrypted.nonce),
                 "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&encrypted.ciphertext),
                 "verifiedRoundtrip": verified,
+                "localSimulation": has_local_responder,
+                "serverBacked": false,
+                "remoteDelivery": false,
+                "transport": if has_local_responder { "local_loopback_crypto_only" } else { "peer_prekey_bundle" },
             }))
         }
 

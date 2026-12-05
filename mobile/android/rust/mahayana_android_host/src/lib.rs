@@ -5,14 +5,20 @@
 //! Android (`aarch64-linux-android`, `x86_64-linux-android`) and Linux host JVM
 //! (`x86_64-unknown-linux-gnu`), plus C FFI entrypoints.
 
+pub mod billing;
 pub mod coding_agent;
+pub mod community;
 pub mod computer;
+pub mod content_hub;
 pub mod e2ee;
 pub mod fabushi_miniapp;
 pub mod hermes;
+pub mod local_cards;
 pub mod magpie;
 pub mod messaging;
+pub mod resilience;
 pub mod telegram_ext;
+pub mod theme;
 pub mod user_vault;
 pub mod wallet;
 pub mod waveform;
@@ -42,6 +48,7 @@ pub struct MahayanaAndroidHost {
     db: Mutex<Connection>,
     events: Mutex<VecDeque<Value>>,
     vad: Mutex<VadBargeInDetector>,
+    resilience: resilience::ResilienceState,
 }
 
 pub(crate) fn with_db<T>(
@@ -90,6 +97,9 @@ impl MahayanaAndroidHost {
         telegram_ext::init_schema(&conn)?;
         user_vault::init_schema(&conn)?;
         coding_agent::init_schema(&conn)?;
+        resilience::init_schema(&conn)?;
+        local_cards::init_schema(&conn)?;
+        theme::init_schema(&conn)?;
 
         Ok(Self {
             app_data_dir: root,
@@ -97,6 +107,7 @@ impl MahayanaAndroidHost {
             db: Mutex::new(conn),
             events: Mutex::new(VecDeque::with_capacity(128)),
             vad: Mutex::new(VadBargeInDetector::default()),
+            resilience: resilience::ResilienceState::new(),
         })
     }
 
@@ -116,7 +127,7 @@ impl MahayanaAndroidHost {
             Err(e) => {
                 return json!({
                     "ok": false,
-                    "error": format!("Invalid request JSON: {e}")
+                    "error": resilience::sanitize_error_default(&format!("Invalid request JSON: {e}"))
                 })
                 .to_string();
             }
@@ -148,15 +159,20 @@ impl MahayanaAndroidHost {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String> {
-        // Zero-DB methods (never acquire self.db mutex)
+        self.dispatch_inner(method, params)
+            .map_err(|err| resilience::sanitize_error_default(&err))
+    }
+
+    fn dispatch_inner(&self, method: &str, params: &Value) -> Result<Value, String> {
+        // Zero-DB methods (Tier 0 — never acquire self.db mutex)
         match method {
             "feature.info" => {
                 return Ok(json!({
                     "platform": "android",
                     "protocolVersion": "2",
-                    "runtimeVersion": if self.test_mode { "2.0.0-test" } else { "2.0.0" },
-                    "desktopParityVersion": "1.6.6",
-                    "desktopParityCommit": "6ca754c",
+                    "runtimeVersion": if self.test_mode { "2.6.0-test" } else { "2.6.0" },
+                    "desktopParityVersion": "2.2.6",
+                    "desktopParityCommit": "25fd2165",
                     "engine": "mahayana-gpui-telegram-mika",
                     "sqliteWal": true
                 }));
@@ -166,7 +182,18 @@ impl MahayanaAndroidHost {
             "feature.marketplace.release" => return marketplace_release(params),
             "feature.plugin.uiDocument" => return plugin_ui_document(params),
             "plugin.compatibility" => return plugin_compatibility(params),
+            "theme.validateCustomJson" => return theme::handle_validate_rpc(params),
             _ => {}
+        }
+
+        if let Some(sub) = method.strip_prefix("resilience.") {
+            if matches!(
+                sub,
+                "draftSave" | "draftLoad" | "draftDelete" | "draftClearAccount"
+            ) {
+                return with_db(&self.db, |conn| resilience::handle_draft_rpc(conn, sub, params));
+            }
+            return self.resilience.handle_tier0_rpc(sub, params);
         }
 
         // Tier 1: Network-capable namespaces (manage short DB locks internally; never lock across I/O)
@@ -174,7 +201,27 @@ impl MahayanaAndroidHost {
             return telegram_ext::handle_auth_rpc(&self.db, sub, params);
         }
         if let Some(sub) = method.strip_prefix("telegram.server.") {
-            return telegram_ext::handle_server_rpc(&self.db, sub, params);
+            return telegram_ext::handle_server_rpc_with_data_dir(
+                &self.db,
+                &self.app_data_dir,
+                sub,
+                params,
+            );
+        }
+        if let Some(sub) = method.strip_prefix("billing.") {
+            return billing::handle_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("community.") {
+            return community::handle_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("catalog.") {
+            return content_hub::handle_catalog_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("creations.") {
+            return content_hub::handle_creations_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("marketplace.") {
+            return telegram_ext::handle_marketplace_rpc(&self.db, sub, params);
         }
         if let Some(sub) = method.strip_prefix("wallet.") {
             return wallet::handle_rpc(&self.db, sub, params);
@@ -203,6 +250,12 @@ impl MahayanaAndroidHost {
         }
 
         // Tier 2: Pure local SQLite namespaces
+        if let Some(sub) = method.strip_prefix("localCards.") {
+            return with_db(&self.db, |conn| local_cards::handle_rpc(conn, sub, params));
+        }
+        if let Some(sub) = method.strip_prefix("theme.") {
+            return with_db(&self.db, |conn| theme::handle_storage_rpc(conn, sub, params));
+        }
         if let Some(sub) = method
             .strip_prefix("telegram.e2ee.")
             .or_else(|| method.strip_prefix("e2ee."))
@@ -289,7 +342,13 @@ impl MahayanaAndroidHost {
         })
     }
 
-    fn push_event(&self, event: Value) {
+    fn push_event(&self, mut event: Value) {
+        if let Some(obj) = event.as_object_mut() {
+            if let Some(err_str) = obj.get("error").and_then(Value::as_str) {
+                let sanitized = resilience::sanitize_error_default(err_str);
+                obj.insert("error".to_string(), Value::String(sanitized));
+            }
+        }
         if let Ok(mut q) = self.events.lock() {
             if q.len() >= 1024 {
                 q.pop_front();
@@ -833,7 +892,7 @@ fn dispatch_by_handle(handle: i64, request_json: &str) -> String {
         Some(h) => h.dispatch_json(request_json),
         None => json!({
             "ok": false,
-            "error": format!("Invalid or closed MahayanaHost handle: {handle}")
+            "error": resilience::sanitize_error_default(&format!("Invalid or closed MahayanaHost handle: {handle}"))
         })
         .to_string(),
     }
@@ -890,7 +949,7 @@ pub extern "system" fn Java_com_ombhrum_fabushi_core_MahayanaHost_nativeDispatch
             Err(e) => {
                 return json!({
                     "ok": false,
-                    "error": format!("JNI invalid request_json string: {e}")
+                    "error": resilience::sanitize_error_default(&format!("JNI invalid request_json string: {e}"))
                 })
                 .to_string();
             }
@@ -961,7 +1020,11 @@ pub unsafe extern "C" fn mahayana_app_host_dispatch_with_handle(
         let req = match CStr::from_ptr(request_json).to_str() {
             Ok(s) => s,
             Err(e) => {
-                return json!({ "ok": false, "error": format!("Invalid UTF-8: {e}") }).to_string()
+                return json!({
+                    "ok": false,
+                    "error": resilience::sanitize_error_default(&format!("Invalid UTF-8: {e}"))
+                })
+                .to_string()
             }
         };
         dispatch_by_handle(handle, req)

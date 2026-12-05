@@ -4,10 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Message
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,6 +46,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,10 +60,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,13 +80,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URI
+import java.time.LocalDate
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 // ============================================================================
 // 1. OpenBot Slide-Over Workspace Drawer (`app-drawer-shell.tsx` / `server-drawer-content.tsx`)
@@ -98,9 +118,14 @@ fun OpenBotWorkspaceDrawer(
     onOpenBots: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenWhatsNew: () -> Unit,
+    onOpenCommunity: () -> Unit = {},
+    onOpenBilling: () -> Unit = {},
+    onOpenContentHub: () -> Unit = {},
+    onOpenOrca: () -> Unit = {},
 ) {
     val activeBgTasks = state.backgroundTasks.count { it.status.isActive }
     val pendingApprovals = state.routinesTasks.approvals.count { it.status.equals("pending", ignoreCase = true) }
+    val orcaNeedsYouCount = state.orcaInboxState.needsYouItems.size
 
     AnimatedVisibility(
         visible = visible,
@@ -201,6 +226,35 @@ fun OpenBotWorkspaceDrawer(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                    WorkspaceDrawerRow(
+                        glyph = TelegramGlyph.BELL,
+                        title = if (isZh) "Orca 收件箱与 24 模板" else "Orca Inbox & Gallery",
+                        badge = orcaNeedsYouCount.takeIf { it > 0 }?.toString(),
+                        badgeWarn = orcaNeedsYouCount > 0,
+                        palette = palette,
+                        onClick = { onDismiss(); onOpenOrca() },
+                    )
+                    WorkspaceDrawerRow(
+                        glyph = TelegramGlyph.SHARE_IOS,
+                        title = if (isZh) "Bluesky 社区动态" else "Community (ATProto)",
+                        badge = state.communityState.unreadNotificationCount.takeIf { it > 0 }?.toString(),
+                        palette = palette,
+                        onClick = { onDismiss(); onOpenCommunity() },
+                    )
+                    WorkspaceDrawerRow(
+                        glyph = TelegramGlyph.MUSIC_NOTE,
+                        title = if (isZh) "内容与创作中心" else "Content Hub",
+                        badge = if (state.contentHubState.nowPlaying != null) "♪" else null,
+                        palette = palette,
+                        onClick = { onDismiss(); onOpenContentHub() },
+                    )
+                    WorkspaceDrawerRow(
+                        glyph = TelegramGlyph.TON_DIAMOND,
+                        title = if (isZh) "订阅套餐与多通道计费" else "Billing & Subscriptions",
+                        badge = state.billingState.takeIf { it.lastSyncedAtMs > 0L }?.activePlanId?.uppercase(Locale.ROOT),
+                        palette = palette,
+                        onClick = { onDismiss(); onOpenBilling() },
                     )
                     WorkspaceDrawerRow(
                         glyph = TelegramGlyph.MINI_APP_GRID,
@@ -382,6 +436,9 @@ fun MarketplaceScreen(
     onInstallAgent: (MarketplaceAgentItem) -> Unit,
     onInstallSkill: (MarketplaceSkillItem) -> Unit,
     onTryPrompt: (String) -> Unit,
+    onDiagnoseApp: (String) -> Unit = onProbeApp,
+    onReconnectApp: (String) -> Unit = {},
+    onOpenContentHub: (() -> Unit)? = null,
 ) {
     val mp = state.marketplace
     val connById = remember(mp.connections) { mp.connections.associateBy { it.appId } }
@@ -623,6 +680,42 @@ fun MarketplaceScreen(
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (onOpenContentHub != null) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.groupedRowBg,
+                        border = BorderStroke(0.75.dp, palette.primaryAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onOpenContentHub),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            TelegramIcon(TelegramGlyph.MUSIC_NOTE, tint = palette.primaryAccent, size = 20.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isZh) "探索内容与创作中心" else "Explore Content Hub",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                )
+                                Text(
+                                    text = if (isZh) "图书阅读器 · 音乐 · 游戏 · 小程序商店 · 我的创作" else "Books · Music · Games · App Store · My Creations",
+                                    color = palette.groupedSecondaryText,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.primaryAccent, size = 16.dp)
+                        }
+                    }
+                }
+            }
+
             if (mp.error != null) {
                 item {
                     Surface(
@@ -701,18 +794,40 @@ fun MarketplaceScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (conn != null && !conn.lastError.isNullOrBlank()) {
+                                        Text(
+                                            text = conn.lastError,
+                                            color = palette.warningTextColor,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
+                                val needsReauth = conn?.status.equals("needs_reauth", ignoreCase = true)
+                                val hasError = conn?.status.equals("error", ignoreCase = true)
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
-                                    color = if (conn != null) palette.successSoftBg else palette.primaryAccent.copy(alpha = 0.14f),
+                                    color = when {
+                                        needsReauth -> palette.warningSoftBg
+                                        hasError -> palette.destructiveRed.copy(alpha = 0.14f)
+                                        conn != null -> palette.successSoftBg
+                                        else -> palette.primaryAccent.copy(alpha = 0.14f)
+                                    },
                                 ) {
                                     Text(
-                                        text = if (conn != null) {
-                                            if (isZh) "已连接" else "Connected"
-                                        } else {
-                                            if (isZh) "配置" else "Connect"
+                                        text = when {
+                                            needsReauth -> if (isZh) "需重连" else "Reauth"
+                                            hasError -> if (isZh) "异常" else "Error"
+                                            conn != null -> if (isZh) "已连接" else "Connected"
+                                            else -> if (isZh) "配置" else "Connect"
                                         },
-                                        color = if (conn != null) palette.statusGreenText else palette.primaryAccent,
+                                        color = when {
+                                            needsReauth -> palette.warningTextColor
+                                            hasError -> palette.destructiveRed
+                                            conn != null -> palette.statusGreenText
+                                            else -> palette.primaryAccent
+                                        },
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -925,25 +1040,54 @@ fun MarketplaceScreen(
                         }
 
                         if (conn != null) {
+                            val needsReauth = conn.status.equals("needs_reauth", ignoreCase = true)
+                            val isErr = conn.status.equals("error", ignoreCase = true)
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = palette.successSoftBg,
+                                color = when {
+                                    needsReauth -> palette.warningSoftBg
+                                    isErr -> palette.destructiveRed.copy(alpha = 0.12f)
+                                    else -> palette.successSoftBg
+                                },
                             ) {
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        text = if (isZh) "状态：已连接 (${conn.discoveredTools.size} 个工具)" else "Status: Connected (${conn.discoveredTools.size} tools)",
-                                        color = palette.statusGreenText,
+                                        text = when {
+                                            needsReauth -> if (isZh) "状态：需要重新授权 (${conn.status})" else "Status: Needs Reauth (${conn.status})"
+                                            isErr -> if (isZh) "状态：连接异常" else "Status: Connection Error"
+                                            else -> if (isZh) "状态：已连接 (${conn.discoveredTools.size} 个工具)" else "Status: Connected (${conn.discoveredTools.size} tools)"
+                                        },
+                                        color = when {
+                                            needsReauth -> palette.warningTextColor
+                                            isErr -> palette.destructiveRed
+                                            else -> palette.statusGreenText
+                                        },
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 13.sp,
                                     )
                                     conn.accountLabel?.let {
                                         Text(text = it, color = palette.primaryText, fontSize = 12.sp)
                                     }
+                                    conn.lastError?.takeIf { it.isNotBlank() }?.let { errTxt ->
+                                        Text(text = errTxt, color = palette.warningTextColor, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            if (needsReauth || isErr) {
+                                Button(
+                                    onClick = { onReconnectApp(app.appId) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primaryAccent,
+                                        contentColor = wcagOnAccentTextColor(palette.primaryAccent),
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(if (isZh) "一键重新连接授权" else "Reconnect Connector")
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { onProbeApp(app.appId) }, modifier = Modifier.weight(1f)) {
-                                    Text(if (isZh) "探测工具" else "Probe Tools")
+                                OutlinedButton(onClick = { onDiagnoseApp(app.appId) }, modifier = Modifier.weight(1f)) {
+                                    Text(if (isZh) "诊断健康度" else "Diagnose")
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -1131,6 +1275,7 @@ fun UsageAndCreditsScreen(
     onBack: () -> Unit,
     onSelectRangeDays: (Int) -> Unit,
     onRefresh: () -> Unit,
+    onOpenBilling: (() -> Unit)? = null,
 ) {
     val uc = state.usageCredits
     var metricMode by remember { mutableIntStateOf(0) } // 0 = Tokens, 1 = Cost
@@ -1160,6 +1305,11 @@ fun UsageAndCreditsScreen(
                 fontSize = 19.sp,
                 modifier = Modifier.weight(1f),
             )
+            if (onOpenBilling != null) {
+                TextButton(onClick = onOpenBilling) {
+                    Text(if (isZh) "订阅计费" else "Billing", color = palette.primaryAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
             IconButton(onClick = onRefresh) {
                 TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
             }
@@ -1453,12 +1603,17 @@ fun RoutinesAndTasksScreen(
     onApproveTask: (String, Boolean) -> Unit,
     onWakeTask: (String) -> Unit,
     onStopTask: (String) -> Unit,
+    onInspectTask: (BackgroundTaskItem) -> Unit = {},
 ) {
     val rt = state.routinesTasks
     var showCreateDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var newSchedule by remember { mutableStateOf("0 9 * * *") }
     var newPrompt by remember { mutableStateOf("") }
+    var scheduleValidationError by remember { mutableStateOf<String?>(null) }
+    var calendarMode by remember { mutableIntStateOf(0) } // 0 = Upcoming (6), 1 = 44-Day Strip
+    val calendarDays = remember(rt.routines) { buildRoutineCalendarDays(LocalDate.now(), rt.routines, ROUTINE_CALENDAR_DAYS) }
+    val upcomingRuns = remember(rt.routines) { computeUpcomingRoutineRuns(rt.routines, limit = ROUTINE_UPCOMING_LIMIT) }
 
     Column(
         modifier = Modifier
@@ -1478,13 +1633,13 @@ fun RoutinesAndTasksScreen(
                 TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 22.dp)
             }
             Text(
-                text = if (isZh) "定时任务、审批与后台任务" else "Routines, Approvals & Tasks",
+                text = if (isZh) "定时日历、工作流与后台任务" else "Routines Calendar & Tasks",
                 color = palette.primaryText,
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = { showCreateDialog = true }) {
+            IconButton(onClick = { scheduleValidationError = null; showCreateDialog = true }) {
                 TelegramIcon(TelegramGlyph.PLUS, tint = palette.primaryAccent, size = 20.dp)
             }
             IconButton(onClick = onRefresh) {
@@ -1503,6 +1658,116 @@ fun RoutinesAndTasksScreen(
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Mobile 44-Day / Upcoming Routine Calendar (`F24`, `UPCOMING_LIMIT = 6`)
+            item {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.groupedRowBg,
+                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (isZh) "例行排期日历 (${ROUTINE_CALENDAR_DAYS} 天)" else "Routine Schedule ($ROUTINE_CALENDAR_DAYS Days)",
+                                color = palette.primaryText,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                listOf(
+                                    0 to (if (isZh) "即将运行" else "Upcoming"),
+                                    1 to (if (isZh) "44 天日历" else "44-Day"),
+                                ).forEach { (idx, label) ->
+                                    val sel = calendarMode == idx
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (sel) palette.primaryAccent else palette.inputBg,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable { calendarMode = idx },
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (sel) wcagOnAccentTextColor(palette.primaryAccent) else palette.primaryText,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (calendarMode == 0) {
+                            if (upcomingRuns.isEmpty()) {
+                                Text(
+                                    text = if (isZh) "暂无已启用的定时排期（最小间隔 >= 3 分钟）" else "No enabled upcoming runs (min interval >= 3m)",
+                                    color = palette.groupedSecondaryText,
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    upcomingRuns.forEach { run ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "${run.routineName} (${run.schedule})",
+                                                color = palette.primaryText,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(
+                                                text = run.formattedLocalTime,
+                                                color = palette.primaryAccent,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                calendarDays.forEach { day ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (day.scheduledRoutineCount > 0) palette.primaryAccent.copy(alpha = 0.16f) else palette.inputBg,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(day.dayOfWeekShort, color = palette.groupedSecondaryText, fontSize = 10.sp)
+                                            Text("${day.dayOfMonth}", color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                            Text(
+                                                text = if (day.scheduledRoutineCount > 0) "${day.scheduledRoutineCount}•" else "—",
+                                                color = if (day.scheduledRoutineCount > 0) palette.primaryAccent else palette.groupedSecondaryText,
+                                                fontSize = 10.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Pending HITL Approvals
             val pendingApprovals = rt.approvals.filter { it.status.equals("pending", ignoreCase = true) }
             if (pendingApprovals.isNotEmpty()) {
@@ -1559,7 +1824,7 @@ fun RoutinesAndTasksScreen(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    TextButton(onClick = { showCreateDialog = true }) {
+                    TextButton(onClick = { scheduleValidationError = null; showCreateDialog = true }) {
                         Text(if (isZh) "+ 新建" else "+ New")
                     }
                 }
@@ -1614,44 +1879,96 @@ fun RoutinesAndTasksScreen(
                 }
             }
 
-            // Active Background & Server Tasks
+            // Workflows / Global Runs Inspection (`F24`)
+            if (state.cloudComputer.globalTasks.isNotEmpty()) {
+                item {
+                    Text(
+                        text = if (isZh) "工作流运行记录 (${state.cloudComputer.globalTasks.size})" else "Workflow Runs (${state.cloudComputer.globalTasks.size})",
+                        color = palette.groupedSecondaryText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                items(state.cloudComputer.globalTasks, key = { "wf-${it.id}" }) { wf ->
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.groupedRowBg,
+                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(wf.title, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(wf.state.label, color = palette.primaryAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            if (wf.detail.isNotBlank()) {
+                                Text(wf.detail, color = palette.groupedSecondaryText, fontSize = 12.sp)
+                            }
+                            LinearProgressIndicator(
+                                progress = { (wf.progressPercent.coerceIn(0, 100)) / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = palette.primaryAccent,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Unified Hermes + Mika Background Tasks (`Wake` / `Inspect` / `Stop`)
             val allBg = state.backgroundTasks
             if (allBg.isNotEmpty()) {
                 item {
                     Text(
-                        text = if (isZh) "后台运行任务 (${allBg.size})" else "Background Tasks (${allBg.size})",
+                        text = if (isZh) "统一后台任务 · Hermes & Mika (${allBg.size})" else "Unified Background Tasks · Hermes & Mika (${allBg.size})",
                         color = palette.groupedSecondaryText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
                 items(allBg, key = { "bgt-${it.id}" }) { task ->
+                    val isMika = task.kind == BackgroundTaskKind.MIKA_PHONE
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = palette.groupedRowBg,
                         border = BorderStroke(0.6.dp, palette.groupedBorder),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            TelegramIcon(TelegramGlyph.MINI_APP_GRID, tint = palette.primaryAccent, size = 20.dp)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(text = task.title, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Text(text = "${task.status.wire} · ${task.detail}", color = palette.groupedSecondaryText, fontSize = 12.sp)
-                            }
-                            if (task.status == BackgroundTaskStatus.SLEEPING || task.status == BackgroundTaskStatus.WAITING) {
-                                TextButton(onClick = {
-                                    if (task.kind == BackgroundTaskKind.SERVER_TASK) onApproveTask(task.id, true) else onWakeTask(task.id)
-                                }) {
-                                    Text(if (isZh) "唤醒/批准" else "Wake")
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isMika) palette.sleepVioletColor.copy(alpha = 0.20f) else palette.primaryAccent.copy(alpha = 0.16f),
+                                ) {
+                                    Text(
+                                        text = if (isMika) "Mika" else "Hermes",
+                                        color = if (isMika) palette.sleepVioletColor else palette.primaryAccent,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(text = task.title, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text(text = "${task.status.wire} · ${task.detail}", color = palette.groupedSecondaryText, fontSize = 12.sp)
                                 }
                             }
-                            TextButton(onClick = { onStopTask(task.id) }) {
-                                Text(if (isZh) "停止" else "Stop", color = palette.destructiveRed)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (task.status == BackgroundTaskStatus.SLEEPING || task.status == BackgroundTaskStatus.WAITING) {
+                                    OutlinedButton(onClick = {
+                                        if (task.kind == BackgroundTaskKind.SERVER_TASK) onApproveTask(task.id, true) else onWakeTask(task.id)
+                                    }) {
+                                        Text(if (isZh) "唤醒/批准" else "Wake", fontSize = 12.sp)
+                                    }
+                                }
+                                OutlinedButton(onClick = { onInspectTask(task) }) {
+                                    Text(if (isZh) "查看详情" else "Inspect", fontSize = 12.sp)
+                                }
+                                TextButton(onClick = { onStopTask(task.id) }) {
+                                    Text(if (isZh) "停止" else "Stop", color = palette.destructiveRed, fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -1686,11 +2003,22 @@ fun RoutinesAndTasksScreen(
                     )
                     OutlinedTextField(
                         value = newSchedule,
-                        onValueChange = { newSchedule = it },
-                        label = { Text(if (isZh) "Cron 表达式（如 0 9 * * *）" else "Cron Schedule") },
+                        onValueChange = {
+                            newSchedule = it
+                            scheduleValidationError = validateRoutineCronInterval(it).exceptionOrNull()?.message
+                        },
+                        label = { Text(if (isZh) "Cron 表达式（间隔 >= 3 分钟，如 0 9 * * *）" else "Cron Schedule (>= 3m interval)") },
                         singleLine = true,
+                        isError = scheduleValidationError != null,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (scheduleValidationError != null) {
+                        Text(
+                            text = scheduleValidationError!!,
+                            color = palette.destructiveRed,
+                            fontSize = 12.sp,
+                        )
+                    }
                     OutlinedTextField(
                         value = newPrompt,
                         onValueChange = { newPrompt = it },
@@ -1702,9 +2030,15 @@ fun RoutinesAndTasksScreen(
                         TextButton(onClick = { showCreateDialog = false }) { Text(if (isZh) "取消" else "Cancel") }
                         Button(
                             onClick = {
+                                val check = validateRoutineCronInterval(newSchedule)
+                                if (check.isFailure) {
+                                    scheduleValidationError = check.exceptionOrNull()?.message
+                                    return@Button
+                                }
                                 onCreateRoutine(newName, newSchedule, newPrompt)
                                 newName = ""
                                 newPrompt = ""
+                                scheduleValidationError = null
                                 showCreateDialog = false
                             },
                         ) {
@@ -1718,8 +2052,255 @@ fun RoutinesAndTasksScreen(
 }
 
 // ============================================================================
-// 5. In-Chat Mobile Browser Sheet (Desktop v2.1.11 parity)
+// 5. In-Chat Mobile Browser Sheet — Takeover Resume, OAuth Custom Tabs & Download Safeguards (`F22`, `R19`, `E13`)
 // ============================================================================
+
+private val DANGEROUS_EXECUTABLE_EXTENSIONS: Set<String> = setOf(
+    "apk", "xapk", "apks", "apkm", "aab",
+    "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs",
+    "sh", "bash", "zsh", "dex", "jar",
+    "dmg", "pkg", "appimage", "bin", "so", "elf", "deb", "rpm",
+)
+
+private val DANGEROUS_EXECUTABLE_MIMES: Set<String> = setOf(
+    "application/vnd.android.package-archive",
+    "application/x-apk",
+    "application/x-android-package-archive",
+    "application/x-msdownload",
+    "application/x-msdos-program",
+    "application/vnd.microsoft.portable-executable",
+    "application/x-ms-installer",
+    "application/x-msi",
+    "application/x-bat",
+    "application/x-sh",
+    "application/x-shellscript",
+    "application/x-executable",
+    "application/x-dosexec",
+    "application/java-archive",
+    "application/x-mach-binary",
+    "application/x-apple-diskimage",
+    "application/x-debian-package",
+    "application/x-rpm",
+)
+
+private val URL_SCHEME_PREFIX_REGEX = Regex("""^[A-Za-z][A-Za-z0-9+.-]*://""")
+private val CD_FILENAME_STAR_REGEX = Regex("""(?i)\bfilename\*\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))""")
+private val CD_FILENAME_REGEX = Regex("""(?i)\bfilename\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^;\r\n]+))""")
+
+private fun safePercentDecodeOnce(input: String, decodePlusAsSpace: Boolean = false): String {
+    if (!input.contains('%') && (!decodePlusAsSpace || !input.contains('+'))) return input
+    val bytes = java.io.ByteArrayOutputStream(input.length)
+    var i = 0
+    while (i < input.length) {
+        val ch = input[i]
+        if (ch == '%' && i + 2 < input.length) {
+            val hi = Character.digit(input[i + 1], 16)
+            val lo = Character.digit(input[i + 2], 16)
+            if (hi >= 0 && lo >= 0) {
+                bytes.write((hi shl 4) or lo)
+                i += 3
+                continue
+            }
+        }
+        if (decodePlusAsSpace && ch == '+') {
+            bytes.write(' '.code)
+            i++
+        } else {
+            val cp = input.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val utf8 = input.substring(i, i + charCount).toByteArray(Charsets.UTF_8)
+            bytes.write(utf8, 0, utf8.size)
+            i += charCount
+        }
+    }
+    return String(bytes.toByteArray(), Charsets.UTF_8)
+}
+
+private fun safePercentDecode(input: String, decodePlusAsSpace: Boolean = false): String {
+    val first = safePercentDecodeOnce(input, decodePlusAsSpace)
+    return if (first != input && first.contains('%')) {
+        safePercentDecodeOnce(first, decodePlusAsSpace)
+    } else first
+}
+
+private fun extractContentDispositionFilenames(rawHeader: String): List<String> {
+    if (rawHeader.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    CD_FILENAME_STAR_REGEX.findAll(rawHeader).forEach { match ->
+        val rawVal = (match.groupValues[1].ifEmpty {
+            match.groupValues[2].ifEmpty { match.groupValues[3] }
+        }).trim()
+        if (rawVal.isNotEmpty()) {
+            val idx1 = rawVal.indexOf('\'')
+            val idx2 = if (idx1 >= 0) rawVal.indexOf('\'', idx1 + 1) else -1
+            val encodedPart = if (idx2 >= 0) rawVal.substring(idx2 + 1) else rawVal
+            val decoded = safePercentDecode(encodedPart).trim()
+            if (decoded.isNotEmpty()) out += decoded
+            if (encodedPart.isNotEmpty() && encodedPart != decoded) out += encodedPart
+        }
+    }
+    CD_FILENAME_REGEX.findAll(rawHeader).forEach { match ->
+        val rawVal = (match.groupValues[1].ifEmpty {
+            match.groupValues[2].ifEmpty { match.groupValues[3] }
+        }).trim()
+        if (rawVal.isNotEmpty()) {
+            val unescaped = rawVal.replace(Regex("""\\(.)"""), "$1").trim()
+            if (unescaped.isNotEmpty()) {
+                out += unescaped
+                val decoded = safePercentDecode(unescaped).trim()
+                if (decoded.isNotEmpty() && decoded != unescaped) out += decoded
+            }
+        }
+    }
+    return out
+}
+
+private fun stripUrlSchemeAndAuthority(raw: String): String {
+    if (!URL_SCHEME_PREFIX_REGEX.containsMatchIn(raw)) return raw
+    val afterScheme = raw.substringAfter("://")
+    val slashIdx = afterScheme.indexOf('/')
+    return if (slashIdx >= 0) afterScheme.substring(slashIdx) else ""
+}
+
+private fun hasDangerousExecutableExtension(candidate: String): Boolean {
+    if (candidate.isBlank()) return false
+    val variants = listOf(candidate, safePercentDecode(candidate))
+    for (variant in variants) {
+        val leaf = variant
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .trim { ch -> ch <= ' ' || ch.isISOControl() || ch == '"' || ch == '\'' || ch == ';' }
+            .trimEnd { ch -> ch <= ' ' || ch.isISOControl() || ch == '.' || ch == '"' || ch == '\'' || ch == ';' }
+        val dotIdx = leaf.lastIndexOf('.')
+        if (dotIdx in 0 until leaf.lastIndex) {
+            val ext = leaf.substring(dotIdx + 1).lowercase(Locale.ROOT)
+            if (ext in DANGEROUS_EXECUTABLE_EXTENSIONS) return true
+        }
+    }
+    return false
+}
+
+/**
+ * Pure-JVM executable / binary download detector (`F22`, `E13`):
+ * flags `.apk`/`.exe`/`.sh`/`.dex`/`.jar`/etc. across MIME types, RFC 6266 / RFC 5987
+ * `Content-Disposition` filenames, percent-encoded URL paths, trailing dots, and query parameters
+ * (stripping `scheme://host` so `.com` hostnames never false-positive) so `InChatBrowserSheet`
+ * ALWAYS gates them behind an explicit user confirmation dialog.
+ */
+@JvmOverloads
+fun isDangerousExecutableDownload(
+    urlOrFilename: String,
+    mimeType: String? = null,
+    contentDisposition: String? = null,
+): Boolean {
+    val normMime = mimeType?.trim()?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim().orEmpty()
+    if (normMime in DANGEROUS_EXECUTABLE_MIMES) return true
+
+    if (!contentDisposition.isNullOrBlank()) {
+        val cdNames = extractContentDispositionFilenames(contentDisposition)
+        if (cdNames.any(::hasDangerousExecutableExtension)) return true
+    }
+
+    val trimmed = urlOrFilename.trim()
+    if (trimmed.isEmpty()) return false
+
+    // Also inspect RFC 6266 / RFC 5987 headers passed directly in `urlOrFilename`
+    if (trimmed.contains("filename", ignoreCase = true)) {
+        val inlineCdNames = extractContentDispositionFilenames(trimmed)
+        if (inlineCdNames.any(::hasDangerousExecutableExtension)) return true
+    }
+
+    val withoutFragment = trimmed.substringBefore('#')
+    val pathOnly = stripUrlSchemeAndAuthority(withoutFragment.substringBefore('?'))
+    if (hasDangerousExecutableExtension(pathOnly) || hasDangerousExecutableExtension(safePercentDecode(pathOnly))) {
+        return true
+    }
+
+    val queryOnly = withoutFragment.substringAfter('?', "")
+    if (queryOnly.isNotEmpty()) {
+        for (pair in queryOnly.split('&', ';')) {
+            if (pair.isBlank()) continue
+            val rawVal = pair.substringAfter('=', pair).trim()
+            if (rawVal.isEmpty()) continue
+            val decodedVal = safePercentDecode(rawVal, decodePlusAsSpace = true)
+            val cleanedVal = stripUrlSchemeAndAuthority(decodedVal).substringBefore('?').substringBefore('#')
+            val cleanedRaw = stripUrlSchemeAndAuthority(rawVal).substringBefore('?').substringBefore('#')
+            if (hasDangerousExecutableExtension(cleanedVal) || hasDangerousExecutableExtension(cleanedRaw)) {
+                return true
+            }
+            if (decodedVal.contains("filename", ignoreCase = true)) {
+                if (extractContentDispositionFilenames(decodedVal).any(::hasDangerousExecutableExtension)) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+internal enum class RedirectedDownloadDecision {
+    ALLOW,
+    BLOCK_UNSAFE_URL,
+    REQUIRE_EXECUTABLE_CONFIRMATION,
+}
+
+internal fun evaluateRedirectedDownloadResponse(
+    userConfirmed: Boolean,
+    finalUrl: String,
+    responseContentType: String?,
+    responseContentDisposition: String?,
+): RedirectedDownloadDecision {
+    if (!isSafeInChatBrowserUrl(finalUrl)) return RedirectedDownloadDecision.BLOCK_UNSAFE_URL
+    if (!userConfirmed && isDangerousExecutableDownload(finalUrl, responseContentType, responseContentDisposition)) {
+        return RedirectedDownloadDecision.REQUIRE_EXECUTABLE_CONFIRMATION
+    }
+    return RedirectedDownloadDecision.ALLOW
+}
+
+private fun resolveBrowserDownloadFilename(
+    url: String,
+    contentDisposition: String?,
+    mimeType: String?,
+): String {
+    val fromCd = contentDisposition?.let(::extractContentDispositionFilenames)
+        ?.firstOrNull { it.isNotBlank() }
+        ?.replace('\\', '/')
+        ?.substringAfterLast('/')
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    if (fromCd != null) return fromCd
+    val guessed = runCatching { URLUtil.guessFileName(url, contentDisposition, mimeType) }
+        .getOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    if (guessed != null) return guessed
+    return stripUrlSchemeAndAuthority(url.substringBefore('?').substringBefore('#'))
+        .substringAfterLast('/')
+        .ifBlank { "download.bin" }
+}
+
+private data class PendingBrowserDownload(
+    val url: String,
+    val filename: String,
+    val mimeType: String?,
+    val host: String,
+    val contentDisposition: String? = null,
+)
+
+private sealed interface DownloadExecutionResult {
+    data class Success(val file: File, val resolvedMime: String?) : DownloadExecutionResult
+    data class NeedsConfirmation(val pending: PendingBrowserDownload) : DownloadExecutionResult
+}
+
+private val browserDownloadClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+}
+
+private const val MAX_BROWSER_DOWNLOAD_BYTES = 64L * 1024L * 1024L
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -1729,11 +2310,165 @@ fun InChatBrowserSheet(
     isZh: Boolean,
     onUpdateState: (String?, String?, Boolean?) -> Unit,
     onDismiss: () -> Unit,
+    onResumeBotTakeover: () -> Unit = {},
+    onOpenCustomTab: ((String) -> Unit)? = null,
+    onShowToast: (String) -> Unit = {},
 ) {
     if (!browser.visible || !isSafeInChatBrowserUrl(browser.url)) return
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastLoadedUrl by remember { mutableStateOf(browser.url) }
+    var pendingExecutableDownload by remember { mutableStateOf<PendingBrowserDownload?>(null) }
+    var downloadActiveName by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    wv.destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
+
+    val latestIsZh by rememberUpdatedState(isZh)
+    val latestOnUpdateState by rememberUpdatedState(onUpdateState)
+    val latestOnShowToast by rememberUpdatedState(onShowToast)
+    val latestOnOpenCustomTab by rememberUpdatedState(onOpenCustomTab)
+
+    val launchCustomTabSafe: (String) -> Unit = { targetUrl ->
+        if (isSafeInChatBrowserUrl(targetUrl)) {
+            val openCustom = latestOnOpenCustomTab
+            if (openCustom != null) {
+                openCustom(targetUrl)
+            } else {
+                val ok = runCatching {
+                    CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .build()
+                        .launchUrl(context, Uri.parse(targetUrl))
+                }.isSuccess
+                if (!ok) {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+            }
+        } else {
+            latestOnShowToast(if (latestIsZh) "已拦截不安全的链接协议" else "Blocked unsafe URL scheme")
+        }
+    }
+    val latestLaunchCustomTabSafe by rememberUpdatedState(launchCustomTabSafe)
+
+    val startDownload: (PendingBrowserDownload, Boolean) -> Unit = { dl, userConfirmed ->
+        if (!isSafeInChatBrowserUrl(dl.url)) {
+            latestOnShowToast(if (latestIsZh) "已拦截不安全的下载链接" else "Blocked unsafe download URL")
+        } else {
+            downloadActiveName = dl.filename
+            downloadProgress = 0.05f
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching<DownloadExecutionResult> {
+                        val req = Request.Builder().url(dl.url).get().build()
+                        browserDownloadClient.newCall(req).execute().use { resp ->
+                            check(resp.isSuccessful) { "HTTP ${resp.code}" }
+                            val finalUrl = resp.request.url.toString()
+                            val respContentType = resp.header("Content-Type") ?: dl.mimeType
+                            val respContentDisp = resp.header("Content-Disposition") ?: dl.contentDisposition
+                            when (
+                                evaluateRedirectedDownloadResponse(
+                                    userConfirmed = userConfirmed,
+                                    finalUrl = finalUrl,
+                                    responseContentType = respContentType,
+                                    responseContentDisposition = respContentDisp,
+                                )
+                            ) {
+                                RedirectedDownloadDecision.BLOCK_UNSAFE_URL -> {
+                                    error(if (latestIsZh) "已拦截重定向到不安全的下载链接" else "Blocked unsafe redirected download URL")
+                                }
+                                RedirectedDownloadDecision.REQUIRE_EXECUTABLE_CONFIRMATION -> {
+                                    val resolvedName = resolveBrowserDownloadFilename(finalUrl, respContentDisp, respContentType)
+                                    val resolvedHost = resp.request.url.host
+                                    return@use DownloadExecutionResult.NeedsConfirmation(
+                                        PendingBrowserDownload(
+                                            url = finalUrl,
+                                            filename = resolvedName,
+                                            mimeType = respContentType,
+                                            host = resolvedHost,
+                                            contentDisposition = respContentDisp,
+                                        ),
+                                    )
+                                }
+                                RedirectedDownloadDecision.ALLOW -> Unit
+                            }
+
+                            val body = resp.body ?: error("Empty download body")
+                            val contentLen = body.contentLength()
+                            val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
+                            val rawFileName = resolveBrowserDownloadFilename(finalUrl, respContentDisp, respContentType)
+                            val safeName = rawFileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "download.bin" }
+                            val target = File(dir, safeName)
+                            var written = 0L
+                            var lastReportedPct = 0.05f
+                            body.byteStream().use { input ->
+                                FileOutputStream(target).use { output ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        written += read
+                                        check(written <= MAX_BROWSER_DOWNLOAD_BYTES) { "Download exceeds 64 MiB limit" }
+                                        output.write(buf, 0, read)
+                                        if (contentLen > 0L) {
+                                            val pct = (written.toFloat() / contentLen.toFloat()).coerceIn(0.05f, 0.99f)
+                                            if (pct - lastReportedPct >= 0.02f || pct >= 0.99f) {
+                                                lastReportedPct = pct
+                                                withContext(Dispatchers.Main) {
+                                                    downloadProgress = pct
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            DownloadExecutionResult.Success(target, respContentType)
+                        }
+                    }
+                }
+                downloadActiveName = null
+                downloadProgress = 0f
+                res.onSuccess { outcome ->
+                    when (outcome) {
+                        is DownloadExecutionResult.NeedsConfirmation -> {
+                            pendingExecutableDownload = outcome.pending
+                        }
+                        is DownloadExecutionResult.Success -> {
+                            val file = outcome.file
+                            latestOnShowToast(if (latestIsZh) "已下载：${file.name}" else "Downloaded: ${file.name}")
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.media", file)
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = outcome.resolvedMime ?: "application/octet-stream"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(share, file.name))
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    latestOnShowToast(if (latestIsZh) "下载失败：${err.message}" else "Download failed: ${err.message}")
+                }
+            }
+        }
+    }
+    val latestStartDownload by rememberUpdatedState(startDownload)
 
     TelegramModalOverlay(onDismiss = onDismiss) {
         Surface(
@@ -1788,19 +2523,61 @@ fun InChatBrowserSheet(
                     IconButton(onClick = { clipboard.setText(AnnotatedString(browser.url)) }) {
                         TelegramIcon(TelegramGlyph.COPY, tint = palette.secondaryText, size = 18.dp)
                     }
-                    IconButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browser.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                            }
-                        },
+                    // OAuth Custom Tab Launch Action
+                    IconButton(onClick = { launchCustomTabSafe(browser.url) }) {
+                        TelegramIcon(
+                            TelegramGlyph.SHARE_IOS,
+                            tint = if (browser.isOAuthFlow) palette.warningColor else palette.primaryAccent,
+                            size = 18.dp,
+                        )
+                    }
+                }
+
+                if (browser.isOAuthFlow) {
+                    Surface(
+                        color = palette.groupedRowBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        TelegramIcon(TelegramGlyph.SHARE_IOS, tint = palette.primaryAccent, size = 18.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (isZh) "OAuth 登录建议使用系统安全标签页" else "Use Custom Tab for secure OAuth sign-in",
+                                color = palette.groupedSecondaryText,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { launchCustomTabSafe(browser.url) }) {
+                                Text(if (isZh) "用 Custom Tab 打开" else "Custom Tab", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
 
                 if (browser.isLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
+                }
+
+                // Live Download Progress Bar
+                downloadActiveName?.let { dlName ->
+                    Surface(color = palette.groupedRowBg, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = if (isZh) "正在下载：$dlName (${(downloadProgress * 100).toInt()}%)" else "Downloading: $dlName (${(downloadProgress * 100).toInt()}%)",
+                                color = palette.primaryText,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            LinearProgressIndicator(
+                                progress = { downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = palette.primaryAccent,
+                            )
+                        }
+                    }
                 }
 
                 AndroidView(
@@ -1813,9 +2590,45 @@ fun InChatBrowserSheet(
                             settings.domStorageEnabled = true
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
+                            settings.setSupportMultipleWindows(true)
+                            settings.javaScriptCanOpenWindowsAutomatically = true
                             webChromeClient = object : WebChromeClient() {
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    if (!title.isNullOrBlank()) onUpdateState(null, title, null)
+                                    if (!title.isNullOrBlank()) latestOnUpdateState(null, title, null)
+                                }
+
+                                override fun onCreateWindow(
+                                    view: WebView?,
+                                    isDialog: Boolean,
+                                    isUserGesture: Boolean,
+                                    resultMsg: Message?,
+                                ): Boolean {
+                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                    val popup = WebView(ctx).apply {
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                                val target = req?.url?.toString().orEmpty()
+                                                if (isSafeInChatBrowserUrl(target)) {
+                                                    if (isOAuthBrowserUrl(target)) {
+                                                        latestLaunchCustomTabSafe(target)
+                                                    } else {
+                                                        lastLoadedUrl = target
+                                                        view?.loadUrl(target)
+                                                    }
+                                                } else {
+                                                    latestOnShowToast(if (latestIsZh) "已拦截不安全的弹窗链接" else "Blocked unsafe popup URL")
+                                                }
+                                                v?.stopLoading()
+                                                v?.post { runCatching { v.destroy() } }
+                                                return true
+                                            }
+                                        }
+                                    }
+                                    transport.webView = popup
+                                    resultMsg.sendToTarget()
+                                    return true
                                 }
                             }
                             webViewClient = object : WebViewClient() {
@@ -1825,23 +2638,135 @@ fun InChatBrowserSheet(
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    onUpdateState(url, null, true)
+                                    if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
+                                        lastLoadedUrl = url
+                                    }
+                                    latestOnUpdateState(url, null, true)
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    onUpdateState(url, view?.title, false)
+                                    if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
+                                        lastLoadedUrl = url
+                                    }
+                                    latestOnUpdateState(url, view?.title, false)
+                                }
+                            }
+                            setDownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
+                                if (!isSafeInChatBrowserUrl(dlUrl)) {
+                                    latestOnShowToast(if (latestIsZh) "已拦截不安全的下载协议" else "Blocked unsafe download scheme")
+                                    return@setDownloadListener
+                                }
+                                val guessedName = resolveBrowserDownloadFilename(dlUrl, contentDisposition, mimeType)
+                                val host = runCatching { URI(dlUrl).host.orEmpty() }.getOrDefault("")
+                                val pending = PendingBrowserDownload(dlUrl, guessedName, mimeType, host, contentDisposition)
+                                if (isDangerousExecutableDownload(guessedName, mimeType, contentDisposition) ||
+                                    isDangerousExecutableDownload(dlUrl, mimeType, contentDisposition)
+                                ) {
+                                    pendingExecutableDownload = pending
+                                } else {
+                                    latestStartDownload(pending, false)
                                 }
                             }
                             webViewRef = this
+                            lastLoadedUrl = browser.url
                             loadUrl(browser.url)
                         }
                     },
                     update = { wv ->
                         webViewRef = wv
+                        if (browser.url != lastLoadedUrl && isSafeInChatBrowserUrl(browser.url)) {
+                            lastLoadedUrl = browser.url
+                            if (wv.url != browser.url) {
+                                wv.loadUrl(browser.url)
+                            }
+                        }
                     },
                 )
+
+                // Sticky Browser Takeover Resume Footer CTA (`F22`, `R19`, `E13`)
+                if (browser.takeoverMode) {
+                    HorizontalDivider(color = palette.groupedBorder, thickness = 0.75.dp)
+                    Surface(
+                        color = palette.groupedRowBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("in-chat-browser-takeover-footer"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (browser.takeoverInstruction.isNotBlank()) {
+                                Text(
+                                    text = browser.takeoverInstruction,
+                                    color = palette.groupedSecondaryText,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                onClick = onResumeBotTakeover,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.approveActionBg,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("in-chat-browser-resume-bot-cta"),
+                            ) {
+                                Text(
+                                    text = if (isZh) "我已完成操作 — 恢复智能体" else "I'm done — Resume Bot",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // Executable Download Safeguard Confirmation Dialog (`F22`, `E13`)
+    pendingExecutableDownload?.let { dl ->
+        AlertDialog(
+            onDismissRequest = { pendingExecutableDownload = null },
+            containerColor = palette.modalBg,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.primaryText,
+            title = { Text(if (isZh) "可执行文件下载安全提醒" else "Executable Download Warning") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (isZh) "检测到正在下载可执行或安装包文件，请确认来源可信后再继续：" else "You are about to download an executable or package file. Confirm you trust this source:",
+                        color = palette.warningTextColor,
+                        fontSize = 13.sp,
+                    )
+                    Text(text = "${if (isZh) "文件名" else "File"}: ${dl.filename}", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    if (dl.host.isNotBlank()) {
+                        Text(text = "${if (isZh) "来源主机" else "Host"}: ${dl.host}", color = palette.secondaryText, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingExecutableDownload = null
+                        startDownload(dl, true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.destructiveRed, contentColor = Color.White),
+                ) {
+                    Text(if (isZh) "信任并下载" else "Download Anyway")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingExecutableDownload = null }) {
+                    Text(if (isZh) "取消拦截" else "Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -1893,7 +2818,7 @@ fun WhatsNewSheet(
                     }
                 }
 
-                FabushiWhatsNewCatalog.HIGHLIGHTS_V250.forEach { item ->
+                FabushiWhatsNewCatalog.HIGHLIGHTS_V260.forEach { item ->
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = palette.groupedRowBg,

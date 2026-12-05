@@ -1,6 +1,7 @@
 package com.ombhrum.fabushi.telegram
 
 import androidx.compose.runtime.Immutable
+import java.net.URI
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -29,8 +30,15 @@ enum class OpenBotBackdropScene(
     COAST("coast", "海岸微风", "Coast", 0xFFFDF0ECL, 0xFF1A1030L);
 
     companion object {
-        fun fromWire(raw: String?): OpenBotBackdropScene =
-            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: NONE
+        fun fromWire(raw: String?): OpenBotBackdropScene = when (raw?.trim()?.lowercase(Locale.ROOT).orEmpty()) {
+            "pond" -> POND
+            "jellyfish", "forest" -> JELLYFISH
+            "sunset", "city" -> SUNSET
+            "snowfall", "snow" -> SNOWFALL
+            "fireflies", "desert" -> FIREFLIES
+            "coast" -> COAST
+            else -> NONE
+        }
     }
 }
 
@@ -51,21 +59,23 @@ data class OpenBotChatColorPreset(
     val labelZh: String,
     val labelEn: String,
     val argb: Long,
+    val lightSwatchArgb: Long = argb,
+    val darkSwatchArgb: Long = argb,
 )
 
-/** OpenBot Mobile's 11 curated message color presets (`appearance-settings-screen.tsx`). */
+/** Desktop v2.2.6 / OpenBot exact 11 OKLab-balanced chat color presets (`tokens.rs:1062-1293`). */
 val OPENBOT_CHAT_COLOR_PRESETS: List<OpenBotChatColorPreset> = listOf(
-    OpenBotChatColorPreset("blue", "海蓝", "Blue", 0xFF126FD4L),
-    OpenBotChatColorPreset("sky", "晴空", "Sky", 0xFF0EA5E9L),
-    OpenBotChatColorPreset("cyan", "青碧", "Cyan", 0xFF0D9381L),
-    OpenBotChatColorPreset("green", "翠绿", "Green", 0xFF0D9655L),
-    OpenBotChatColorPreset("yellow", "琥珀", "Yellow", 0xFFC2730BL),
-    OpenBotChatColorPreset("orange", "暖橙", "Orange", 0xFFD2550AL),
-    OpenBotChatColorPreset("red", "朱红", "Red", 0xFFC82532L),
-    OpenBotChatColorPreset("pink", "樱粉", "Pink", 0xFFDB2777L),
-    OpenBotChatColorPreset("magenta", "玫红", "Magenta", 0xFFC82779L),
-    OpenBotChatColorPreset("violet", "紫罗兰", "Violet", 0xFF7442D1L),
-    OpenBotChatColorPreset("indigo", "靛青", "Indigo", 0xFF4F46E5L),
+    OpenBotChatColorPreset("red", "朱红", "Red", 0xFFF75D59L, 0xFFFFEFEDL, 0xFF311B19L),
+    OpenBotChatColorPreset("orange", "暖橙", "Orange", 0xFFEB7007L, 0xFFFEF0E9L, 0xFF2F1D12L),
+    OpenBotChatColorPreset("yellow", "琥珀", "Yellow", 0xFFE5A50AL, 0xFFFAF2E6L, 0xFF2A200DL),
+    OpenBotChatColorPreset("green", "翠绿", "Green", 0xFF07B655L, 0xFFEBF7EDL, 0xFF152619L),
+    OpenBotChatColorPreset("cyan", "青碧", "Cyan", 0xFF0EAFA2L, 0xFFE7F8F5L, 0xFF0A2724L),
+    OpenBotChatColorPreset("sky", "晴空", "Sky", 0xFF06A8D3L, 0xFFE7F6FDL, 0xFF0C252EL),
+    OpenBotChatColorPreset("blue", "海蓝", "Blue", 0xFF4699FEL, 0xFFECF4FFL, 0xFF162232L),
+    OpenBotChatColorPreset("indigo", "靛青", "Indigo", 0xFF8688FFL, 0xFFF1F2FFL, 0xFF1E2032L),
+    OpenBotChatColorPreset("violet", "紫罗兰", "Violet", 0xFFB474F4L, 0xFFF6F1FEL, 0xFF251D2FL),
+    OpenBotChatColorPreset("magenta", "玫红", "Magenta", 0xFFDC63C6L, 0xFFFCEFF8L, 0xFF2C1B28L),
+    OpenBotChatColorPreset("pink", "樱粉", "Pink", 0xFFF05B93L, 0xFFFFEFF3L, 0xFF2F1A21L),
 )
 
 @Immutable
@@ -112,6 +122,7 @@ data class ChatPlanCardModel(
     val steps: List<ChatPlanStepItem> = emptyList(),
     val collapsed: Boolean = false,
     val stopped: Boolean = false,
+    val userCollapsedOverride: Boolean? = null,
 ) {
     fun progressCounts(): Pair<Int, Int> {
         val done = steps.count { it.status == ChatPlanStepStatus.COMPLETED }
@@ -131,6 +142,8 @@ data class ChatPlanCardModel(
         return "$heading ($done/$total)"
     }
 }
+
+typealias ChatPlanState = ChatPlanCardModel
 
 enum class TurnStepKind(val wire: String) {
     THINKING("thinking"),
@@ -218,6 +231,8 @@ data class TurnTraceWaterfallModel(
     val searchQuery: String = "",
     val rootCollapsed: Boolean = false,
     val replaySpeedIndex: Int = 0, // 0->"1", 1->"2", 2->"5", 3->"10"
+    val unavailable: Boolean = false,
+    val unavailableReason: String? = null,
 ) {
     val replaySpeedLabel: String
         get() = REPLAY_SPEEDS[replaySpeedIndex.coerceIn(0, REPLAY_SPEEDS.lastIndex)]
@@ -235,13 +250,14 @@ data class TurnTraceWaterfallModel(
         if (errorCount > 0) errorCount else spans.count { it.failed }
 
     fun totalDurationMs(): Long {
+        if (unavailable && spans.isEmpty() && steps.all { it.durationMs == null }) return 0L
         totalDurationMsOverride?.let { if (it > 0L) return it }
         if (spans.isEmpty()) {
             return steps.sumOf { it.durationMs ?: 0L }
         }
         val minStart = spans.minOf { it.startMs }
         val maxEnd = spans.maxOf { it.endMs }
-        return (maxEnd - minStart).coerceAtLeast(1L)
+        return (maxEnd - minStart).coerceAtLeast(0L)
     }
 
     fun slowestSpanId(): String? =
@@ -263,6 +279,8 @@ data class TurnTraceWaterfallModel(
         val REPLAY_SPEEDS = listOf("1", "2", "5", "10")
     }
 }
+
+typealias TurnTraceModel = TurnTraceWaterfallModel
 
 /** Matches Desktop `v2.1.9` `format_turn_duration` (`420ms`, `12 秒`, `5 分 34 秒` / `12s`, `5m 34s`). */
 fun formatTurnDuration(ms: Long, isZh: Boolean): String {
@@ -358,6 +376,36 @@ data class QueuedMessageItem(
     val steerRefusedReason: String? = null,
 )
 
+const val CHANNEL_ASSIGNMENT_LIMIT: Int = 8
+
+enum class AwaitingBotReplyStatus(val labelEn: String, val labelZh: String) {
+    ASKED("Asked", "已指派"),
+    WORKING("Working", "处理中"),
+    REPLIED("Replied", "已回复"),
+    FAILED("Failed", "失败"),
+    STOPPED("Stopped", "已停止");
+
+    companion object {
+        fun fromWire(raw: String?): AwaitingBotReplyStatus = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "working", "running", "thinking" -> WORKING
+            "replied", "done", "completed" -> REPLIED
+            "failed", "error" -> FAILED
+            "stopped", "cancelled", "canceled" -> STOPPED
+            else -> ASKED
+        }
+    }
+}
+
+@Immutable
+data class AwaitingBotReplyItem(
+    val botId: String,
+    val botName: String,
+    val avatarShape: String? = null,
+    val avatarColor: String? = null,
+    val status: AwaitingBotReplyStatus = AwaitingBotReplyStatus.ASKED,
+    val detail: String = "",
+)
+
 @Immutable
 data class MultiBotFloorState(
     val chatId: String,
@@ -366,11 +414,20 @@ data class MultiBotFloorState(
     val loopHops: Int = 0,
     val lastHandoffFrom: String? = null,
     val lastHandoffTo: String? = null,
-    val maxHops: Int = 6,
+    val maxHops: Int = CHANNEL_ASSIGNMENT_LIMIT,
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val awaitingReplies: List<AwaitingBotReplyItem> = emptyList(),
+    val loopHalted: Boolean = false,
 ) {
+    val isLoopHalted: Boolean
+        get() = loopHalted || (maxHops > 0 && loopHops >= maxHops)
+
     val isActive: Boolean
-        get() = !currentSpeaker.isNullOrBlank() || queuedCount > 0 || !lastHandoffTo.isNullOrBlank()
+        get() = !currentSpeaker.isNullOrBlank() ||
+            queuedCount > 0 ||
+            !lastHandoffTo.isNullOrBlank() ||
+            awaitingReplies.isNotEmpty() ||
+            isLoopHalted
 }
 
 // ============================================================================
@@ -381,6 +438,7 @@ enum class AskUiBlockKind {
     CONFIRM,
     QUICK_REPLIES,
     CHOICE,
+    FORM,
 }
 
 @Immutable
@@ -392,6 +450,17 @@ data class AskUiOption(
 )
 
 @Immutable
+data class AskUiFormField(
+    val id: String,
+    val name: String = id,
+    val label: String = name,
+    val fieldType: String = "text", // "text" | "password" | "email" | "number" | "textarea"
+    val placeholder: String = "",
+    val required: Boolean = false,
+    val isSecret: Boolean = false,
+)
+
+@Immutable
 data class AskUiBlockModel(
     val id: String,
     val kind: AskUiBlockKind,
@@ -399,6 +468,10 @@ data class AskUiBlockModel(
     val prompt: String = "",
     val options: List<AskUiOption> = emptyList(),
     val resolvedSelection: String? = null,
+    val confirmHoldMs: Int? = null,
+    val fields: List<AskUiFormField> = emptyList(),
+    val status: String = "pending", // "pending" | "submitted" | "dismissed"
+    val resolvedValues: Map<String, String> = emptyMap(),
 )
 
 // ============================================================================
@@ -617,11 +690,33 @@ data class InChatBrowserState(
     val url: String = "",
     val title: String = "",
     val isLoading: Boolean = false,
+    val takeoverMode: Boolean = false,
+    val takeoverChatId: String? = null,
+    val takeoverCardId: String? = null,
+    val takeoverInstruction: String = "",
+    val isOAuthFlow: Boolean = false,
 )
 
 fun isSafeInChatBrowserUrl(raw: String): Boolean {
-    val trimmed = raw.trim().lowercase(Locale.ROOT)
-    return trimmed.startsWith("https://") || trimmed.startsWith("http://")
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.any { it == '\r' || it == '\n' || it == '\u0000' || it == '\t' }) return false
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+    if (scheme != "http" && scheme != "https") return false
+    val host = uri.host?.trim().orEmpty()
+    if (host.isEmpty()) return false
+    val port = uri.port
+    if (port != -1 && port !in 1..65535) return false
+    return true
+}
+
+internal fun isOAuthBrowserUrl(url: String): Boolean {
+    val lower = url.trim().lowercase(Locale.ROOT)
+    return lower.contains("oauth") ||
+        lower.contains("/authorize") ||
+        lower.contains("accounts.google.com") ||
+        lower.contains("github.com/login")
 }
 
 @Immutable
@@ -634,43 +729,482 @@ data class WhatsNewHighlight(
 )
 
 object FabushiWhatsNewCatalog {
-    const val CURRENT_RELEASE_VERSION = "2.5.0"
+    const val CURRENT_RELEASE_VERSION = "2.6.0"
 
-    val HIGHLIGHTS_V250: List<WhatsNewHighlight> = listOf(
+    val HIGHLIGHTS_V260: List<WhatsNewHighlight> = listOf(
         WhatsNewHighlight(
-            badge = "OpenBot Mobile",
-            titleZh = "OpenBot 移动优先界面与平板分栏",
-            titleEn = "OpenBot Mobile-First UI & Adaptive Split",
-            bodyZh = "首页新增「等你处理」焦点分组、Workspace 侧滑快捷抽屉，平板/折叠屏 >= 700dp 自动切换双栏并支持 76dp 头像窄轨折叠。",
-            bodyEn = "Attention-first 'Waiting for you' Home grouping, slide-over Workspace drawer, and adaptive 2-column split with 76dp rail on tablets/foldables (>= 700dp).",
+            badge = "Zero-Simulation Core",
+            titleZh = "桌面端 v2.2.6+ 零模拟架构与弹性内核",
+            titleEn = "Desktop v2.2.6+ Zero-Simulation & Resilience Kernel",
+            bodyZh = "引入纯 Rust opencode_core 弹性内核（单调 Epoch 护栏、崩溃安全草稿日志、1000 字敏感信息脱敏）、真实服务端 /compact 上下文压缩、真实 ChatPlan/TurnTrace/ask_ui 与本地 SQLite 卡片持久化。",
+            bodyEn = "Pure-Rust opencode_core resilience kernel (monotonic attempt/epoch fencing, crash-safe drafts, 1000-char secret redaction), real server /compact, authentic ChatPlan/TurnTrace/ask_ui, and SQLite local assist cards.",
         ),
         WhatsNewHighlight(
-            badge = "Desktop v2.1.17",
-            titleZh = "上下文占用环与一键压缩引擎",
-            titleEn = "Context Utilization Ring & Compaction Engine",
-            bodyZh = "聊天输入栏集成实时上下文进度环、80% 自动压缩刻度、7 维 Token 占比分布，以及「立即压缩」与「新对话」操作。",
-            bodyEn = "Live 21dp context ring in bot chats with 80% auto-compact tick, 7-category breakdown, one-tap Compact Now with exponential progress, and New Chat.",
+            badge = "Media & Search",
+            titleZh = "真实云端媒体缓存、可缩放看图与无损聊内搜索",
+            titleEn = "Real Cached Media, Zoomable Viewer & Non-Destructive Search",
+            bodyZh = "远端图片与语音自动原子缓存并支持 0.75x–2.0x 真实音频播放；看图支持双指缩放、双击放大与 MediaStore 保存相册；聊内搜索高亮定位且完整保留上下文。",
+            bodyEn = "Atomic disk caching for remote photos and 0.75x–2.0x MediaPlayer voice playback, pinch/double-tap zoomable viewer with MediaStore Save-to-Gallery, and non-destructive ▲/▼ in-chat search.",
         ),
         WhatsNewHighlight(
-            badge = "Desktop v2.1.9 & v2.1.18",
-            titleZh = "任务清单、追踪瀑布流与后台任务栏",
-            titleEn = "Task Checklists, Trace Waterfall & Background Tasks",
-            bodyZh = "支持可折叠实时任务清单、思考过程与 Gantt 追踪瀑布流（1x–10x 回放）、Active Sleep 状态与 Antigravity 风格后台任务控制栏。",
-            bodyEn = "Collapsible live task checklists, Thinking timeline + Gantt Trace Waterfall (1x–10x replay), Active Sleep labels, and Antigravity-style Background Tasks bar.",
+            badge = "Mika Phone Control",
+            titleZh = "Mika 本机操控深度融合与 SPAKE2 无线配对",
+            titleEn = "Mika On-Device Control & SPAKE2 Wireless Pairing",
+            bodyZh = "Magpie API Key 一键同步 Mika 主模型（ModelRole.Main），无线调试直达 SPAKE2 配对向导，并将本机任务、确认卡片与后台状态统一到 OpenBot 工作台。",
+            bodyEn = "Magpie API keys now sync directly to Mika ModelRole.Main, Wireless ADB opens Mika's SPAKE2 PhoneSetup directly, and runs unify into OpenBot tasks and approvals.",
         ),
         WhatsNewHighlight(
-            badge = "Desktop v2.1.16",
-            titleZh = "应用市场、用量报表与定时任务",
-            titleEn = "Live Marketplace, Usage Report & Routines",
-            bodyZh = "直连服务器实时应用市场（连接器/智能体/技能）、多日 Token/成本可视化报表、定时任务与 HITL 审批中心。",
-            bodyEn = "Live server Marketplace (connectors, agents, skills, OAuth), interactive daily Usage & Credits charts, and Routines & Approvals hub.",
+            badge = "V51 Billing & Community",
+            titleZh = "V51 订阅计费、Bluesky 社区与 Apple 内容中心协议层",
+            titleEn = "V51 Subscriptions, Bluesky Community & Content Hub Ready",
+            bodyZh = "内置多通道订阅与额度环（含 Google Play IAP 验单）、ATProto/Bluesky 社区与 Ozone 内容保护、内容中心/创作发布以及自定义 JSON 主题校验。",
+            bodyEn = "Full protocol support for V51 multi-rail billing & Google Play IAP verification, Bluesky/ATProto community with Ozone moderation, Apple Content Hub, and validated custom JSON themes.",
         ),
         WhatsNewHighlight(
-            badge = "Appearance Studio",
-            titleZh = "4 标签外观工作室与 6 套动态自然背景",
-            titleEn = "4-Tab Appearance Studio & 6 Ambient Backdrops",
-            bodyZh = "内置锦鲤池塘、深海水母、暮色霞光、静谧飞雪、林间流萤、海岸微风 6 套程序化像素背景、半透明气泡开关与实时预览。",
-            bodyEn = "Real-time preview Studio with Pond, Jellyfish, Sunset, Snowfall, Fireflies, and Coast procedural backdrops plus see-through bubble toggle.",
+            badge = "Security & OTA",
+            titleZh = "异步 Argon2id 应用锁、多账号隔离与官方 OTA 自更新",
+            titleEn = "Async Argon2id Passcode, Multi-Account Isolation & Canonical OTA",
+            bodyZh = "应用锁 Argon2id 校验迁至后台 IO 线程杜绝卡顿，切换账号自动原子清理内存缓存并重连 WS，OTA 更新修复并指向 fabushiandroid/fabushi-android 官方仓库。",
+            bodyEn = "Non-blocking Dispatchers.IO Argon2id passcode verification, atomic multi-account cache isolation + WS reconnect, and canonical fabushiandroid/fabushi-android OTA self-updates.",
         ),
     )
+
+    val HIGHLIGHTS_V250: List<WhatsNewHighlight>
+        get() = HIGHLIGHTS_V260
 }
+
+// ============================================================================
+// Desktop v2.2.6+ Flagship Alignment State Contracts (M3 -> M4/M5)
+// ============================================================================
+
+@Immutable
+data class LocalAssistCardModel(
+    val cardId: String,
+    val accountId: String,
+    val chatId: Long,
+    val cardKind: String, // QrLogin | VaultLogin | ReuseConfirm | ClickCaptcha | BrowserLivePreview | ConnectorAction | ErrorCard
+    val anchorRemoteMsgId: Long = 0L,
+    val payloadJson: String = "{}",
+    val status: String = "AwaitingUser",
+    val terminal: Boolean = false,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+@Immutable
+data class CachedMediaState(
+    val mediaId: String,
+    val localPath: String? = null,
+    val byteSize: Long = 0L,
+    val mimeType: String? = null,
+    val sha256: String? = null,
+    val cached: Boolean = false,
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+@Immutable
+data class InChatSearchState(
+    val active: Boolean = false,
+    val query: String = "",
+    val matchedMessageIds: List<String> = emptyList(),
+    val activeMatchIndex: Int = 0,
+) {
+    val matchCount: Int get() = matchedMessageIds.size
+
+    val activeMatchMessageId: String?
+        get() = matchedMessageIds.getOrNull(activeMatchIndex)
+
+    fun nextMatch(): InChatSearchState {
+        if (matchedMessageIds.isEmpty()) return this
+        val next = (activeMatchIndex + 1) % matchedMessageIds.size
+        return copy(activeMatchIndex = next)
+    }
+
+    fun prevMatch(): InChatSearchState {
+        if (matchedMessageIds.isEmpty()) return this
+        val prev = if (activeMatchIndex <= 0) matchedMessageIds.lastIndex else activeMatchIndex - 1
+        return copy(activeMatchIndex = prev)
+    }
+}
+
+@Immutable
+data class E2eeCapabilityState(
+    val checked: Boolean = false,
+    val supported: Boolean = false,
+    val available: Boolean = false,
+    val serverBacked: Boolean = false,
+    val localDeviceInitialized: Boolean = false,
+    val status: String = "unchecked",
+    val reason: String? = null,
+)
+
+enum class ReasoningEffortLevel(val wire: String, val labelZh: String, val labelEn: String) {
+    OFF("off", "关闭", "Off"),
+    LOW("low", "低", "Low"),
+    MEDIUM("medium", "中", "Medium"),
+    HIGH("high", "高", "High"),
+    XHIGH("xhigh", "极高", "XHigh");
+
+    companion object {
+        fun fromWire(raw: String?): ReasoningEffortLevel =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: MEDIUM
+    }
+}
+
+@Immutable
+data class LiveModelOption(
+    val modelId: String,
+    val providerId: String,
+    val providerName: String,
+    val protocol: String = "openai_compat",
+    val region: String = "Global",
+    val isLiveDiscovered: Boolean = false,
+    val configured: Boolean = false,
+)
+
+@Immutable
+data class CustomJsonThemeSummary(
+    val id: String,
+    val name: String,
+    val appearance: String = "dark",
+    val palette: Map<String, String> = emptyMap(),
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+@Immutable
+data class ScheduledMessageItem(
+    val id: String,
+    val chatId: String,
+    val text: String,
+    val scheduledAtMs: Long = 0L,
+    val status: String = "scheduled",
+    val sendWhenOnline: Boolean = false,
+)
+
+@Immutable
+data class InstantViewArticle(
+    val url: String,
+    val title: String,
+    val siteName: String = "",
+    val author: String = "",
+    val summary: String = "",
+    val blocks: List<String> = emptyList(),
+    val fetchedAtMs: Long = System.currentTimeMillis(),
+)
+
+// ============================================================================
+// V51 Paid Subscriptions & Multi-Rail Billing State (25fd2165)
+// ============================================================================
+
+@Immutable
+data class BillingPlanItem(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val priceMonthlyCents: Long = 0L,
+    val currency: String = "USD",
+    val features: List<String> = emptyList(),
+    val badge: String? = null,
+)
+
+@Immutable
+data class BillingAllowanceWindow(
+    val windowName: String, // "5h" | "weekly" | "monthly"
+    val usedPpm: Long = 0L,
+    val limitPpm: Long = 1_000_000L,
+    val resetsAt: String = "",
+) {
+    val fraction: Float
+        get() = if (limitPpm <= 0L) 0f else (usedPpm.toDouble() / limitPpm.toDouble()).toFloat().coerceIn(0f, 1f)
+}
+
+@Immutable
+data class BillingBudgetItem(
+    val id: String,
+    val name: String,
+    val workspaceId: String? = null,
+    val monthlyLimitCents: Long = 0L,
+    val spentCents: Long = 0L,
+    val alertThresholdPct: Int = 80,
+    val enabled: Boolean = true,
+)
+
+@Immutable
+data class BillingApiKeyItem(
+    val id: String,
+    val name: String,
+    val prefix: String = "fb_sk_",
+    val scopes: List<String> = emptyList(),
+    val createdAt: String = "",
+    val expiresAt: String? = null,
+    val revoked: Boolean = false,
+)
+
+@Immutable
+data class BillingByokProviderItem(
+    val slug: String,
+    val displayName: String,
+    val protocol: String = "openai_compat",
+    val baseUrl: String = "",
+    val models: List<String> = emptyList(),
+    val enabled: Boolean = true,
+)
+
+@Immutable
+data class BillingSubscriptionUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val activePlanId: String = "free",
+    val subscriptionStatus: String = "inactive",
+    val seats: Int = 1,
+    val creditBalanceCents: Long = 0L,
+    val currency: String = "USD",
+    val extraUsageEnabled: Boolean = false,
+    val extraUsageMonthlyCapCents: Long? = null,
+    val autoRechargeEnabled: Boolean = false,
+    val autoRechargeThresholdCents: Long = 0L,
+    val autoRechargeAmountCents: Long = 0L,
+    val plans: List<BillingPlanItem> = emptyList(),
+    val allowanceWindows: List<BillingAllowanceWindow> = emptyList(),
+    val budgets: List<BillingBudgetItem> = emptyList(),
+    val apiKeys: List<BillingApiKeyItem> = emptyList(),
+    val lastCreatedApiKeySecret: String? = null,
+    val byokProviders: List<BillingByokProviderItem> = emptyList(),
+    val lastCheckoutUrl: String? = null,
+    val lastExportedCsv: String? = null,
+    val lastExportedCsvFilename: String? = null,
+    val lastMessage: String? = null,
+    val lastSyncedAtMs: Long = 0L,
+)
+
+// ============================================================================
+// Bluesky / AT Protocol Fused Community State (v2.2.0-v2.2.3)
+// ============================================================================
+
+enum class CommunityThemeMode(val wire: String) {
+    LIGHT("light"),
+    DIM("dim"),
+    DARK("dark");
+}
+
+@Immutable
+data class CommunityContentHiderState(
+    val hidden: Boolean = false,
+    val noOverride: Boolean = false,
+    val revealed: Boolean = false,
+    val blur: Boolean = false,
+    val severity: Int = 0,
+    val reason: String = "",
+    val labels: List<String> = emptyList(),
+    val attribution: String = "",
+)
+
+@Immutable
+data class CommunityPostItem(
+    val id: String,
+    val uri: String,
+    val authorHandle: String,
+    val authorDisplayName: String = "",
+    val authorAvatarUrl: String? = null,
+    val text: String = "",
+    val createdAt: String = "",
+    val likeCount: Int = 0,
+    val repostCount: Int = 0,
+    val replyCount: Int = 0,
+    val liked: Boolean = false,
+    val reposted: Boolean = false,
+    val bookmarked: Boolean = false,
+    val embedJson: String? = null,
+    val embedTruncated: Boolean = false,
+    val pwiRestricted: Boolean = false,
+    val contentHider: CommunityContentHiderState = CommunityContentHiderState(),
+    val facetsJson: String? = null,
+    val pwiHidden: Boolean = false,
+    val allowCopy: Boolean = true,
+    val allowEmbed: Boolean = true,
+    val allowTranslate: Boolean = true,
+    val authorDid: String = "",
+    val authorIsBot: Boolean = false,
+)
+
+@Immutable
+data class CommunitySavedFeedItem(
+    val id: String,
+    val uri: String,
+    val displayName: String,
+    val description: String = "",
+)
+
+@Immutable
+data class CommunityListItem(
+    val id: String,
+    val uri: String,
+    val name: String,
+    val purpose: String = "curatelist",
+    val description: String = "",
+    val memberCount: Int = 0,
+    val creatorHandle: String = "",
+)
+
+@Immutable
+data class CommunityNotificationItem(
+    val id: String,
+    val reason: String,
+    val actorHandle: String,
+    val actorDisplayName: String = "",
+    val text: String = "",
+    val createdAt: String = "",
+    val isRead: Boolean = false,
+    val subjectUri: String? = null,
+)
+
+@Immutable
+data class CommunityProfileModel(
+    val actor: String,
+    val handle: String,
+    val displayName: String = "",
+    val description: String = "",
+    val followersCount: Int = 0,
+    val followsCount: Int = 0,
+    val postsCount: Int = 0,
+    val following: Boolean = false,
+    val avatarUrl: String? = null,
+    val did: String = "",
+)
+
+@Immutable
+data class CommunityBotIdentity(
+    val id: String,
+    val handle: String,
+    val displayName: String,
+    val description: String = "",
+    val chatBotId: Long? = null,
+    val did: String = "",
+    val avatarShape: String? = null,
+    val avatarColor: String? = null,
+)
+
+@Immutable
+data class CommunityUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val themeMode: CommunityThemeMode = CommunityThemeMode.DARK,
+    val savedFeeds: List<CommunitySavedFeedItem> = emptyList(),
+    val activeFeedUri: String? = null,
+    val posts: List<CommunityPostItem> = emptyList(),
+    val nextCursor: String? = null,
+    val activeThreadPosts: List<CommunityPostItem> = emptyList(),
+    val notifications: List<CommunityNotificationItem> = emptyList(),
+    val searchQuery: String = "",
+    val searchResults: List<CommunityPostItem> = emptyList(),
+    val activeProfile: CommunityProfileModel? = null,
+    val bookmarks: List<CommunityPostItem> = emptyList(),
+    val bots: List<CommunityBotIdentity> = emptyList(),
+    val lastSyncedAtMs: Long = 0L,
+    val lists: List<CommunityListItem> = emptyList(),
+    val profilePosts: List<CommunityPostItem> = emptyList(),
+    val unreadNotificationCount: Int = 0,
+    val translatedTextByUri: Map<String, String> = emptyMap(),
+    val translatingUris: Set<String> = emptySet(),
+)
+
+// ============================================================================
+// Apple Content Hub & Creations State (Books/Music/Games/AppStore/Creations)
+// ============================================================================
+
+@Immutable
+data class CatalogItemModel(
+    val id: String,
+    val category: String, // books | music | games | appstore
+    val title: String,
+    val subtitle: String = "",
+    val author: String = "",
+    val coverUrl: String? = null,
+    val rating: Double = 0.0,
+    val progressPercent: Int = 0,
+    val bookmarked: Boolean = false,
+    val played: Boolean = false,
+    val payloadJson: String = "{}",
+)
+
+@Immutable
+data class CatalogLeaderboardEntry(
+    val rank: Int,
+    val displayName: String,
+    val score: Long,
+    val handle: String = "",
+)
+
+@Immutable
+data class CreationItemModel(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val summary: String = "",
+    val status: String = "draft", // draft | pending_review | published | rejected
+    val revision: Int = 1,
+    val updatedAtMs: Long = 0L,
+    val visibility: String = "private",
+)
+
+@Immutable
+data class NowPlayingTrackState(
+    val itemId: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val audioUrl: String? = null,
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
+@Immutable
+data class ContentHubUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val activeCategory: String = "all",
+    val searchQuery: String = "",
+    val catalogItems: List<CatalogItemModel> = emptyList(),
+    val creations: List<CreationItemModel> = emptyList(),
+    val nowPlaying: NowPlayingTrackState? = null,
+    val lastSyncedAtMs: Long = 0L,
+    val leaderboardByItemId: Map<String, List<CatalogLeaderboardEntry>> = emptyMap(),
+)
+
+// ============================================================================
+// Orca Priority-Folded "Needs You" Inbox State (F27)
+// ============================================================================
+
+@Immutable
+data class OrcaInboxItem(
+    val id: String,
+    val kind: String, // "approval" | "mika_confirmation" | "mika_input" | "takeover" | "connector_reauth" | "task_attention" | "fyi"
+    val title: String,
+    val summary: String = "",
+    val chatId: String? = null,
+    val botHandle: String? = null,
+    val priorityHigh: Boolean = false,
+    val status: String = "pending",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val approvalId: String? = null,
+    val mikaThreadId: String? = null,
+    val mikaAskId: String? = null,
+    val connectionId: String? = null,
+    val cardId: String? = null,
+    val taskId: String? = null,
+)
+
+@Immutable
+data class OrcaInboxUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val needsYouItems: List<OrcaInboxItem> = emptyList(),
+    val fyiItems: List<OrcaInboxItem> = emptyList(),
+    val fyiCollapsed: Boolean = true,
+    val lastSyncedAtMs: Long = 0L,
+)
+

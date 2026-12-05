@@ -411,8 +411,8 @@ class E2eTier4RealWorldJourneysTest {
 
                     fix.vm.configurePasscode("7391")
                     awaitState(fix.vm) { it.passcodeConfigured }
-                    assertTrue(fix.vm.verifyPasscode("7391"))
-                    assertFalse(fix.vm.verifyPasscode("0000"))
+                    assertTrue(kotlinx.coroutines.runBlocking { fix.vm.verifyPasscode("7391") })
+                    assertFalse(kotlinx.coroutines.runBlocking { fix.vm.verifyPasscode("0000") })
                     assertTrue(fix.app.telegramPrefs().all.values.none { it.toString().contains("7391") })
 
                     fix.vm.updateThemeSettings { it.copy(preset = TelegramThemePreset.APPLE_NIGHT) }

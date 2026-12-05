@@ -108,8 +108,8 @@ class ZeroFakeDataModelsAndViewModelTest {
             awaitState(vm) { it.passcodeConfigured }
             assertFalse(app.telegramPrefs().contains("passcode_pin"))
             assertFalse(app.telegramPrefs().all.values.any { it.toString().contains("4321") })
-            assertTrue(vm.verifyPasscode("4321"))
-            assertFalse(vm.verifyPasscode("0000"))
+            assertTrue(kotlinx.coroutines.runBlocking { vm.verifyPasscode("4321") })
+            assertFalse(kotlinx.coroutines.runBlocking { vm.verifyPasscode("0000") })
 
             // 3. startCall fails closed with CALL_TRANSPORT_UNAVAILABLE, stays IDLE
             vm.startCall("101", "Bob", video = true, groupCall = true)
@@ -143,14 +143,22 @@ class ZeroFakeDataModelsAndViewModelTest {
             assertEquals("en-US", vm.state.value.uiLanguage)
             assertEquals("en-US", app.telegramPrefs().getString("ui_language", null))
 
-            // 8. Translation without configured Magpie key never prepends fake prefix
-            vm.createSecretChat("Alice")
-            val secretChat = awaitState(vm) { it.chats.isNotEmpty() }.chats.first()
-            val secMsg = vm.state.value.messagesByChat[secretChat.id]!!.first()
+            // 8. Offline createSecretChat fails closed (ZS-7: zero local Alice+Bob simulation)
+            //    and translation without configured Magpie key never prepends fake prefix
             vm.clearToastBanner()
-            vm.translateMessage(secretChat.id, secMsg.id)
+            vm.createSecretChat("Alice")
+            val afterOfflineSecret = awaitState(vm) { it.toastBanner != null }
+            assertTrue(afterOfflineSecret.chats.none { it.isSecretChat })
+
+            vm.openSavedMessages()
+            val savedChat = awaitState(vm) { it.chats.isNotEmpty() }.chats.first()
+            vm.sendComposerMessage(savedChat.id, "Hello world")
+            val savedMsg = awaitState(vm) { it.messagesByChat[savedChat.id].orEmpty().isNotEmpty() }
+                .messagesByChat[savedChat.id]!!.first()
+            vm.clearToastBanner()
+            vm.translateMessage(savedChat.id, savedMsg.id)
             awaitState(vm) { it.toastBanner != null }
-            val updatedMsg = vm.state.value.messagesByChat[secretChat.id]!!.first { it.id == secMsg.id }
+            val updatedMsg = vm.state.value.messagesByChat[savedChat.id]!!.first { it.id == savedMsg.id }
             assertNull(updatedMsg.translatedText)
         } finally {
             store.clear()

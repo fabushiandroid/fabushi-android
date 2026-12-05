@@ -13,8 +13,10 @@ import androidx.lifecycle.viewModelScope
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -118,8 +120,9 @@ object AndroidVersion {
 }
 
 internal object AndroidUpdateValidator {
-    const val CANONICAL_REPOSITORY = "fabu-android/fabushi-android"
+    const val CANONICAL_REPOSITORY = "fabushiandroid/fabushi-android"
     val TRUSTED_REPOSITORIES: Set<String> = setOf(
+        "fabushiandroid/fabushi-android",
         "fabu-android/fabushi-android",
         "bhrumom/fabushi-android",
         "bhrumom/fabushi",
@@ -137,23 +140,148 @@ internal object AndroidUpdateValidator {
 
     fun isValidApkFileName(name: String): Boolean = APK_NAME_REGEX.matches(name.trim())
 
-    fun isValidSha256Hex(sha256: String): Boolean = SHA256_REGEX.matches(sha256.trim().lowercase())
+    fun isValidSha256Hex(sha256: String): Boolean = SHA256_REGEX.matches(sha256.trim().lowercase(Locale.ROOT))
+
+    private fun JSONObject.optSafeString(key: String): String =
+        if (!has(key) || isNull(key)) "" else optString(key, "")
+
+    private fun JSONObject.optExactLong(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        return when (val raw = opt(key)) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> null
+        }
+    }
 
     fun trustedReleaseDownloadUrl(value: String): String {
-        val url = URL(value)
-        require(url.protocol == "https" && url.host == "github.com") { "Untrusted GitHub release URL." }
-        val matchedRepo = TRUSTED_REPOSITORIES.any { repo ->
-            url.path.startsWith("/$repo/releases/download/")
+        val raw = value.trim()
+        require(raw.isNotEmpty()) { "Untrusted GitHub release URL." }
+        require(raw.none { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+            "Untrusted GitHub release URL."
         }
-        require(matchedRepo) { "Unexpected GitHub release path." }
+        val uri = runCatching { URI(raw) }.getOrElse {
+            throw IllegalArgumentException("Untrusted GitHub release URL.")
+        }
+        val url = runCatching { URL(raw) }.getOrElse {
+            throw IllegalArgumentException("Untrusted GitHub release URL.")
+        }
+        require(
+            uri.scheme.equals("https", ignoreCase = true) &&
+                url.protocol.equals("https", ignoreCase = true) &&
+                uri.host.equals("github.com", ignoreCase = true) &&
+                url.host.equals("github.com", ignoreCase = true) &&
+                uri.rawUserInfo == null &&
+                url.userInfo == null &&
+                uri.rawQuery == null &&
+                url.query == null &&
+                uri.rawFragment == null &&
+                url.ref == null &&
+                (uri.port == -1 || uri.port == 443) &&
+                (url.port == -1 || url.port == 443),
+        ) { "Untrusted GitHub release URL." }
+
+        val rawPath = uri.rawPath.orEmpty()
+        val decodedPath = uri.path.orEmpty()
+        val lowerRawPath = rawPath.lowercase(Locale.ROOT)
+        require(
+            !rawPath.contains('\\') &&
+                !decodedPath.contains('\\') &&
+                !lowerRawPath.contains("%25") &&
+                !lowerRawPath.contains("%2e") &&
+                !lowerRawPath.contains("%2f") &&
+                !lowerRawPath.contains("%5c") &&
+                !decodedPath.contains("..") &&
+                !rawPath.contains(".."),
+        ) { "Unexpected GitHub release path." }
+
+        val matchedPrefix = TRUSTED_REPOSITORIES.firstOrNull { repo ->
+            val prefix = "/$repo/releases/download/"
+            rawPath.startsWith(prefix) && decodedPath.startsWith(prefix)
+        }
+        require(matchedPrefix != null) { "Unexpected GitHub release path." }
+        val tail = rawPath.removePrefix("/$matchedPrefix/releases/download/")
+        require(tail.isNotEmpty() && !tail.startsWith("/") && !tail.endsWith("/")) {
+            "Unexpected GitHub release path."
+        }
+        val tailSegments = tail.split('/')
+        require(
+            tailSegments.size == 2 &&
+                isSupportedReleaseTag(tailSegments[0]) &&
+                tailSegments[1].isNotBlank() &&
+                !tailSegments[1].startsWith('.') &&
+                tailSegments.all { seg -> seg.isNotEmpty() && seg != "." && seg != ".." },
+        ) {
+            "Unexpected GitHub release path."
+        }
         return url.toString()
+    }
+
+    internal fun parseReleaseManifest(
+        manifest: JSONObject,
+        expectedTag: String,
+        currentVersion: String,
+        currentVersionCode: Long,
+        assets: JSONArray,
+        notes: String?,
+        maxApkBytes: Long,
+    ): AndroidUpdateCandidate? {
+        val schemaVersion = manifest.optExactLong("schemaVersion") ?: return null
+        if (schemaVersion != 1L) return null
+        val repo = manifest.optSafeString("repository").trim()
+        if (!isTrustedRepository(repo)) return null
+        val manifestTag = manifest.optSafeString("tag").trim()
+        if (manifestTag != expectedTag) return null
+
+        val version = manifest.optSafeString("version").trim()
+        val versionCode = manifest.optExactLong("versionCode") ?: return null
+        val apkName = manifest.optSafeString("apk").trim()
+        val sha256 = manifest.optSafeString("sha256").trim().lowercase(Locale.ROOT)
+        val manifestSize = manifest.optExactLong("size") ?: return null
+        if (
+            version.isEmpty() ||
+            versionCode <= 0L ||
+            manifestSize <= 0L ||
+            manifestSize > maxApkBytes ||
+            !isValidApkFileName(apkName) ||
+            !isValidSha256Hex(sha256)
+        ) return null
+        if (!AndroidVersion.isNewer(version, versionCode, currentVersion, currentVersionCode)) return null
+
+        var apkAsset: JSONObject? = null
+        for (index in 0 until assets.length()) {
+            val asset = assets.optJSONObject(index) ?: continue
+            if (asset.optSafeString("name") == apkName) {
+                apkAsset = asset
+                break
+            }
+        }
+        val matchedAsset = apkAsset ?: return null
+        val apkUrl = try {
+            trustedReleaseDownloadUrl(matchedAsset.optSafeString("browser_download_url"))
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val assetSize = matchedAsset.optExactLong("size") ?: -1L
+        if (assetSize > 0L && assetSize != manifestSize) return null
+
+        return AndroidUpdateCandidate(
+            version = version,
+            versionCode = versionCode,
+            tag = expectedTag,
+            apkName = apkName,
+            apkUrl = apkUrl,
+            sha256 = sha256,
+            size = manifestSize,
+            notes = notes?.trim()?.take(1200)?.ifEmpty { null },
+        )
     }
 }
 
 class AndroidUpdateViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         internal const val REPOSITORY = AndroidUpdateValidator.CANONICAL_REPOSITORY
-        internal const val RELEASES_API = "https://api.github.com/repos/fabu-android/fabushi-android/releases?per_page=100"
+        internal const val RELEASES_API = "https://api.github.com/repos/$REPOSITORY/releases?per_page=100"
         private const val UPDATE_MANIFEST_NAME = "fabushi-android-update.json"
         private const val UPDATE_CHECK_MIN_INTERVAL_MS = 60_000L
         private const val UPDATE_FOREGROUND_INTERVAL_MS = 5 * 60_000L
@@ -295,39 +423,25 @@ class AndroidUpdateViewModel(application: Application) : AndroidViewModel(applic
         for (index in 0 until releases.length()) {
             val release = releases.optJSONObject(index) ?: continue
             if (release.optBoolean("draft") || release.optBoolean("prerelease")) continue
-            val tag = release.optString("tag_name")
+            val tag = if (release.isNull("tag_name")) "" else release.optString("tag_name")
             if (!AndroidUpdateValidator.isSupportedReleaseTag(tag)) continue
             val assets = release.optJSONArray("assets") ?: continue
             val manifestAsset = assetNamed(assets, UPDATE_MANIFEST_NAME) ?: continue
-            val manifestUrl = trustedReleaseDownloadUrl(manifestAsset.optString("browser_download_url"))
-            val manifest = JSONObject(httpGetText(manifestUrl, MAX_MANIFEST_BYTES))
-            if (manifest.optInt("schemaVersion") != 1 || !AndroidUpdateValidator.isTrustedRepository(manifest.optString("repository"))) continue
-            if (manifest.optString("tag") != tag) continue
-
-            val version = manifest.optString("version").trim()
-            val versionCode = manifest.optLong("versionCode", -1L)
-            val apkName = manifest.optString("apk").trim()
-            val sha256 = manifest.optString("sha256").trim().lowercase()
-            val manifestSize = manifest.optLong("size", -1L)
-            if (version.isEmpty() || versionCode <= 0L || !AndroidUpdateValidator.isValidApkFileName(apkName) || !AndroidUpdateValidator.isValidSha256Hex(sha256)) continue
-            if (!AndroidVersion.isNewer(version, versionCode, currentVersion, currentVersionCode)) continue
-
-            val apkAsset = assetNamed(assets, apkName) ?: continue
-            val apkUrl = trustedReleaseDownloadUrl(apkAsset.optString("browser_download_url"))
-            val assetSize = apkAsset.optLong("size", -1L)
-            val size = if (manifestSize > 0L) manifestSize else assetSize
-            if (size <= 0L || size > MAX_APK_BYTES || (assetSize > 0L && assetSize != size)) continue
-
-            val candidate = AndroidUpdateCandidate(
-                version = version,
-                versionCode = versionCode,
-                tag = tag,
-                apkName = apkName,
-                apkUrl = apkUrl,
-                sha256 = sha256,
-                size = size,
-                notes = release.optString("body").trim().take(1200).ifEmpty { null },
-            )
+            val manifestDownloadUrl = if (manifestAsset.isNull("browser_download_url")) "" else manifestAsset.optString("browser_download_url")
+            val candidate = runCatching {
+                val manifestUrl = trustedReleaseDownloadUrl(manifestDownloadUrl)
+                val manifest = JSONObject(httpGetText(manifestUrl, MAX_MANIFEST_BYTES))
+                val releaseNotes = if (release.isNull("body")) null else release.optString("body")
+                AndroidUpdateValidator.parseReleaseManifest(
+                    manifest = manifest,
+                    expectedTag = tag,
+                    currentVersion = currentVersion,
+                    currentVersionCode = currentVersionCode,
+                    assets = assets,
+                    notes = releaseNotes,
+                    maxApkBytes = MAX_APK_BYTES,
+                )
+            }.getOrNull() ?: continue
             if (best == null || AndroidVersion.isNewer(
                     candidate.version,
                     candidate.versionCode,
@@ -344,7 +458,7 @@ class AndroidUpdateViewModel(application: Application) : AndroidViewModel(applic
     private fun assetNamed(assets: JSONArray, name: String): JSONObject? {
         for (index in 0 until assets.length()) {
             val asset = assets.optJSONObject(index) ?: continue
-            if (asset.optString("name") == name) return asset
+            if (!asset.isNull("name") && asset.optString("name") == name) return asset
         }
         return null
     }

@@ -3,9 +3,11 @@ package com.ombhrum.fabushi.telegram
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -13,22 +15,81 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
 
+const val BACKDROP_CELL_PX: Int = 6
+const val BACKDROP_FRAME_MS: Long = 100L
+const val BACKDROP_STILL_TIME: Float = 42.0f
+const val BACKDROP_CALM_CENTER_ALPHA: Float = 0.55f
+
 /**
- * OpenBot Mobile Procedural Ambient Backdrop Renderer (`apps/mobile/DESIGN.md` §Backdrop &
- * `packages/brand/src/chat-backdrop-scenes.ts`):
+ * Exact Desktop 4-stop horizontal calm-center readability curve (`backdrops.rs:1761-1771`):
+ * `0.0 -> 0.30 -> 0.62 -> 0.90 -> 1.0`, peaking at `BACKDROP_CALM_CENTER_ALPHA = 0.55f`.
+ */
+fun calmCenterAlphaAt(u: Float): Float {
+    if (!u.isFinite()) return 0f
+    val x = u.coerceIn(0f, 1f)
+    return when {
+        x <= 0.30f || x >= 0.90f -> 0f
+        x <= 0.62f -> ((x - 0.30f) / 0.32f) * BACKDROP_CALM_CENTER_ALPHA
+        else -> ((0.90f - x) / 0.28f) * BACKDROP_CALM_CENTER_ALPHA
+    }
+}
+
+internal fun backdropVeilAlpha(isDark: Boolean, strength: Float): Float {
+    val clamped = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 0.55f
+    return if (isDark) {
+        (0.80f - clamped * 0.18f).coerceIn(0.62f, 0.80f)
+    } else {
+        (0.76f - clamped * 0.42f).coerceIn(0.34f, 0.78f)
+    }
+}
+
+internal fun backdropPeakSpriteColor(scene: OpenBotBackdropScene, isDark: Boolean): Color = when (scene) {
+    OpenBotBackdropScene.POND -> if (isDark) Color(0xFFFFEDE1) else Color(0xFFF06A2E)
+    OpenBotBackdropScene.JELLYFISH -> if (isDark) Color(0xFF9CD8FF) else Color(0xFF9F7AEA)
+    OpenBotBackdropScene.SUNSET -> if (isDark) Color(0xFFFFF4D6) else Color(0xFFFF9A62)
+    OpenBotBackdropScene.SNOWFALL -> if (isDark) Color(0xFFE6F1FF) else Color(0xFFDAE6F2)
+    OpenBotBackdropScene.FIREFLIES -> if (isDark) Color(0xFFD9FF66) else Color(0xFF9AC936)
+    OpenBotBackdropScene.COAST -> if (isDark) Color(0xFFFCEBC0) else Color(0xFF58A6D6)
+    OpenBotBackdropScene.NONE -> Color(if (isDark) scene.baseDarkArgb else scene.baseLightArgb)
+}
+
+/**
+ * Computes the effective worst-case washed backdrop color at horizontal coordinate `u` (`0f..1f`)
+ * by compositing the actual global veil + calm-center wash over each scene's peak painted sprite color.
+ */
+fun resolveWashedBackdropColor(
+    scene: OpenBotBackdropScene,
+    isDark: Boolean,
+    strength: Float = 0.55f,
+    u: Float = 0.62f,
+): Color {
+    val base = Color(if (isDark) scene.baseDarkArgb else scene.baseLightArgb)
+    if (scene == OpenBotBackdropScene.NONE) return base
+    val clampedStrength = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 0.55f
+    val peakSprite = backdropPeakSpriteColor(scene, isDark)
+    val veilAlpha = backdropVeilAlpha(isDark, clampedStrength)
+    val calmAlpha = (calmCenterAlphaAt(u) * (1f - clampedStrength * 0.35f)).coerceIn(0f, BACKDROP_CALM_CENTER_ALPHA)
+    val afterVeil = base.copy(alpha = veilAlpha).compositeOver(peakSprite)
+    return base.copy(alpha = calmAlpha).compositeOver(afterVeil)
+}
+
+/**
+ * OpenBot Procedural Ambient Backdrop Renderer (`backdrops.rs` + `R10`/`E02`):
  * - Paints all 6 scenes (`POND`, `JELLYFISH`, `SUNSET`, `SNOWFALL`, `FIREFLIES`, `COAST`)
- *   in crisp low-power ~15fps procedural cells, pausing automatically when `animated == false`
- *   or reduced motion is enabled.
- * - Overlays the scene's light/dark base wash scaled by Calm–Vivid `strength` (`0f..1f`)
- *   so conversation bubbles remain effortlessly legible at every setting.
+ * - Freezes deterministically at `BACKDROP_STILL_TIME = 42.0f` when `!animated` (`reducedMotion == true`)
+ * - Pauses frame ticking immediately on `Lifecycle.Event.ON_STOP` and resumes on `ON_START`
+ * - Blends horizontal calm-center readability wash (`BACKDROP_CALM_CENTER_ALPHA = 0.55f`)
  */
 @Composable
 fun OpenBotBackdropLayer(
@@ -40,34 +101,66 @@ fun OpenBotBackdropLayer(
 ) {
     if (scene == OpenBotBackdropScene.NONE) return
 
-    var timeSec by remember(scene) { mutableFloatStateOf(1.5f) }
-    LaunchedEffect(scene, animated) {
-        if (!animated) return@LaunchedEffect
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleStarted by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> lifecycleStarted = true
+                Lifecycle.Event.ON_STOP -> lifecycleStarted = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var timeSec by remember(scene, animated) {
+        mutableFloatStateOf(if (animated) BACKDROP_STILL_TIME else BACKDROP_STILL_TIME)
+    }
+    LaunchedEffect(scene, animated, lifecycleStarted) {
+        if (!animated) {
+            timeSec = BACKDROP_STILL_TIME
+            return@LaunchedEffect
+        }
+        if (!lifecycleStarted) return@LaunchedEffect
         while (true) {
-            delay(67L) // ~15fps per OpenBot Mobile DESIGN.md §Backdrop
-            timeSec += 0.067f
+            delay(BACKDROP_FRAME_MS)
+            timeSec += BACKDROP_FRAME_MS / 1000f
         }
     }
 
-    val clampedStrength = strength.coerceIn(0f, 1f)
+    val clampedStrength = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 0.55f
     val baseColor = Color(if (isDark) scene.baseDarkArgb else scene.baseLightArgb)
 
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(color = baseColor)
-        val cellPx = (6f * density).coerceAtLeast(6f)
+        val cellPx = (BACKDROP_CELL_PX.toFloat() * density).coerceAtLeast(BACKDROP_CELL_PX.toFloat())
+        val renderT = if (animated) timeSec else BACKDROP_STILL_TIME
         when (scene) {
-            OpenBotBackdropScene.POND -> drawPondScene(isDark, timeSec, cellPx)
-            OpenBotBackdropScene.JELLYFISH -> drawJellyfishScene(isDark, timeSec, cellPx)
-            OpenBotBackdropScene.SUNSET -> drawSunsetScene(isDark, timeSec, cellPx)
-            OpenBotBackdropScene.SNOWFALL -> drawSnowfallScene(isDark, timeSec, cellPx)
-            OpenBotBackdropScene.FIREFLIES -> drawFirefliesScene(isDark, timeSec, cellPx)
-            OpenBotBackdropScene.COAST -> drawCoastScene(isDark, timeSec, cellPx)
+            OpenBotBackdropScene.POND -> drawPondScene(isDark, renderT, cellPx)
+            OpenBotBackdropScene.JELLYFISH -> drawJellyfishScene(isDark, renderT, cellPx)
+            OpenBotBackdropScene.SUNSET -> drawSunsetScene(isDark, renderT, cellPx)
+            OpenBotBackdropScene.SNOWFALL -> drawSnowfallScene(isDark, renderT, cellPx)
+            OpenBotBackdropScene.FIREFLIES -> drawFirefliesScene(isDark, renderT, cellPx)
+            OpenBotBackdropScene.COAST -> drawCoastScene(isDark, renderT, cellPx)
             OpenBotBackdropScene.NONE -> Unit
         }
-        // Calm-to-Vivid wash: higher strength lets more of the scene shine through,
-        // lower strength veils it softly toward the base color so text always reads cleanly.
-        val veilAlpha = (0.72f - clampedStrength * 0.56f).coerceIn(0.12f, 0.78f)
+        // Calm-to-Vivid global veil (WCAG >= 4.5:1 safe even at strength = 1.0)
+        val veilAlpha = backdropVeilAlpha(isDark, clampedStrength)
         drawRect(color = baseColor.copy(alpha = veilAlpha))
+
+        // Desktop horizontal calm-center readability wash (`0 -> 0.30 -> 0.62 -> 0.90 -> 1.0`)
+        val centerPeak = (BACKDROP_CALM_CENTER_ALPHA * (1f - clampedStrength * 0.35f)).coerceIn(0.18f, BACKDROP_CALM_CENTER_ALPHA)
+        drawRect(
+            brush = Brush.horizontalGradient(
+                0.0f to baseColor.copy(alpha = 0f),
+                0.30f to baseColor.copy(alpha = 0f),
+                0.62f to baseColor.copy(alpha = centerPeak),
+                0.90f to baseColor.copy(alpha = 0f),
+                1.0f to baseColor.copy(alpha = 0f),
+            ),
+        )
     }
 }
 
@@ -96,7 +189,6 @@ private fun DrawScope.drawPondScene(isDark: Boolean, t: Float, cellPx: Float) {
     val koiOrange = if (isDark) Color(0xFFFF884D) else Color(0xFFF06A2E)
     val koiWhite = if (isDark) Color(0xFFFFEDE1) else Color(0xFFFFFFFF)
 
-    // Gentle expanding water ripples
     for (i in 0 until 4) {
         val phase = ((t * 0.25f + hashNoise(i * 11f)) % 1f)
         val cx = (0.15f + 0.7f * hashNoise(i * 17f + 3f)) * size.width
@@ -109,7 +201,6 @@ private fun DrawScope.drawPondScene(isDark: Boolean, t: Float, cellPx: Float) {
             style = Stroke(width = cellPx * 0.35f),
         )
     }
-    // Floating pixel lily pads
     for (i in 0 until 5) {
         val px = (0.12f + 0.76f * hashNoise(i * 31f)) * cols
         val py = (0.12f + 0.76f * hashNoise(i * 43f)) * rows + sin(t * 0.8f + i) * 0.4f
@@ -121,7 +212,6 @@ private fun DrawScope.drawPondScene(isDark: Boolean, t: Float, cellPx: Float) {
             }
         }
     }
-    // Drifting pixel koi sprites
     for (i in 0 until 3) {
         val dir = if (i % 2 == 0) 1f else -1f
         val x = ((hashNoise(i * 59f) * cols + t * 2.2f * dir) % cols + cols) % cols
@@ -161,7 +251,6 @@ private fun DrawScope.drawJellyfishScene(isDark: Boolean, t: Float, cellPx: Floa
             drawCell(cx + 1f - sway, cy + ty, cellPx, c, 0.32f)
         }
     }
-    // Rising bioluminescent bubbles
     val bubbleColor = if (isDark) Color(0xFF9CD8FF) else Color(0xFF5CA5E8)
     for (i in 0 until 14) {
         val bx = hashNoise(i * 41f + 5f) * cols
@@ -186,13 +275,11 @@ private fun DrawScope.drawSunsetScene(isDark: Boolean, t: Float, cellPx: Float) 
         radius = size.minDimension * 0.16f,
         center = Offset(size.width * 0.5f, size.height * 0.38f + sin(t * 0.4f) * 3f),
     )
-    // Twinkling high-sky pixel stars
     val starColor = if (isDark) Color(0xFFFFF4D6) else Color(0xFFFFFFFF)
     for (i in 0 until 18) {
         val tw = 0.25f + 0.55f * ((sin(t * (0.8f + hashNoise(i * 5f)) + i * 2f) + 1f) * 0.5f)
         drawCell(hashNoise(i * 29f) * cols, hashNoise(i * 13f) * rows * 0.35f, cellPx, starColor, tw)
     }
-    // Soft drifting cloud bars
     val cloudColor = if (isDark) Color(0xFF7B446A) else Color(0xFFFFFFFF)
     for (i in 0 until 4) {
         val cx = ((hashNoise(i * 53f) * cols + t * 0.6f) % cols + cols) % cols
@@ -257,7 +344,6 @@ private fun DrawScope.drawCoastScene(isDark: Boolean, t: Float, cellPx: Float) {
         val tw = 0.25f + 0.5f * ((sin(t * 1.2f + i * 2f) + 1f) * 0.5f)
         drawCell(hashNoise(i * 17f) * cols, hashNoise(i * 29f) * rows * 0.42f, cellPx, starColor, tw)
     }
-    // Gentle rolling pixel ocean bands in lower half
     for (band in 0 until 5) {
         val baseRow = rows * (0.56f + band * 0.08f)
         var cx = 0f

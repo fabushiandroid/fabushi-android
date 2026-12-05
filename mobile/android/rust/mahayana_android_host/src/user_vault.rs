@@ -629,6 +629,9 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "devicePrivateKeyB64": ephemeral_priv_b64,
                 "verificationCode": verification_code,
                 "expiresAt": expires_at,
+                "transport": "local_sqlite_only",
+                "remoteSynced": false,
+                "localOnly": true,
             }))
         }
 
@@ -651,12 +654,20 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                         "status": r.get::<_, String>(4)?,
                         "createdAt": r.get::<_, i64>(5)?,
                         "expiresAt": r.get::<_, i64>(6)?,
+                        "transport": "local_sqlite_only",
+                        "remoteSynced": false,
+                        "localOnly": true,
                     }))
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "items": items }))
+            Ok(json!({
+                "items": items,
+                "transport": "local_sqlite_only",
+                "remoteSynced": false,
+                "localOnly": true,
+            }))
         }
 
         "approveDeviceSync" => {
@@ -728,6 +739,9 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "ok": true,
                 "requestId": request_id,
                 "status": "approved",
+                "transport": "local_sqlite_only",
+                "remoteSynced": false,
+                "localOnly": true,
             }))
         }
 
@@ -754,6 +768,9 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "ok": true,
                 "requestId": request_id,
                 "status": "denied",
+                "transport": "local_sqlite_only",
+                "remoteSynced": false,
+                "localOnly": true,
             }))
         }
 
@@ -824,6 +841,9 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                     "nonceB64": nonce,
                     "decryptedRootKeyB64": decrypted_root_b64,
                     "expiresAt": expires_at,
+                    "transport": "local_sqlite_only",
+                    "remoteSynced": false,
+                    "localOnly": true,
                 }));
             }
 
@@ -834,6 +854,9 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 "encryptedRootKeyB64": Value::Null,
                 "nonceB64": Value::Null,
                 "expiresAt": expires_at,
+                "transport": "local_sqlite_only",
+                "remoteSynced": false,
+                "localOnly": true,
             }))
         }
 

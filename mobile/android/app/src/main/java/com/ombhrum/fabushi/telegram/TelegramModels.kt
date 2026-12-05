@@ -646,13 +646,30 @@ object TelegramFolderFilter {
 // 5. Core Telegram Chats, Stories, Topics, Messages & Keyboards
 // ============================================================================
 
-enum class GlobalSearchFilter(val label: String) {
-    CHATS("对话"),
-    MEDIA("媒体"),
-    LINKS("链接"),
-    FILES("文件"),
-    MUSIC("音乐"),
-    VOICE("语音"),
+enum class GlobalSearchFilter(val label: String, val labelEn: String) {
+    CHATS("对话", "Chats"),
+    MEDIA("媒体", "Media"),
+    LINKS("链接", "Links"),
+    FILES("文件", "Files"),
+    MUSIC("音乐", "Music"),
+    VOICE("语音", "Voice"),
+}
+
+internal fun matchesGlobalSearchFilter(
+    msg: TelegramMessageItem,
+    filter: GlobalSearchFilter,
+): Boolean = when (filter) {
+    GlobalSearchFilter.CHATS -> true
+    GlobalSearchFilter.MEDIA -> msg.contentType in setOf("photo", "video", "videoNote") ||
+        msg.mediaMimeType?.startsWith("image/", ignoreCase = true) == true ||
+        msg.mediaMimeType?.startsWith("video/", ignoreCase = true) == true
+    GlobalSearchFilter.LINKS -> msg.text.contains("https://", ignoreCase = true) ||
+        msg.text.contains("http://", ignoreCase = true) ||
+        msg.entities.any { it.type == MessageEntityType.URL || it.type == MessageEntityType.TEXT_URL }
+    GlobalSearchFilter.FILES -> msg.contentType in setOf("document", "file")
+    GlobalSearchFilter.MUSIC -> msg.contentType == "audio" ||
+        (msg.contentType != "voice" && msg.mediaMimeType?.startsWith("audio/", ignoreCase = true) == true)
+    GlobalSearchFilter.VOICE -> msg.contentType == "voice"
 }
 
 data class TelegramStoryItem(
@@ -773,6 +790,7 @@ data class TelegramChatItem(
     val muteUntilMs: Long? = null,
     val botExecutionState: String = "",
     val botActivityDetail: String? = null,
+    val activeTurnKind: String = "",
     val avatarShape: String? = null,
     val avatarColor: String? = null,
     val peerUserId: Long? = null,
@@ -785,6 +803,7 @@ data class TelegramChatItem(
     val username: String? = null,
     val miniAppPluginId: String? = null,
     val rawSummary: ConversationSummary? = null,
+    val avatarExpression: String? = null,
 ) {
     fun toConversationSummary(): ConversationSummary =
         rawSummary ?: ConversationSummary(
@@ -858,6 +877,10 @@ data class TelegramMessageItem(
     val planCard: ChatPlanCardModel? = null,
     val turnTrace: TurnTraceWaterfallModel? = null,
     val askUiBlock: AskUiBlockModel? = null,
+    val toolCallsJson: String? = null,
+    val reasoning: String? = null,
+    val mediaGroupId: String? = null,
+    val rawMarkdownText: String? = null,
 ) {
     fun toLegacyChatMessage(): ChatMessage = ChatMessage(
         id = id,
@@ -930,6 +953,8 @@ data class FloatingAudioPlaybackState(
     val title: String = "",
     val subtitle: String = "",
     val isPlaying: Boolean = false,
+    val loading: Boolean = false,
+    val error: String? = null,
     val progressFraction: Float = 0f,
     val durationSeconds: Int = 0,
     val speedMultiplier: Float = 1.0f,
@@ -1610,6 +1635,7 @@ data class FabushiBotItem(
     val skillsCount: Int = 0,
     val isFabushiBot: Boolean = true,
     val codingAgent: CodingAgentBotItem? = null,
+    val avatarExpression: String? = null,
 )
 
 data class CodingAgentProbeItem(
@@ -1719,6 +1745,8 @@ data class MikaBridgeUiSnapshot(
     val pendingAskId: String? = null,
     val pendingAskThreadId: String? = null,
     val pendingInputPrompt: String? = null,
+    val hasMainModel: Boolean = false,
+    val mainModelLabel: String = "",
 )
 
 interface MikaBridgeCallbacks {

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.LocationManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,8 +58,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -70,13 +74,280 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 
+// ============================================================================
+// Desktop Composer Resilience Guards (`E07`, `R14`) & 120+ Emoji Catalog
+// ============================================================================
+
+const val COMPOSER_MAX_MESSAGE_CHARS: Int = 100_000
+const val COMPOSER_PASTE_CONVERT_THRESHOLD: Int = 4_000
+const val COMPOSER_MAX_ATTACHMENTS: Int = 10
+const val COMPOSER_MAX_TOTAL_ATTACHMENTS: Int = 50
+
+@Immutable
+data class ComposerAttachmentItem(
+    val id: String,
+    val fileName: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ComposerAttachmentItem) return false
+        return id == other.id && fileName == other.fileName && mimeType == other.mimeType && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int =
+        31 * (31 * (31 * id.hashCode() + fileName.hashCode()) + mimeType.hashCode()) + bytes.contentHashCode()
+}
+
+@Immutable
+data class ComposerInputTransformResult(
+    val nextText: String,
+    val addedAttachment: ComposerAttachmentItem? = null,
+    val notice: String? = null,
+    val convertedPasteToFile: Boolean = false,
+    val hitCharCap: Boolean = false,
+    val hitAttachmentCap: Boolean = false,
+)
+
 /**
- * Floating Apple iOS Messages Capsule Composer (`F14`, Master Spec §8.8):
- * - `min 46dp` height, `23dp` full pill radius
- * - Left `30dp` `+` button toggles HOISTED root-level attachment sheet (ZERO `TelegramBottomSheet` inside composer!)
- * - Embedded `30dp` circular `#007AFF` `↑` send button driven by `canSubmitComposer(text, attachmentCount)`
- * - Hold-to-record `28dp` mic button (`testTag("telegram-record-button")`) strictly gated by `RECORD_AUDIO` permission
- * - Honest GIF empty state, proper `.imePadding()` + `.navigationBarsPadding()`
+ * Pure-JVM composer paste & cap guard (`E07`, `R14`):
+ * - Large single-change paste (`delta > 4_000` chars) converts to `pasted-text.txt` attachment chip
+ *   (up to `COMPOSER_MAX_ATTACHMENTS = 10`).
+ * - Total message length is strictly capped at `COMPOSER_MAX_MESSAGE_CHARS = 100_000`.
+ */
+fun processComposerInputChange(
+    previousText: String,
+    candidateText: String,
+    currentAttachmentCount: Int,
+    nextAttachmentIndex: Int = currentAttachmentCount + 1,
+    isEnglish: Boolean = false,
+): ComposerInputTransformResult {
+    val delta = candidateText.length - previousText.length
+    if (delta > COMPOSER_PASTE_CONVERT_THRESHOLD) {
+        if (currentAttachmentCount >= COMPOSER_MAX_ATTACHMENTS) {
+            return ComposerInputTransformResult(
+                nextText = previousText,
+                notice = if (isEnglish) "Maximum $COMPOSER_MAX_ATTACHMENTS attachments reached." else "最多可添加 $COMPOSER_MAX_ATTACHMENTS 个附件",
+                hitAttachmentCap = true,
+            )
+        }
+        val pastedSlice = extractInsertedPasteSlice(previousText, candidateText)
+        val suffix = if (nextAttachmentIndex <= 1) "" else "-$nextAttachmentIndex"
+        val fileName = "pasted-text$suffix.txt"
+        val item = ComposerAttachmentItem(
+            id = "paste-${System.nanoTime()}-$nextAttachmentIndex",
+            fileName = fileName,
+            mimeType = "text/plain",
+            bytes = pastedSlice.toByteArray(Charsets.UTF_8),
+        )
+        return ComposerInputTransformResult(
+            nextText = previousText,
+            addedAttachment = item,
+            notice = if (isEnglish) "Long paste converted to $fileName" else "长文本已转为附件 $fileName",
+            convertedPasteToFile = true,
+        )
+    }
+    if (candidateText.length > COMPOSER_MAX_MESSAGE_CHARS) {
+        var cap = COMPOSER_MAX_MESSAGE_CHARS.coerceAtMost(candidateText.length)
+        if (cap > 0 && cap < candidateText.length &&
+            Character.isHighSurrogate(candidateText[cap - 1]) &&
+            Character.isLowSurrogate(candidateText[cap])
+        ) {
+            cap -= 1
+        }
+        return ComposerInputTransformResult(
+            nextText = candidateText.substring(0, cap),
+            notice = if (isEnglish) "Message capped at $COMPOSER_MAX_MESSAGE_CHARS characters." else "单条消息上限为 $COMPOSER_MAX_MESSAGE_CHARS 字",
+            hitCharCap = true,
+        )
+    }
+    return ComposerInputTransformResult(nextText = candidateText)
+}
+
+private fun extractInsertedPasteSlice(previous: String, candidate: String): String {
+    var prefix = 0
+    val minLen = minOf(previous.length, candidate.length)
+    while (prefix < minLen && previous[prefix] == candidate[prefix]) prefix++
+    if (prefix > 0 && (
+            (prefix < previous.length && Character.isHighSurrogate(previous[prefix - 1]) && Character.isLowSurrogate(previous[prefix])) ||
+            (prefix < candidate.length && Character.isHighSurrogate(candidate[prefix - 1]) && Character.isLowSurrogate(candidate[prefix]))
+        )
+    ) {
+        prefix -= 1
+    }
+    var suffix = 0
+    while (suffix < (minLen - prefix) &&
+        previous[previous.length - 1 - suffix] == candidate[candidate.length - 1 - suffix]
+    ) suffix++
+    if (suffix > 0 && (
+            (suffix < previous.length &&
+                Character.isHighSurrogate(previous[previous.length - suffix - 1]) &&
+                Character.isLowSurrogate(previous[previous.length - suffix])) ||
+            (suffix < candidate.length &&
+                Character.isHighSurrogate(candidate[candidate.length - suffix - 1]) &&
+                Character.isLowSurrogate(candidate[candidate.length - suffix]))
+        )
+    ) {
+        suffix -= 1
+    }
+    val start = prefix.coerceIn(0, candidate.length)
+    var end = (candidate.length - suffix).coerceIn(start, candidate.length)
+    if (end > start && end < candidate.length &&
+        Character.isHighSurrogate(candidate[end - 1]) &&
+        Character.isLowSurrogate(candidate[end])
+    ) {
+        end -= 1
+    }
+    return candidate.substring(start, end).ifEmpty { candidate }
+}
+
+@Immutable
+data class ComposerEmojiEntry(
+    val emoji: String,
+    val keywords: String,
+)
+
+@Immutable
+data class ComposerEmojiCategory(
+    val id: String,
+    val labelZh: String,
+    val labelEn: String,
+    val icon: String,
+    val emojis: List<ComposerEmojiEntry>,
+)
+
+val COMPOSER_EMOJI_CATEGORIES: List<ComposerEmojiCategory> = listOf(
+    ComposerEmojiCategory(
+        id = "smileys",
+        labelZh = "表情",
+        labelEn = "Smileys",
+        icon = "😀",
+        emojis = listOf(
+            ComposerEmojiEntry("😀", "grin smile happy"), ComposerEmojiEntry("😄", "laugh smile joy"),
+            ComposerEmojiEntry("😁", "beam grin"), ComposerEmojiEntry("😅", "sweat laugh"),
+            ComposerEmojiEntry("😂", "joy tears laugh"), ComposerEmojiEntry("🤣", "rofl laugh"),
+            ComposerEmojiEntry("😊", "blush smile warm"), ComposerEmojiEntry("😇", "angel halo"),
+            ComposerEmojiEntry("🙂", "slight smile"), ComposerEmojiEntry("😉", "wink"),
+            ComposerEmojiEntry("😍", "heart eyes love"), ComposerEmojiEntry("🥰", "love hearts"),
+            ComposerEmojiEntry("😘", "kiss love"), ComposerEmojiEntry("😋", "yum delicious"),
+            ComposerEmojiEntry("😎", "cool sunglasses"), ComposerEmojiEntry("🤩", "star struck"),
+            ComposerEmojiEntry("🥳", "party celebrate"), ComposerEmojiEntry("🤔", "think hmm"),
+            ComposerEmojiEntry("🤨", "skeptic eyebrow"), ComposerEmojiEntry("😐", "neutral"),
+            ComposerEmojiEntry("😴", "sleep zzz tired"), ComposerEmojiEntry("🤯", "mind blown"),
+            ComposerEmojiEntry("😢", "cry sad tear"), ComposerEmojiEntry("😭", "sob cry"),
+        ),
+    ),
+    ComposerEmojiCategory(
+        id = "gestures",
+        labelZh = "手势",
+        labelEn = "Gestures",
+        icon = "👍",
+        emojis = listOf(
+            ComposerEmojiEntry("👍", "thumbs up ok yes"), ComposerEmojiEntry("👎", "thumbs down no"),
+            ComposerEmojiEntry("👏", "clap applause"), ComposerEmojiEntry("🙌", "raise hands hooray"),
+            ComposerEmojiEntry("🙏", "pray thanks please"), ComposerEmojiEntry("🤝", "handshake deal"),
+            ComposerEmojiEntry("👌", "ok perfect"), ComposerEmojiEntry("✌️", "peace victory"),
+            ComposerEmojiEntry("🤞", "crossed fingers luck"), ComposerEmojiEntry("🫶", "heart hands love"),
+            ComposerEmojiEntry("💪", "strong muscle flex"), ComposerEmojiEntry("👋", "wave hello bye"),
+            ComposerEmojiEntry("🫡", "salute respect"), ComposerEmojiEntry("✍️", "write pen"),
+            ComposerEmojiEntry("👀", "eyes look watch"), ComposerEmojiEntry("🧠", "brain think smart"),
+            ComposerEmojiEntry("❤️", "red heart love"), ComposerEmojiEntry("🧡", "orange heart"),
+            ComposerEmojiEntry("💛", "yellow heart"), ComposerEmojiEntry("💚", "green heart"),
+            ComposerEmojiEntry("💙", "blue heart"), ComposerEmojiEntry("💜", "purple heart"),
+        ),
+    ),
+    ComposerEmojiCategory(
+        id = "nature",
+        labelZh = "花果",
+        labelEn = "Nature",
+        icon = "🌸",
+        emojis = listOf(
+            ComposerEmojiEntry("🌸", "cherry blossom flower"), ComposerEmojiEntry("🌼", "daisy flower"),
+            ComposerEmojiEntry("🪷", "lotus bloom zen"), ComposerEmojiEntry("🌷", "tulip flower"),
+            ComposerEmojiEntry("🍀", "clover luck"), ComposerEmojiEntry("🌿", "herb leaf green"),
+            ComposerEmojiEntry("🍋", "lemon citrus"), ComposerEmojiEntry("🍑", "peach fruit"),
+            ComposerEmojiEntry("🍎", "apple crisp"), ComposerEmojiEntry("🍓", "strawberry berry"),
+            ComposerEmojiEntry("🍐", "pear fruit"), ComposerEmojiEntry("🍊", "persimmon orange"),
+            ComposerEmojiEntry("☀️", "sun bright"), ComposerEmojiEntry("🌙", "moon night"),
+            ComposerEmojiEntry("⭐", "star"), ComposerEmojiEntry("🌟", "glowing star"),
+            ComposerEmojiEntry("✨", "sparkles magic"), ComposerEmojiEntry("🔥", "fire hot"),
+            ComposerEmojiEntry("💧", "water drop"), ComposerEmojiEntry("❄️", "snow winter"),
+            ComposerEmojiEntry("🌈", "rainbow"), ComposerEmojiEntry("🌊", "wave ocean"),
+        ),
+    ),
+    ComposerEmojiCategory(
+        id = "food",
+        labelZh = "饮食",
+        labelEn = "Food",
+        icon = "☕",
+        emojis = listOf(
+            ComposerEmojiEntry("☕", "coffee cafe"), ComposerEmojiEntry("🍵", "tea matcha zen"),
+            ComposerEmojiEntry("🧋", "boba milk tea"), ComposerEmojiEntry("🍰", "cake dessert"),
+            ComposerEmojiEntry("🍕", "pizza"), ComposerEmojiEntry("🍜", "ramen noodles"),
+            ComposerEmojiEntry("🥟", "dumpling"), ComposerEmojiEntry("🍣", "sushi"),
+            ComposerEmojiEntry("🍔", "burger"), ComposerEmojiEntry("🍟", "fries"),
+            ComposerEmojiEntry("🥑", "avocado"), ComposerEmojiEntry("🥗", "salad"),
+            ComposerEmojiEntry("🥐", "croissant"), ComposerEmojiEntry("🍩", "donut"),
+            ComposerEmojiEntry("🍪", "cookie"), ComposerEmojiEntry("🍫", "chocolate"),
+            ComposerEmojiEntry("🍿", "popcorn"), ComposerEmojiEntry("🥂", "cheers toast"),
+            ComposerEmojiEntry("🍺", "beer"), ComposerEmojiEntry("🧃", "juice"),
+        ),
+    ),
+    ComposerEmojiCategory(
+        id = "objects",
+        labelZh = "效率",
+        labelEn = "Work",
+        icon = "🚀",
+        emojis = listOf(
+            ComposerEmojiEntry("🚀", "rocket launch ship"), ComposerEmojiEntry("💡", "idea bulb"),
+            ComposerEmojiEntry("📌", "pin"), ComposerEmojiEntry("📎", "paperclip attach"),
+            ComposerEmojiEntry("📝", "memo note"), ComposerEmojiEntry("📚", "books study"),
+            ComposerEmojiEntry("💻", "laptop code dev"), ComposerEmojiEntry("📱", "phone mobile"),
+            ComposerEmojiEntry("⚙️", "gear settings"), ComposerEmojiEntry("🔧", "wrench tool fix"),
+            ComposerEmojiEntry("🔒", "lock secure"), ComposerEmojiEntry("🔑", "key secret"),
+            ComposerEmojiEntry("🔔", "bell notify"), ComposerEmojiEntry("⏰", "alarm clock"),
+            ComposerEmojiEntry("📅", "calendar schedule"), ComposerEmojiEntry("📊", "chart stats"),
+            ComposerEmojiEntry("🎯", "target goal"), ComposerEmojiEntry("🎉", "party confetti"),
+            ComposerEmojiEntry("🏆", "trophy win"), ComposerEmojiEntry("🎁", "gift"),
+        ),
+    ),
+    ComposerEmojiCategory(
+        id = "symbols",
+        labelZh = "符号",
+        labelEn = "Symbols",
+        icon = "✅",
+        emojis = listOf(
+            ComposerEmojiEntry("✅", "check done ok"), ComposerEmojiEntry("❌", "cross cancel no"),
+            ComposerEmojiEntry("⚠️", "warning alert"), ComposerEmojiEntry("‼️", "bang important"),
+            ComposerEmojiEntry("❓", "question help"), ComposerEmojiEntry("💯", "100 perfect"),
+            ComposerEmojiEntry("➕", "plus add"), ComposerEmojiEntry("➖", "minus"),
+            ComposerEmojiEntry("➡️", "arrow right"), ComposerEmojiEntry("⬆️", "arrow up"),
+            ComposerEmojiEntry("🔄", "refresh sync"), ComposerEmojiEntry("⏳", "hourglass wait"),
+            ComposerEmojiEntry("🎵", "music note"), ComposerEmojiEntry("💬", "speech chat"),
+            ComposerEmojiEntry("🔍", "search find"), ComposerEmojiEntry("🌐", "globe web"),
+            ComposerEmojiEntry("⚡", "zap fast lightning"), ComposerEmojiEntry("🛡️", "shield protect"),
+            ComposerEmojiEntry("💎", "gem diamond"), ComposerEmojiEntry("🧭", "compass explore"),
+        ),
+    ),
+)
+
+fun filterComposerEmojis(categoryIdx: Int, query: String): List<ComposerEmojiEntry> {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) {
+        return COMPOSER_EMOJI_CATEGORIES.getOrElse(categoryIdx) { COMPOSER_EMOJI_CATEGORIES.first() }.emojis
+    }
+    return COMPOSER_EMOJI_CATEGORIES.flatMap { it.emojis }.filter { entry ->
+        entry.emoji.contains(q) || entry.keywords.contains(q, ignoreCase = true)
+    }.distinctBy { it.emoji }
+}
+
+/**
+ * Floating Apple iOS Messages Capsule Composer (`F14`, `R14`, `E07`):
+ * - `min 46dp` height, `23dp` full pill radius (`>= 250dp` unobstructed text capsule on `360dp` phones!)
+ * - Bot `[☰ App]` and `[/]` buttons relocated into Compact Bot Top Strip so capsule never crowds
+ * - Automatic `>4,000`-char paste-to-`pasted-text.txt` attachment chips + `100,000`-char & `10`-attachment caps
+ * - Multi-pack Sticker tab switcher + 6-category searchable 120+ Emoji picker
  */
 @Composable
 fun TelegramComposer(
@@ -109,11 +380,21 @@ fun TelegramComposer(
     onStopGeneration: () -> Unit = {},
     mentionCandidates: List<Pair<String, String>> = emptyList(),
     skillSuggestions: List<Pair<String, String>> = emptyList(),
+    onSendMedia: (name: String, mime: String, bytes: ByteArray) -> Unit = { _, _, _ -> },
+    onToast: (String) -> Unit = {},
+    hapticsEnabled: Boolean = LocalTelegramPalette.current.settings.chatDetails.hapticsEnabled,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val latestRecordingState by rememberUpdatedState(recordingState)
+
+    var pendingAttachments by remember(chat.id) { mutableStateOf<List<ComposerAttachmentItem>>(emptyList()) }
+    var pasteCounter by remember(chat.id) { mutableIntStateOf(0) }
+    var emojiCategoryIdx by remember { mutableIntStateOf(0) }
+    var emojiSearchQuery by remember { mutableStateOf("") }
+    var selectedStickerPackId by remember(stickerPacks) { mutableStateOf(stickerPacks.firstOrNull()?.id) }
 
     var tfv by remember(chat.id) { mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length))) }
     LaunchedEffect(draftText) {
@@ -187,7 +468,7 @@ fun TelegramComposer(
         } else emptyList()
     }
 
-    val canSend = canSubmitComposer(tfv.text, attachmentCount = 0)
+    val canSend = canSubmitComposer(tfv.text, attachmentCount = pendingAttachments.size)
 
     Column(
         modifier = Modifier
@@ -198,14 +479,15 @@ fun TelegramComposer(
     ) {
         TelegramHairlineDivider()
 
-        // OpenBot + Desktop v2.1.17 Compact Bot Strip (Context Ring | Model Chip | Stop button)
+        // OpenBot + Desktop Compact Bot Strip (Context Ring | Model Chip | [☰ App] | [/] | Stop button)
+        // Relocating App & / here ensures the 23dp text capsule keeps >= 250dp width on 360dp phones!
         if (chat.isBot && !recordingState.isRecording) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 contextUsage?.let { usage ->
                     ComposerContextRing(
@@ -214,11 +496,64 @@ fun TelegramComposer(
                         onClick = onOpenContextUsage,
                     )
                 }
+                val miniAppId = chat.miniAppPluginId?.takeIf { it.isNotBlank() }
+                if (miniAppId != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.primaryAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                showEmojiPanel = false
+                                onOpenMiniApp(miniAppId)
+                            }
+                            .testTag("composer-bot-menu-button"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TelegramIcon(TelegramGlyph.HAMBURGER, tint = Color.White, size = 12.dp)
+                            Text(
+                                text = if (strings.isEnglish) "App" else "应用",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                val slashActive = tfv.text.startsWith("/")
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (slashActive) palette.primaryAccent else palette.groupedRowBg,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            showEmojiPanel = false
+                            val nextText = if (tfv.text.startsWith("/")) "" else "/"
+                            tfv = TextFieldValue(nextText, TextRange(nextText.length))
+                            onDraftChange(nextText)
+                        }
+                        .testTag("composer-bot-slash-button"),
+                ) {
+                    Text(
+                        text = "/",
+                        color = if (slashActive) Color.White else palette.primaryText,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
+                }
                 if (!currentModel.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = palette.groupedRowBg,
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .clip(RoundedCornerShape(999.dp))
                             .clickable(onClick = onOpenModelPicker),
                     ) {
@@ -249,6 +584,49 @@ fun TelegramComposer(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
+                    }
+                }
+            }
+        }
+
+        // Removable Pending Attachment Chips Strip (`E07` paste-to-file / 10-attachment cap)
+        if (pendingAttachments.isNotEmpty() && !recordingState.isRecording) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("composer-attachment-chips"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(pendingAttachments, key = { it.id }) { att ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.groupedRowBg,
+                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TelegramIcon(TelegramGlyph.DOCUMENT_FILE, tint = palette.primaryAccent, size = 14.dp)
+                            Text(
+                                text = "${att.fileName} (${(att.bytes.size / 1024).coerceAtLeast(1)} KB)",
+                                color = palette.primaryText,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .clickable { pendingAttachments = pendingAttachments.filterNot { it.id == att.id } },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 11.dp)
+                            }
+                        }
                     }
                 }
             }
@@ -555,75 +933,7 @@ fun TelegramComposer(
                             TelegramIcon(TelegramGlyph.PLUS, tint = palette.secondaryText, size = 16.dp)
                         }
 
-                        // Desktop v1.6.9 External Bot Controls strictly OUTSIDE the text capsule (`R9`, `AC-7`):
-                        // 1. Mini App MenuButton (`[☰ App]`, collapses to compact 32dp circle while typing)
-                        val miniAppId = chat.miniAppPluginId?.takeIf { it.isNotBlank() }
-                        if (chat.isBot && miniAppId != null) {
-                            val collapsed = tfv.text.isNotEmpty()
-                            Row(
-                                modifier = Modifier
-                                    .padding(bottom = 7.dp)
-                                    .height(32.dp)
-                                    .then(if (collapsed) Modifier.width(32.dp) else Modifier)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(palette.primaryAccent)
-                                    .clickable {
-                                        showEmojiPanel = false
-                                        onOpenMiniApp(miniAppId)
-                                    }
-                                    .padding(horizontal = if (collapsed) 0.dp else 10.dp)
-                                    .testTag("composer-bot-menu-button"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                TelegramIcon(TelegramGlyph.HAMBURGER, tint = Color.White, size = 14.dp)
-                                if (!collapsed) {
-                                    Spacer(Modifier.width(5.dp))
-                                    Text(
-                                        text = if (strings.isEnglish) "App" else "应用",
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-
-                        // 2. External `[/]` slash command toggle strictly outside the text capsule
-                        if (chat.isBot) {
-                            val slashActive = tfv.text.startsWith("/")
-                            Box(
-                                modifier = Modifier
-                                    .padding(bottom = 7.dp)
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(if (slashActive) palette.primaryAccent else palette.inputBg)
-                                    .border(
-                                        width = 0.5.dp,
-                                        color = if (slashActive) palette.primaryAccent else palette.borderColor,
-                                        shape = CircleShape,
-                                    )
-                                    .clickable {
-                                        showEmojiPanel = false
-                                        val nextText = if (tfv.text.startsWith("/")) "" else "/"
-                                        tfv = TextFieldValue(nextText, TextRange(nextText.length))
-                                        onDraftChange(nextText)
-                                    }
-                                    .testTag("composer-bot-slash-button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = "/",
-                                    color = if (slashActive) Color.White else palette.primaryText,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
-                                )
-                            }
-                        }
-
-                        // Floating 23dp Full Pill Capsule Container
+                        // Floating 23dp Full Pill Capsule Container (>= 250dp wide on 360dp screens!)
                         Row(
                             modifier = Modifier
                                 .weight(1f)
@@ -650,8 +960,25 @@ fun TelegramComposer(
                                 BasicTextField(
                                     value = tfv,
                                     onValueChange = { next ->
-                                        tfv = next
-                                        onDraftChange(next.text)
+                                        val transformed = processComposerInputChange(
+                                            previousText = tfv.text,
+                                            candidateText = next.text,
+                                            currentAttachmentCount = pendingAttachments.size,
+                                            nextAttachmentIndex = pasteCounter + 1,
+                                            isEnglish = strings.isEnglish,
+                                        )
+                                        if (transformed.addedAttachment != null) {
+                                            pasteCounter += 1
+                                            pendingAttachments = pendingAttachments + transformed.addedAttachment
+                                        }
+                                        transformed.notice?.let(onToast)
+                                        val finalTfv = if (transformed.nextText == next.text) {
+                                            next
+                                        } else {
+                                            TextFieldValue(transformed.nextText, TextRange(transformed.nextText.length))
+                                        }
+                                        tfv = finalTfv
+                                        onDraftChange(finalTfv.text)
                                     },
                                     maxLines = 5,
                                     textStyle = TextStyle(
@@ -663,6 +990,15 @@ fun TelegramComposer(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("telegram-composer-input"),
+                                )
+                            }
+
+                            if (tfv.text.length >= COMPOSER_MAX_MESSAGE_CHARS - 2000) {
+                                Text(
+                                    text = "${tfv.text.length / 1000}K/100K",
+                                    color = if (tfv.text.length >= COMPOSER_MAX_MESSAGE_CHARS) palette.destructiveRed else palette.warningTextColor,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
                                 )
                             }
 
@@ -695,9 +1031,17 @@ fun TelegramComposer(
                                     )
                                     .clickable(enabled = canSend) {
                                         val textToSend = tfv.text.trim()
-                                        if (canSubmitComposer(textToSend)) {
-                                            onSendMessage(textToSend, false, null, null)
-                                            tfv = TextFieldValue("")
+                                        val attachmentsToSend = pendingAttachments
+                                        if (canSubmitComposer(textToSend, attachmentsToSend.size)) {
+                                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            attachmentsToSend.forEach { att ->
+                                                onSendMedia(att.fileName, att.mimeType, att.bytes)
+                                            }
+                                            pendingAttachments = emptyList()
+                                            if (textToSend.isNotEmpty()) {
+                                                onSendMessage(textToSend, false, null, null)
+                                                tfv = TextFieldValue("")
+                                            }
                                         }
                                     }
                                     .testTag("telegram-send-button"),
@@ -726,13 +1070,14 @@ fun TelegramComposer(
                                 color = if (recordingState.isRecording) Color.Transparent else palette.borderColor,
                                 shape = CircleShape,
                             )
-                            .pointerInput(chat.id) {
+                            .pointerInput(chat.id, hapticsEnabled) {
                                 var totalDragX = 0f
                                 var totalDragY = 0f
                                 detectDragGesturesAfterLongPress(
                                     onDragStart = {
                                         totalDragX = 0f
                                         totalDragY = 0f
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         requestOrStartRecording()
                                     },
                                     onDragEnd = {
@@ -826,51 +1171,149 @@ fun TelegramComposer(
                     }
                     when (emojiPanelTab) {
                         0 -> {
-                            val emojis = listOf(
-                                "😀", "😄", "😊", "🙏", "❤️", "👍", "👏", "🎉",
-                                "🔥", "✨", "🤔", "😢", "😂", "🥳", "🚀", "💡",
-                                "👌", "🤝", "🌿", "☀️", "🌙", "⭐", "📌", "🔔",
-                            )
+                            // 6-Category Searchable 120+ Emoji Picker
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(30.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.inputBg)
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.SEARCH, tint = palette.secondaryText, size = 13.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (emojiSearchQuery.isEmpty()) {
+                                            Text(
+                                                text = if (strings.isEnglish) "Search emojis…" else "搜索表情关键词…",
+                                                color = palette.hintText,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = emojiSearchQuery,
+                                            onValueChange = { emojiSearchQuery = it },
+                                            singleLine = true,
+                                            textStyle = TextStyle(color = palette.primaryText, fontSize = 12.sp),
+                                            cursorBrush = SolidColor(palette.searchCursorColor),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                            if (emojiSearchQuery.isBlank()) {
+                                LazyRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(COMPOSER_EMOJI_CATEGORIES.indices.toList()) { idx ->
+                                        val cat = COMPOSER_EMOJI_CATEGORIES[idx]
+                                        val sel = emojiCategoryIdx == idx
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (sel) palette.selectedPillBackground else palette.inputBg,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { emojiCategoryIdx = idx },
+                                        ) {
+                                            Text(
+                                                text = "${cat.icon} ${if (strings.isEnglish) cat.labelEn else cat.labelZh}",
+                                                color = if (sel) palette.selectedPillContent else palette.primaryText,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val visibleEmojis = remember(emojiCategoryIdx, emojiSearchQuery) {
+                                filterComposerEmojis(emojiCategoryIdx, emojiSearchQuery)
+                            }
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(8),
-                                contentPadding = PaddingValues(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                items(emojis) { emoji ->
+                                items(visibleEmojis, key = { it.emoji }) { entry ->
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                val next = tfv.text + emoji
+                                                val next = tfv.text + entry.emoji
                                                 tfv = TextFieldValue(next, TextRange(next.length))
                                                 onDraftChange(next)
                                             }
-                                            .padding(6.dp),
+                                            .padding(4.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Text(emoji, fontSize = 22.sp)
+                                        Text(entry.emoji, fontSize = 21.sp)
                                     }
                                 }
                             }
                         }
 
                         1 -> {
+                            // Multi-Pack Sticker Tab Switcher (fixes stickerPacks.first() bug!)
                             if (stickerPacks.isEmpty()) {
                                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                                    Text("暂无已安装的贴纸包", color = palette.secondaryText, fontSize = 13.sp)
+                                    Text(
+                                        text = if (strings.isEnglish) "No installed sticker packs." else "暂无已安装的贴纸包",
+                                        color = palette.secondaryText,
+                                        fontSize = 13.sp,
+                                    )
                                 }
                             } else {
-                                val pack = stickerPacks.first()
+                                val activePack = stickerPacks.firstOrNull { it.id == selectedStickerPackId }
+                                    ?: stickerPacks.first()
+                                if (stickerPacks.size > 1) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        items(stickerPacks, key = { it.id }) { pack ->
+                                            val sel = pack.id == activePack.id
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (sel) palette.selectedPillBackground else palette.inputBg,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable { selectedStickerPackId = pack.id }
+                                                    .testTag("sticker-pack-tab-${pack.id}"),
+                                            ) {
+                                                Text(
+                                                    text = pack.title,
+                                                    color = if (sel) palette.selectedPillContent else palette.primaryText,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 LazyVerticalGrid(
                                     columns = GridCells.Fixed(5),
                                     contentPadding = PaddingValues(10.dp),
                                 ) {
-                                    items(pack.stickers) { sticker ->
+                                    items(activePack.stickers) { sticker ->
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .clickable {
-                                                    onSendSticker(sticker, pack.title)
+                                                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onSendSticker(sticker, activePack.title)
                                                     showEmojiPanel = false
                                                 }
                                                 .padding(8.dp),

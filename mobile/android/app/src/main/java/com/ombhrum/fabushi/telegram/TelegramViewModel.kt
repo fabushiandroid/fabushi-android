@@ -1,22 +1,14 @@
 package com.ombhrum.fabushi.telegram
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Application
 import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaPlayer
-import android.media.MediaRecorder
-import android.media.PlaybackParams
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ombhrum.fabushi.ChatReaction
 import com.ombhrum.fabushi.ConversationKind
-import com.ombhrum.fabushi.MessagingUiState
-import com.ombhrum.fabushi.NativeVoiceRecorder
 import com.ombhrum.fabushi.core.MahayanaHost
 import com.ombhrum.fabushi.mika.MikaChannelCardEvent
 import com.ombhrum.fabushi.mika.TelegramMikaChannel
@@ -27,17 +19,22 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.time.Instant
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -68,6 +65,10 @@ enum class TelegramSubScreen {
     MARKETPLACE,
     USAGE_CREDITS,
     ROUTINES_TASKS,
+    COMMUNITY,
+    BILLING_SUBSCRIPTIONS,
+    CONTENT_HUB,
+    ORCA_WORKSPACE,
 }
 
 enum class TelegramSettingsPage(val title: String, val subtitle: String) {
@@ -126,6 +127,7 @@ data class TelegramUiState(
     val passcodeConfigured: Boolean = false,
     val biometricUnlockEnabled: Boolean = true,
     val isLocked: Boolean = false,
+    val passcodeVerifying: Boolean = false,
     val passcodeError: String? = null,
     val accounts: List<TelegramAccount> = emptyList(),
     val activeAccountId: String = "",
@@ -196,9 +198,36 @@ data class TelegramUiState(
     val activeTraceModal: TurnTraceWaterfallModel? = null,
     val activeContextSheetChatId: String? = null,
     val splitPaneRailCollapsed: Boolean = false,
+    // Desktop v2.2.6+ Flagship Alignment typed non-simulated contracts (M3 -> M4/M5)
+    val inChatSearchState: InChatSearchState = InChatSearchState(),
+    val pendingJumpToMessageId: String? = null,
+    val chatPlansByChat: Map<Long, ChatPlanCardModel> = emptyMap(),
+    val turnTracesByMessage: Map<String, TurnTraceWaterfallModel> = emptyMap(),
+    val askUiBlocksByMessage: Map<String, AskUiBlockModel> = emptyMap(),
+    val localCardsByChat: Map<Long, List<LocalAssistCardModel>> = emptyMap(),
+    val mediaCacheById: Map<String, CachedMediaState> = emptyMap(),
+    val e2eeStatus: E2eeCapabilityState = E2eeCapabilityState(),
+    val availableModels: List<LiveModelOption> = emptyList(),
+    val selectedReasoningEffort: ReasoningEffortLevel = ReasoningEffortLevel.MEDIUM,
+    val customThemes: List<CustomJsonThemeSummary> = emptyList(),
+    val scheduledMessagesByChat: Map<String, List<ScheduledMessageItem>> = emptyMap(),
+    val activeInstantView: InstantViewArticle? = null,
+    val billingState: BillingSubscriptionUiState = BillingSubscriptionUiState(),
+    val communityState: CommunityUiState = CommunityUiState(),
+    val contentHubState: ContentHubUiState = ContentHubUiState(),
+    val orcaInboxState: OrcaInboxUiState = OrcaInboxUiState(),
+    // M4 Flagship UI state hooks
+    val isRefreshingChats: Boolean = false,
+    val pausedQueueChats: Set<String> = emptySet(),
 ) {
     val activeAccount: TelegramAccount?
         get() = accounts.firstOrNull { it.id == activeAccountId } ?: accounts.firstOrNull()
+
+    val currentUser: TelegramAccount?
+        get() = activeAccount
+
+    val passcodeLocked: Boolean
+        get() = isLocked
 
     val activeChat: TelegramChatItem?
         get() = activeChatId?.let { id -> chats.firstOrNull { it.id == id } }
@@ -209,7 +238,6 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private val prefs = appContext.getSharedPreferences("fabushi.telegram.prefs", 0)
     private val generationFence = GenerationFence(1L)
     private val rustAccountGeneration = AtomicLong(1L)
-    private val voiceRecorder = NativeVoiceRecorder(appContext)
     private val wsHttpClient by lazy { OkHttpClient.Builder().build() }
     private val wsLifecycleLock = Any()
 
@@ -249,6 +277,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private val marketplaceEpoch = AtomicLong(0L)
     private val usageEpoch = AtomicLong(0L)
     private val routinesEpoch = AtomicLong(0L)
+    private val searchEpoch = AtomicLong(0L)
+    private val passcodeVerifyInFlight = AtomicBoolean(false)
     private val chatMessagesEpoch = ConcurrentHashMap<String, AtomicLong>()
     private val chatPinsEpoch = ConcurrentHashMap<String, AtomicLong>()
     private val chatDraftEpoch = ConcurrentHashMap<String, AtomicLong>()
@@ -280,17 +310,81 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private var mikaBridge: MikaBridgeCallbacks? = null
     private var mikaEventsJob: Job? = null
     private var actorId: String = "actor:local"
-    private var recordingTimerJob: Job? = null
-    private var audioProgressJob: Job? = null
     private var callTimerJob: Job? = null
-    private var activeMediaPlayer: MediaPlayer? = null
-    private val cachedVoiceBlobs = ConcurrentHashMap<String, ByteArray>()
+    @Volatile private var whatsNewAutoPromptEvaluated: Boolean = false
+    private val mikaRunStepTimestamps = ConcurrentHashMap<String, MutableList<Pair<String, Long>>>()
 
     private val _state = MutableStateFlow(buildCleanInitialState())
     val state: StateFlow<TelegramUiState> = _state.asStateFlow()
 
+    private val agentResilienceController: TelegramAgentResilienceController = TelegramAgentResilienceController(
+        scope = viewModelScope,
+        state = _state,
+        rpc = ::hostRequestResult,
+        httpClientProvider = { wsHttpClient },
+        generationFence = generationFence,
+        resolveContextUsage = ::resolveContextUsageForChat,
+        appendMessage = ::appendMessageToChat,
+        updateMessage = ::updateMessageInChat,
+        sendMessage = { cid, txt -> sendComposerMessage(cid, txt) },
+        onUnauthorized = ::handleUnauthorizedSession,
+        onBanner = ::postBanner,
+        nowTimeLabel = ::nowTimeLabel,
+    )
+
+    private val mediaVoiceController: TelegramMediaVoiceController = TelegramMediaVoiceController(
+        appContext = appContext,
+        scope = viewModelScope,
+        state = _state,
+        rpc = ::hostRequestResult,
+        hostProvider = { mahayanaHost },
+        generationFence = generationFence,
+        isUnauthorizedError = ::isUnauthorizedError,
+        onUnauthorized = ::handleUnauthorizedSession,
+        onBanner = ::postBanner,
+        currentUserIdProvider = { currentServerUserId },
+        actorIdProvider = { actorId },
+        bumpChatEpochs = { cid ->
+            chatMessagesEpochFor(cid).incrementAndGet()
+            chatsEpoch.incrementAndGet()
+        },
+        appendMessage = ::appendMessageToChat,
+        updateMessage = ::updateMessageInChat,
+        reconcileSent = { cid, localId, srvId, srvDateMs, blobId, thumb ->
+            reconcileOutgoingMessageSent(cid, localId, srvId, srvDateMs, blobId, thumb)
+        },
+        nowTimeLabel = ::nowTimeLabel,
+    )
+
+    private val billingCommunityController: TelegramBillingCommunityController = TelegramBillingCommunityController(
+        scope = viewModelScope,
+        state = _state,
+        rpc = ::hostRequestResult,
+        generationFence = generationFence,
+        onBanner = ::postBanner,
+        onUnauthorized = ::handleUnauthorizedSession,
+    )
+
     init {
         restorePersistedSettings()
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            _state
+                .map { cur ->
+                    listOf(
+                        cur.mikaSnapshot.pendingConfirmationPrompt,
+                        cur.mikaSnapshot.pendingInputPrompt,
+                        cur.mikaSnapshot.pendingAskId,
+                        cur.mikaSnapshot.pendingAskThreadId,
+                        cur.routinesTasks.approvals,
+                        cur.hermesStudio.approvals,
+                        cur.localCardsByChat,
+                        cur.marketplace.connections,
+                        cur.backgroundTasks,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { billingCommunityController.refreshOrcaInbox() }
+        }
         refreshAllFromHost()
     }
 
@@ -315,12 +409,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         } else {
             generationFence.advance()
         }
+        val prevAccountId = _state.value.activeAccountId
+        searchEpoch.incrementAndGet()
+        alipayAutoPollJob?.cancel()
+        alipayAutoPollJob = null
+        marketplaceOAuthPollJob?.cancel()
+        marketplaceOAuthPollJob = null
+        typingTimeoutJobs.values.forEach { it.cancel() }
+        typingTimeoutJobs.clear()
         disconnectServerWebSocket()
         clearInFlightGuards()
+        agentResilienceController.onAccountReset()
+        mediaVoiceController.onAccountReset()
+        billingCommunityController.onAccountReset()
+        agentResilienceController.bumpEpochAsync()
         chatPtsMap.clear()
+        mikaRunStepTimestamps.clear()
         currentServerUserId = null
         prefs.edit().putBoolean("offline_local_mode", false).apply()
-        // Synchronous local SQLite session clear (<1ms, zero network I/O) before emitting signed-out UI state
+        // Synchronous local SQLite session, local cards, and drafts clear (<1ms, zero network I/O)
+        // before emitting signed-out UI state so immediate re-login cannot observe stale data.
+        agentResilienceController.clearAccountLocalCardsAndDraftsSync(prevAccountId)
         hostRequestResult("telegram.server.logout")
         _state.update { prev ->
             buildCleanInitialState().copy(
@@ -369,7 +478,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             }
             val eventFlow = callbacks.channelEvents()
             if (eventFlow != null) {
-                mikaEventsJob = viewModelScope.launch {
+                mikaEventsJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     eventFlow.collect { event ->
                         applyMikaChannelCardEvent(event)
                     }
@@ -378,9 +487,126 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun normalizeMikaStepForDedup(raw: String): String {
+        val trimmed = raw.trim()
+        var s = trimmed
+        val prefixes = listOf(
+            "⚠️ 待确认：",
+            "⚠️ 安全门控拦截待确认：",
+            "❓ 等待补充输入：",
+            "🤚 请求人工接管：",
+            "📸 ",
+            "🖼 已回传截图：",
+            "⏸ ",
+            "❌ ",
+            "⏹ ",
+            "✅ ",
+            "待确认：",
+        )
+        for (p in prefixes) {
+            if (s.startsWith(p)) {
+                s = s.removePrefix(p).trim()
+            }
+        }
+        if (trimmed.startsWith("✅")) {
+            val colonIdx = s.indexOf('：')
+            if (colonIdx in 1..40 && colonIdx < s.lastIndex) {
+                s = s.substring(colonIdx + 1).trim()
+            }
+        }
+        return s
+    }
+
+    private fun recordMikaStepTimestampIfDistinct(threadId: String, rawStep: String, tsMs: Long): Boolean {
+        val clean = rawStep.trim()
+        if (clean.isEmpty()) return false
+        val norm = normalizeMikaStepForDedup(clean)
+        val stepHistory = mikaRunStepTimestamps.computeIfAbsent(threadId) { mutableListOf() }
+        synchronized(stepHistory) {
+            val prevRaw = stepHistory.lastOrNull()?.first
+            if (prevRaw != null) {
+                val prevNorm = normalizeMikaStepForDedup(prevRaw)
+                if (prevRaw == clean ||
+                    (norm.isNotEmpty() && prevNorm.isNotEmpty() &&
+                        (prevNorm == norm || norm.endsWith(prevNorm) || prevNorm.endsWith(norm)))
+                ) {
+                    return false
+                }
+            }
+            stepHistory.add(clean to tsMs)
+            return true
+        }
+    }
+
+    private fun classifyMikaStepStatus(stepUpdate: String): String {
+        val trimmed = stepUpdate.trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
+        return when {
+            trimmed.startsWith("✅") ||
+                trimmed.startsWith("任务完成") ||
+                trimmed.startsWith("已完成") ||
+                lower == "done" ||
+                lower == "completed" ||
+                lower.startsWith("task completed") ||
+                lower.startsWith("completed:") ||
+                lower.startsWith("done:") -> "completed"
+            trimmed.startsWith("❌") ||
+                trimmed.startsWith("⏹") ||
+                trimmed.startsWith("任务未完成") ||
+                trimmed.startsWith("任务已取消") ||
+                trimmed.startsWith("任务已手动取消") ||
+                trimmed.contains("失败") ||
+                trimmed.contains("异常") ||
+                trimmed.contains("已取消") ||
+                trimmed.contains("已停止") ||
+                lower.startsWith("failed") ||
+                lower.startsWith("error") ||
+                lower.startsWith("cancelled") ||
+                lower.startsWith("canceled") ||
+                lower.startsWith("stopped") ||
+                lower.contains("task failed") ||
+                lower.contains("task cancelled") ||
+                lower.contains("task canceled") -> "failed"
+            trimmed.startsWith("⚠️") ||
+                trimmed.startsWith("❓") ||
+                trimmed.startsWith("🤚") ||
+                trimmed.startsWith("待确认") ||
+                trimmed.startsWith("等待补充输入") ||
+                trimmed.startsWith("请求人工接管") ||
+                lower.startsWith("waiting confirmation") ||
+                lower.startsWith("waiting takeover") ||
+                lower.startsWith("waiting input") -> "waiting_confirmation"
+            else -> "running"
+        }
+    }
+
+    private fun clearMikaUnifiedTask(threadId: String? = null) {
+        val cleanThread = threadId?.trim()?.takeIf { it.isNotEmpty() }
+        _state.update { cur ->
+            val nextTasks = if (cleanThread != null) {
+                cur.backgroundTasks.filterNot {
+                    it.id == "mika-$cleanThread" ||
+                        (it.kind == BackgroundTaskKind.MIKA_PHONE && it.chatId == cleanThread)
+                }
+            } else {
+                cur.backgroundTasks.filterNot {
+                    it.kind == BackgroundTaskKind.MIKA_PHONE || it.id.startsWith("mika-")
+                }
+            }
+            cur.copy(backgroundTasks = nextTasks)
+        }
+        if (cleanThread != null) {
+            mikaRunStepTimestamps.remove(cleanThread)
+        } else {
+            mikaRunStepTimestamps.clear()
+        }
+        billingCommunityController.refreshOrcaInbox()
+    }
+
     private fun applyMikaChannelCardEvent(event: MikaChannelCardEvent) {
         val chatId = event.threadId.ifBlank { _state.value.activeChatId ?: return }
         val cardId = "mika-evt-${event.deliveryId}"
+        val nowMs = System.currentTimeMillis()
         val status = when (event.kind) {
             MikaChannelCardEvent.Kind.ASK_CONFIRM,
             MikaChannelCardEvent.Kind.ASK_INPUT,
@@ -388,6 +614,43 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             MikaChannelCardEvent.Kind.RESULT -> "completed"
             else -> "running"
         }
+        val validAskId = event.askId?.takeIf { AgentPayloadParsers.isValidAskUiIdentifier(it) }
+        val rawAskBlock = when (event.kind) {
+            MikaChannelCardEvent.Kind.ASK_CONFIRM -> AskUiBlockModel(
+                id = validAskId ?: "mika-confirm-${event.deliveryId}",
+                kind = AskUiBlockKind.CONFIRM,
+                title = event.title?.ifBlank { null } ?: "Mika 操作确认",
+                prompt = event.text,
+                confirmHoldMs = 800,
+                options = listOf(
+                    AskUiOption("approve", "批准执行"),
+                    AskUiOption("decline", "拒绝", isDestructive = true),
+                ),
+            )
+            MikaChannelCardEvent.Kind.ASK_INPUT -> AskUiBlockModel(
+                id = validAskId ?: "mika-input-${event.deliveryId}",
+                kind = AskUiBlockKind.FORM,
+                title = event.title?.ifBlank { null } ?: "Mika 需要补充信息",
+                prompt = event.text,
+                fields = listOf(AskUiFormField(id = "answer", name = "answer", label = "回复内容", required = true)),
+            )
+            MikaChannelCardEvent.Kind.ASK_TAKEOVER -> AskUiBlockModel(
+                id = validAskId ?: "mika-takeover-${event.deliveryId}",
+                kind = AskUiBlockKind.CHOICE,
+                title = event.title?.ifBlank { null } ?: "Mika 请求人工接管",
+                prompt = event.text,
+                options = listOf(
+                    AskUiOption("open_workspace", "打开 Mika 工作台"),
+                    AskUiOption("stop_task", "停止任务", isDestructive = true),
+                ),
+            )
+            else -> null
+        }
+        val askBlock = rawAskBlock?.let { AgentPayloadParsers.validateAskUiBlock(it).getOrNull() }
+
+        recordMikaStepTimestampIfDistinct(chatId, event.text, nowMs)
+        val realTrace = buildMikaRealTimestampTrace(cardId, chatId)
+
         val card = TelegramMessageItem(
             id = cardId,
             conversationId = chatId,
@@ -396,7 +659,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             text = event.text,
             contentType = if (event.kind == MikaChannelCardEvent.Kind.IMAGE) "photo" else "mikaTask",
             outgoing = false,
-            time = nowTimeLabel(),
+            time = nowTimeLabel(nowMs),
+            timestampMs = nowMs,
             deliveryState = "sent",
             mikaTaskId = event.threadId,
             mikaTaskStatus = status,
@@ -406,9 +670,127 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             inlineKeyboard = if (event.inlineButtons.isNotEmpty()) listOf(InlineKeyboardRow(event.inlineButtons)) else emptyList(),
             mediaFileName = event.imageName,
             mediaSizeBytes = (event.imageSize ?: 0L).toInt().coerceAtLeast(0),
+            askUiBlock = askBlock,
+            turnTrace = realTrace,
         )
         appendMessageToChat(chatId, card, clearDraft = false)
+        if (askBlock != null) {
+            agentResilienceController.recordAskUiBlock(cardId, askBlock)
+        }
+        if (realTrace != null) {
+            agentResilienceController.recordTurnTrace(cardId, realTrace)
+        }
+        syncMikaUnifiedOpenBotState(
+            threadId = chatId,
+            title = event.title?.ifBlank { null } ?: "Mika 手机操控任务",
+            detail = event.text,
+            status = status,
+            isCompleted = event.kind == MikaChannelCardEvent.Kind.RESULT,
+        )
         refreshMikaSnapshot()
+    }
+
+    private fun buildMikaRealTimestampTrace(messageId: String, threadId: String): TurnTraceWaterfallModel? {
+        val entries = mikaRunStepTimestamps[threadId]?.let { list -> synchronized(list) { list.toList() } }.orEmpty()
+        if (entries.isEmpty()) return null
+        val t0 = entries.first().second
+        val steps = mutableListOf<TurnStepItem>()
+        val spans = mutableListOf<TraceSpanItem>()
+        entries.forEachIndexed { idx, (label, ts) ->
+            val nextTs = entries.getOrNull(idx + 1)?.second
+            val realDeltaMs = nextTs?.let { (it - ts).coerceAtLeast(0L) }
+            val failed = label.contains("失败") || label.contains("异常") || label.contains("error", ignoreCase = true)
+            steps += TurnStepItem(
+                id = "mika-step-$threadId-$idx",
+                kind = if (idx == 0) TurnStepKind.THINKING else TurnStepKind.PROGRESS,
+                label = label.take(80),
+                detail = label,
+                failed = failed,
+                stderr = if (failed) label else null,
+                durationMs = realDeltaMs,
+            )
+            if (realDeltaMs != null) {
+                val startOffset = (ts - t0).coerceAtLeast(0L)
+                spans += TraceSpanItem(
+                    id = "mika-span-$threadId-$idx",
+                    depth = if (idx == 0) 0 else 1,
+                    kind = TraceSpanKind.TOOL,
+                    label = label.take(44),
+                    detail = label,
+                    startMs = startOffset,
+                    endMs = startOffset + realDeltaMs,
+                    failed = failed,
+                )
+            }
+        }
+        return TurnTraceWaterfallModel(
+            messageId = messageId,
+            title = "Mika 执行追踪",
+            agentName = "Mika",
+            steps = steps,
+            spans = spans,
+            toolCalls = spans.size,
+            errorCount = steps.count { it.failed },
+            unavailable = false,
+        )
+    }
+
+    private fun syncMikaUnifiedOpenBotState(
+        threadId: String,
+        title: String,
+        detail: String,
+        status: String,
+        isCompleted: Boolean,
+    ) {
+        val bgTaskId = "mika-$threadId"
+        val bgStatus = when (status) {
+            "waiting_confirmation" -> BackgroundTaskStatus.WAITING
+            "completed" -> BackgroundTaskStatus.COMPLETED
+            "failed" -> BackgroundTaskStatus.FAILED
+            else -> BackgroundTaskStatus.RUNNING
+        }
+        val recordedSteps = mikaRunStepTimestamps[threadId]?.let { list -> synchronized(list) { list.toList() } }.orEmpty()
+        if (recordedSteps.size >= 3) {
+            val planSteps = recordedSteps.mapIndexed { idx, (stepText, _) ->
+                val stepStatus = when {
+                    isCompleted || status == "completed" -> ChatPlanStepStatus.COMPLETED
+                    idx < recordedSteps.lastIndex -> ChatPlanStepStatus.COMPLETED
+                    else -> ChatPlanStepStatus.IN_PROGRESS
+                }
+                ChatPlanStepItem(
+                    id = "mika-plan-step-$idx",
+                    text = stepText.take(100),
+                    status = stepStatus,
+                )
+            }
+            agentResilienceController.upsertChatPlan(
+                chatId = threadId,
+                plan = ChatPlanCardModel(
+                    planId = "mika-plan-$threadId",
+                    chatId = threadId,
+                    title = title,
+                    steps = planSteps,
+                    collapsed = isCompleted || status == "completed",
+                    stopped = status == "failed",
+                ),
+            )
+        }
+        if (isCompleted || status == "completed" || status == "failed") {
+            clearMikaUnifiedTask(threadId)
+            return
+        }
+        _state.update { cur ->
+            val item = BackgroundTaskItem(
+                id = bgTaskId,
+                chatId = threadId,
+                title = title,
+                kind = BackgroundTaskKind.MIKA_PHONE,
+                status = bgStatus,
+                detail = detail.take(120),
+            )
+            cur.copy(backgroundTasks = cur.backgroundTasks.filterNot { it.id == bgTaskId } + item)
+        }
+        billingCommunityController.refreshOrcaInbox()
     }
 
     fun refreshMikaSnapshot() {
@@ -423,6 +805,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 cloudComputer = cur.cloudComputer.copy(nodes = updatedNodes),
             )
         }
+        billingCommunityController.refreshOrcaInbox()
     }
 
     fun clearToastBanner() {
@@ -479,6 +862,20 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             reducedMotion = prefs.getBoolean("chat_reduced_motion", false),
         )
         val savedSplitRailCollapsed = prefs.getBoolean("split_pane_rail_collapsed", false)
+        val savedCustomThemeId = prefs.getString("active_custom_theme_id", null)?.takeIf { it.isNotBlank() }
+        val savedCustomThemeAppearance = prefs.getString("custom_theme_appearance", null)?.takeIf { it.isNotBlank() }
+        val savedCustomThemePalette = prefs.getString("custom_theme_palette_json", null)?.let { raw ->
+            runCatching {
+                val obj = JSONObject(raw)
+                buildMap<String, String> {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        obj.optNullableString(k)?.let { put(k, it) }
+                    }
+                }
+            }.getOrDefault(emptyMap())
+        }.orEmpty()
         val actualCacheMb = measureLocalMediaCacheMb()
 
         _state.update { current ->
@@ -507,26 +904,19 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     messageColorMode = savedColorMode,
                     customMessageColorArgb = savedCustomMsgColor,
                     chatDetails = savedChatDetails,
+                    activeCustomThemeId = savedCustomThemeId,
+                    customThemePalette = savedCustomThemePalette,
+                    customThemeAppearance = savedCustomThemeAppearance,
                 ),
             )
         }
     }
 
-    fun measureLocalMediaCacheMb(): Double {
-        val root = runCatching { appContext.cacheDir }.getOrNull() ?: return 0.0
-        if (!root.exists()) return 0.0
-        var totalBytes = 0L
-        runCatching {
-            root.walkTopDown().forEach { f ->
-                if (f.isFile) totalBytes += f.length()
-            }
-        }
-        return totalBytes.toDouble() / (1024.0 * 1024.0)
-    }
+    fun measureLocalMediaCacheMb(): Double = mediaVoiceController.measureLocalMediaCacheMb()
 
     fun refreshAllFromHost() {
         val capturedGen = generationFence.currentGeneration
-        _state.update { it.copy(syncStatusLabel = "同步中…") }
+        _state.update { it.copy(syncStatusLabel = "同步中…", isRefreshingChats = true) }
         viewModelScope.launch {
             var completedUpdate = false
             try {
@@ -740,21 +1130,37 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             }
                         }.orEmpty()
 
-                        val resolvedAccounts = when {
+                        val activePersistedId = persistedAccounts.firstOrNull { it.isActive }?.id
+                        val resolvedAccounts: List<TelegramAccount>
+                        val resolvedActiveAccountId: String
+                        when {
                             resolvedAccount != null -> {
                                 val extras = persistedAccounts.filterNot {
                                     it.id == resolvedAccount.id ||
                                         (resolvedAccount.username.isNotBlank() && it.username.equals(resolvedAccount.username, ignoreCase = true))
                                 }
-                                listOf(resolvedAccount) + extras.mapIndexed { idx, acc -> acc.copy(slotIndex = idx + 1, isActive = false) }
+                                val activeExtraId = activePersistedId?.takeIf { aid ->
+                                    aid != resolvedAccount.id && extras.any { it.id == aid }
+                                }
+                                if (activeExtraId != null) {
+                                    resolvedActiveAccountId = activeExtraId
+                                    resolvedAccounts = listOf(resolvedAccount.copy(slotIndex = 0, isActive = false)) +
+                                        extras.mapIndexed { idx, acc -> acc.copy(slotIndex = idx + 1, isActive = acc.id == activeExtraId) }
+                                } else {
+                                    resolvedActiveAccountId = resolvedAccount.id
+                                    resolvedAccounts = listOf(resolvedAccount.copy(slotIndex = 0, isActive = true)) +
+                                        extras.mapIndexed { idx, acc -> acc.copy(slotIndex = idx + 1, isActive = false) }
+                                }
                             }
-                            persistedAccounts.isNotEmpty() -> persistedAccounts
-                            else -> emptyList()
+                            persistedAccounts.isNotEmpty() -> {
+                                resolvedAccounts = persistedAccounts
+                                resolvedActiveAccountId = activePersistedId ?: persistedAccounts.first().id
+                            }
+                            else -> {
+                                resolvedAccounts = emptyList()
+                                resolvedActiveAccountId = ""
+                            }
                         }
-                        val resolvedActiveAccountId = resolvedAccount?.id
-                            ?: persistedAccounts.firstOrNull { it.isActive }?.id
-                            ?: persistedAccounts.firstOrNull()?.id
-                            ?: ""
 
                         val applyProfile = profileEpoch.get() == capturedProfileEpoch ||
                             prev.accounts.isEmpty() ||
@@ -938,54 +1344,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                 ),
                             )
                         }
+                        next = applyAutoWhatsNewIfEligible(next)
+                        next = next.copy(availableModels = computeAvailableModels(next))
                         next
                     }
                     completedUpdate = true
+                    refreshCustomThemes()
+                    if (_state.value.isAuthenticated) {
+                        refreshServerStories()
+                    }
+                    billingCommunityController.refreshOrcaInbox()
                 }
             } finally {
-                if (!completedUpdate && generationFence.isCurrent(capturedGen)) {
+                if (generationFence.isCurrent(capturedGen)) {
                     _state.update { prev ->
-                        if (prev.syncStatusLabel == "同步中…") {
-                            prev.copy(syncStatusLabel = if (prev.isAuthenticated) "信息" else "信息（离线）")
-                        } else prev
+                        val nextLabel = if (!completedUpdate && prev.syncStatusLabel == "同步中…") {
+                            if (prev.isAuthenticated) "信息" else "信息（离线）"
+                        } else prev.syncStatusLabel
+                        prev.copy(syncStatusLabel = nextLabel, isRefreshingChats = false)
                     }
                 }
             }
-        }
-    }
-
-    /**
-     * Source-compatibility bridge retained for any caller passing [MessagingUiState].
-     * Duplicate MessagingViewModel has been retired from MainActivity (K-F26).
-     */
-    fun syncExternalMessagingState(external: MessagingUiState) {
-        if (external.conversations.isEmpty()) return
-        _state.update { current ->
-            val mergedChats = current.chats.toMutableList()
-            external.conversations.forEach { summary ->
-                if (mergedChats.none { it.id == summary.id }) {
-                    mergedChats.add(
-                        TelegramChatItem(
-                            id = summary.id,
-                            title = summary.title,
-                            subtitle = summary.description.ifBlank { summary.kind.label },
-                            preview = summary.preview,
-                            time = summary.time,
-                            kind = summary.kind,
-                            unreadCount = summary.unreadCount,
-                            isPinned = summary.isPinned,
-                            isMuted = summary.isMuted,
-                            isArchived = summary.isArchived,
-                            markedUnread = summary.markedUnread,
-                            isSecretChat = summary.kind == ConversationKind.SECRET,
-                            pinnedMessageIds = summary.pinnedMessageIds,
-                            folderIds = summary.folderIds,
-                            rawSummary = summary,
-                        ),
-                    )
-                }
-            }
-            current.copy(chats = sortTelegramChats(mergedChats))
         }
     }
 
@@ -996,10 +1375,44 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun navigateTo(screen: TelegramSubScreen, settingsPage: TelegramSettingsPage = TelegramSettingsPage.OVERVIEW) {
         if (screen == TelegramSubScreen.MIKA_WORKSPACE || screen == TelegramSubScreen.CLOUD_COMPUTER) refreshMikaSnapshot()
         if (screen == TelegramSubScreen.CONTACTS && _state.value.isAuthenticated) refreshContacts()
-        if (screen == TelegramSubScreen.BOTFATHER && _state.value.isAuthenticated) refreshServerBots()
+        if (screen == TelegramSubScreen.BOTFATHER) {
+            if (_state.value.isAuthenticated) refreshServerBots()
+            billingCommunityController.refreshOrcaInbox()
+        }
         if (screen == TelegramSubScreen.MARKETPLACE && _state.value.isAuthenticated) refreshMarketplace()
         if (screen == TelegramSubScreen.USAGE_CREDITS && _state.value.isAuthenticated) refreshUsageAndCredits()
         if (screen == TelegramSubScreen.ROUTINES_TASKS && _state.value.isAuthenticated) refreshRoutinesAndTasks()
+        if (screen == TelegramSubScreen.COMMUNITY) {
+            refreshCommunityFeeds()
+            loadCommunityFeed(_state.value.communityState.activeFeedUri)
+            refreshCommunityBots()
+            refreshCommunityLists()
+            if (_state.value.isAuthenticated) {
+                refreshCommunityNotifications()
+                refreshCommunityBookmarks()
+            }
+        }
+        if (screen == TelegramSubScreen.BILLING_SUBSCRIPTIONS) {
+            refreshBillingOverview()
+            if (_state.value.isAuthenticated) {
+                refreshBudgets()
+                refreshApiKeys()
+                refreshByokProviders()
+                refreshUsageAndCredits()
+            }
+        }
+        if (screen == TelegramSubScreen.CONTENT_HUB) {
+            loadCatalog(_state.value.contentHubState.activeCategory)
+            if (_state.value.isAuthenticated) refreshCreations()
+        }
+        if (screen == TelegramSubScreen.ORCA_WORKSPACE) {
+            if (_state.value.isAuthenticated) {
+                refreshRoutinesAndTasks()
+                refreshServerBots()
+            }
+            refreshMikaSnapshot()
+            billingCommunityController.refreshOrcaInbox()
+        }
         if (screen == TelegramSubScreen.CLOUD_COMPUTER && _state.value.isAuthenticated) {
             refreshComputers()
             refreshRemoteAssist()
@@ -1008,6 +1421,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
         if (screen == TelegramSubScreen.SETTINGS) {
             if (_state.value.isAuthenticated) refreshSessions()
+            if (settingsPage == TelegramSettingsPage.CHAT_THEMES) refreshCustomThemes()
             val measuredCache = measureLocalMediaCacheMb()
             _state.update { it.copy(storageCacheMb = measuredCache) }
         }
@@ -1025,6 +1439,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun openSettingsPage(page: TelegramSettingsPage) {
         if (page == TelegramSettingsPage.DEVICES_SESSIONS && _state.value.isAuthenticated) {
             refreshSessions()
+        }
+        if (page == TelegramSettingsPage.CHAT_THEMES) {
+            refreshCustomThemes()
         }
         if (page == TelegramSettingsPage.DATA_STORAGE || page == TelegramSettingsPage.OVERVIEW) {
             val measuredCache = measureLocalMediaCacheMb()
@@ -1055,14 +1472,56 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             val resp = result.getOrNull()
             rustAccountGeneration.set(resp?.optLong("generation", rustAccountGeneration.get() + 1L) ?: (rustAccountGeneration.get() + 1L))
             generationFence.advance()
+            searchEpoch.incrementAndGet()
+            agentResilienceController.bumpEpochAsync("account")
+            alipayAutoPollJob?.cancel()
+            alipayAutoPollJob = null
+            marketplaceOAuthPollJob?.cancel()
+            marketplaceOAuthPollJob = null
+            typingTimeoutJobs.values.forEach { it.cancel() }
+            typingTimeoutJobs.clear()
+            disconnectServerWebSocket()
+            clearInFlightGuards()
+            agentResilienceController.onAccountReset()
+            mediaVoiceController.onAccountReset()
+            billingCommunityController.onAccountReset()
+            chatPtsMap.clear()
+            mikaRunStepTimestamps.clear()
+
             _state.update { current ->
                 val target = current.accounts.firstOrNull { it.id == accountId }
-                val label = target?.let { "${it.displayName} (${it.username})" } ?: accountId
-                current.copy(
-                    activeAccountId = accountId,
+                val label = target?.displayName?.ifBlank { target.username } ?: accountId
+                buildCleanInitialState().copy(
+                    // Preserve ONLY device-level settings + account identity/auth state;
+                    // every account-scoped field (tokens, vault, tasks, wallet, browser, chats,
+                    // localCardsByChat, mediaCacheById, billing, community, etc.) resets cleanly.
+                    serverEndpoint = current.serverEndpoint,
+                    proxyEnabled = current.proxyEnabled,
+                    proxyHost = current.proxyHost,
+                    themeSettings = current.themeSettings,
+                    uiLanguage = current.uiLanguage,
+                    showTranslateButton = current.showTranslateButton,
+                    autoTranslateChannels = current.autoTranslateChannels,
+                    powerSavingThreshold = current.powerSavingThreshold,
+                    inAppSoundsEnabled = current.inAppSoundsEnabled,
+                    passcodeConfigured = current.passcodeConfigured,
+                    biometricUnlockEnabled = current.biometricUnlockEnabled,
+                    isLocked = current.isLocked,
+                    storageCacheMb = current.storageCacheMb,
+                    mikaSnapshot = current.mikaSnapshot,
+                    selectedReasoningEffort = current.selectedReasoningEffort,
+                    whatsNewVisible = current.whatsNewVisible,
+                    splitPaneRailCollapsed = current.splitPaneRailCollapsed,
                     accounts = current.accounts.map { it.copy(isActive = it.id == accountId) },
+                    activeAccountId = accountId,
+                    isAuthenticated = current.isAuthenticated,
+                    offlineLocalMode = current.offlineLocalMode,
+                    syncStatusLabel = if (current.isAuthenticated) "信息" else if (current.offlineLocalMode) "信息（本地）" else "信息（离线）",
                     toastBanner = "已切换至账号：$label",
                 )
+            }
+            if (_state.value.isAuthenticated) {
+                refreshAllFromHost()
             }
         }
     }
@@ -1180,21 +1639,57 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun verifyPasscode(passcodeInput: String): Boolean {
-        val result = hostRequestResult(
-            "telegram.auth.passcodeVerify",
-            JSONObject().put("passcode", passcodeInput),
-        )
-        val ok = result.getOrNull()?.optBoolean("valid", false) == true
-        _state.update {
-            if (ok) it.copy(isLocked = false, passcodeError = null)
-            else it.copy(passcodeError = result.exceptionOrNull()?.message ?: "密码不正确，请重试")
+    private fun applyAutoWhatsNewIfEligible(cur: TelegramUiState): TelegramUiState {
+        if (!whatsNewAutoPromptEvaluated && (cur.isAuthenticated || cur.offlineLocalMode) && !cur.isLocked) {
+            whatsNewAutoPromptEvaluated = true
+            val seenVersion = prefs.getString("whats_new_seen_version", null)
+            if (seenVersion != FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION) {
+                return cur.copy(whatsNewVisible = true)
+            }
         }
-        return ok
+        return cur
+    }
+
+    suspend fun verifyPasscode(passcodeInput: String): Boolean {
+        if (!passcodeVerifyInFlight.compareAndSet(false, true)) return false
+        _state.update { it.copy(passcodeVerifying = true, passcodeError = null) }
+        var ok = false
+        var errorMsg: String? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.auth.passcodeVerify",
+                    JSONObject().put("passcode", passcodeInput),
+                )
+            }
+            ok = result.getOrNull()?.optBoolean("valid", false) == true
+            if (!ok) {
+                errorMsg = result.exceptionOrNull()?.message ?: "密码不正确，请重试"
+            }
+            return ok
+        } finally {
+            passcodeVerifyInFlight.set(false)
+            _state.update { cur ->
+                if (ok) {
+                    applyAutoWhatsNewIfEligible(
+                        cur.copy(isLocked = false, passcodeVerifying = false, passcodeError = null),
+                    )
+                } else {
+                    cur.copy(
+                        passcodeVerifying = false,
+                        passcodeError = errorMsg ?: cur.passcodeError,
+                    )
+                }
+            }
+        }
     }
 
     fun unlockViaBiometricSuccess() {
-        _state.update { it.copy(isLocked = false, passcodeError = null) }
+        _state.update { cur ->
+            applyAutoWhatsNewIfEligible(
+                cur.copy(isLocked = false, passcodeVerifying = false, passcodeError = null),
+            )
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1229,6 +1724,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 .putBoolean("chat_see_through_bubbles", updated.chatDetails.seeThroughBubbles)
                 .putBoolean("chat_haptics_enabled", updated.chatDetails.hapticsEnabled)
                 .putBoolean("chat_reduced_motion", updated.chatDetails.reducedMotion)
+                .putString("active_custom_theme_id", updated.activeCustomThemeId ?: "")
+                .putString("custom_theme_appearance", updated.customThemeAppearance ?: "")
+                .putString(
+                    "custom_theme_palette_json",
+                    if (updated.customThemePalette.isEmpty()) "" else JSONObject(updated.customThemePalette).toString(),
+                )
                 .apply()
             current.copy(themeSettings = updated)
         }
@@ -1279,22 +1780,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun clearLocalMediaCache() {
-        cachedVoiceBlobs.clear()
-        runCatching {
-            val cacheRoot = appContext.cacheDir
-            cacheRoot?.listFiles()?.forEach { child ->
-                child.deleteRecursively()
-            }
-        }
-        val remainingMb = measureLocalMediaCacheMb()
-        _state.update {
-            it.copy(
-                storageCacheMb = remainingMb,
-                toastBanner = "媒体与音频缓存已清理释放",
-            )
-        }
-    }
+    fun clearLocalMediaCache() = mediaVoiceController.clearLocalMediaCache()
 
     fun updateProfile(displayName: String, username: String, bio: String) {
         val cleanName = displayName.trim()
@@ -1673,6 +2159,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGlobalSearch(active: Boolean, query: String = "", filter: GlobalSearchFilter = GlobalSearchFilter.CHATS) {
+        if (!active || query.isBlank()) {
+            searchEpoch.incrementAndGet()
+        }
         _state.update {
             it.copy(
                 globalSearchActive = active,
@@ -1688,6 +2177,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     fun searchServerMessages(query: String, chatId: String? = null, category: String? = null) {
         val clean = query.trim()
+        val capturedSearchEpoch = searchEpoch.incrementAndGet()
         if (clean.isBlank()) {
             _state.update { it.copy(serverSearchResults = emptyList()) }
             return
@@ -1701,7 +2191,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             val result = withContext(Dispatchers.IO) {
                 hostRequestResult("telegram.server.searchMessages", params)
             }
-            if (!generationFence.isCurrent(capturedGen)) return@launch
+            if (!generationFence.isCurrent(capturedGen) || searchEpoch.get() != capturedSearchEpoch) return@launch
             result.onSuccess { resp ->
                 val arr = resp.optJSONArray("messages")
                     ?: resp.optJSONArray("results")
@@ -1718,7 +2208,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         parseServerMessageJson(obj, cid, myUid, readOutboxMaxId = 0L)?.let(::add)
                     }
                 }
-                _state.update { it.copy(serverSearchResults = parsed) }
+                _state.update { cur ->
+                    if (searchEpoch.get() != capturedSearchEpoch) cur else cur.copy(serverSearchResults = parsed)
+                }
             }.onFailure { err ->
                 if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
             }
@@ -1976,6 +2468,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         provisionalAvatarColor: String? = null,
         provisionalPeerUserId: Long? = null,
         provisionalBio: String? = null,
+        jumpToMessageId: String? = null,
+        provisionalAvatarExpression: String? = null,
     ) {
         val targetChat = _state.value.chats.firstOrNull { it.id == chatId }
         val hadUnread = (targetChat?.unreadCount ?: 0) > 0
@@ -1991,6 +2485,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             isBot = it.isBot || provisionalIsBot,
                             avatarShape = it.avatarShape ?: provisionalAvatarShape,
                             avatarColor = it.avatarColor ?: provisionalAvatarColor,
+                            avatarExpression = it.avatarExpression ?: provisionalAvatarExpression,
                             peerUserId = it.peerUserId ?: provisionalPeerUserId,
                             peerBio = it.peerBio ?: provisionalBio,
                             username = it.username ?: provisionalUsername,
@@ -2013,6 +2508,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     username = cleanHandle?.let { "@$it" },
                     avatarShape = provisionalAvatarShape,
                     avatarColor = provisionalAvatarColor,
+                    avatarExpression = provisionalAvatarExpression,
                     peerUserId = provisionalPeerUserId,
                     peerBio = provisionalBio?.trim()?.takeIf { it.isNotEmpty() },
                     lastMessageAtMs = nowMs,
@@ -2026,17 +2522,35 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 chats = updatedChats,
                 inChatSearchActive = false,
                 inChatSearchQuery = "",
+                inChatSearchState = InChatSearchState(),
+                pendingJumpToMessageId = jumpToMessageId,
                 replyTarget = null,
                 editTarget = null,
                 selectedChatIds = emptySet(),
             )
         }
+        val capturedLocalDraftEpoch = chatDraftEpochFor(chatId).get()
+        agentResilienceController.hydrateLocalDraft(
+            accountId = _state.value.activeAccountId,
+            chatId = chatId,
+            capturedDraftEpoch = capturedLocalDraftEpoch,
+            currentDraftEpoch = { chatDraftEpochFor(chatId).get() },
+        )
         val numericId = chatId.toLongOrNull()
+        if (numericId != null) {
+            agentResilienceController.hydrateLocalCards(numericId)
+        }
         if (_state.value.isAuthenticated && numericId != null) {
             fetchServerMessagesForChat(chatId, numericId, markReadAfterLoad = hadUnread)
             fetchPinnedMessages(chatId, numericId)
             fetchServerDraft(chatId)
+            refreshServerTopics(chatId)
+            refreshScheduledMessages(chatId)
         }
+    }
+
+    fun clearPendingJumpToMessage() {
+        _state.update { it.copy(pendingJumpToMessageId = null) }
     }
 
     /**
@@ -2045,13 +2559,18 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
      * opens its conversation immediately without silent no-ops or bouncing back to HOME.
      */
     fun openBotChat(bot: FabushiBotItem) {
+        openBotChatInternal(bot, initialPromptToSend = null)
+    }
+
+    private fun openBotChatInternal(bot: FabushiBotItem, initialPromptToSend: String? = null) {
+        val cleanPrompt = initialPromptToSend?.trim()?.takeIf { it.isNotEmpty() }
         val currentChats = _state.value.chats
         val existing = currentChats.firstOrNull { ch ->
             (bot.companionChatId != null && ch.id == bot.companionChatId.toString()) ||
                 (bot.botUserId > 0L && ch.peerUserId == bot.botUserId) ||
                 matchesBotUsername(ch.username, bot.username)
         }
-        if (existing != null) {
+        if (existing != null && (!existing.id.startsWith("bot:") || !_state.value.isAuthenticated)) {
             openChat(
                 chatId = existing.id,
                 provisionalTitle = bot.displayName.ifBlank { existing.title },
@@ -2061,7 +2580,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 provisionalAvatarColor = bot.avatarColor.ifBlank { existing.avatarColor },
                 provisionalPeerUserId = bot.botUserId.takeIf { it > 0L } ?: existing.peerUserId,
                 provisionalBio = bot.description.ifBlank { existing.peerBio },
+                provisionalAvatarExpression = bot.avatarExpression ?: existing.avatarExpression,
             )
+            if (cleanPrompt != null) {
+                updateDraft(existing.id, cleanPrompt)
+                enqueueOrSendMessage(existing.id, cleanPrompt)
+            }
             return
         }
         val cid = bot.companionChatId?.takeIf { it > 0L }?.toString()
@@ -2075,7 +2599,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 provisionalAvatarColor = bot.avatarColor.ifBlank { null },
                 provisionalPeerUserId = bot.botUserId.takeIf { it > 0L },
                 provisionalBio = bot.description.ifBlank { null },
+                provisionalAvatarExpression = bot.avatarExpression,
             )
+            if (cleanPrompt != null) {
+                updateDraft(cid, cleanPrompt)
+                enqueueOrSendMessage(cid, cleanPrompt)
+            }
             return
         }
         openBotByUsername(
@@ -2085,13 +2614,38 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             botUserId = bot.botUserId.takeIf { it > 0L },
             avatarShape = bot.avatarShape.ifBlank { null },
             avatarColor = bot.avatarColor.ifBlank { null },
+            avatarExpression = bot.avatarExpression,
+            initialPromptToSend = cleanPrompt,
+        )
+    }
+
+    fun handoffToBot(bot: FabushiBotItem, handoffPrompt: String) {
+        openBotChatInternal(bot, initialPromptToSend = handoffPrompt.trim().takeIf { it.isNotEmpty() })
+    }
+
+    fun handoffToBotUsername(
+        username: String,
+        displayName: String,
+        description: String = "",
+        avatarShape: String? = null,
+        avatarColor: String? = null,
+        handoffPrompt: String = "",
+    ) {
+        openBotByUsername(
+            username = username,
+            displayName = displayName,
+            description = description,
+            avatarShape = avatarShape,
+            avatarColor = avatarColor,
+            initialPromptToSend = handoffPrompt.trim().takeIf { it.isNotEmpty() },
         )
     }
 
     /**
      * Opens a bot chat by `@username` (e.g., `@BotFather` or an official bot with `companionChatId == null`).
      * Immediately opens a provisional chat (<16ms UI response) and idempotently materializes the real
-     * server DM via `POST /api/v1/contacts/add` (`is_bot = true`), migrating the chat ID transparently.
+     * server DM via `POST /api/v1/contacts/add` (`is_bot = true`), migrating the chat ID transparently
+     * before dispatching any deferred [initialPromptToSend] on the real numeric server chat ID.
      */
     fun openBotByUsername(
         username: String,
@@ -2100,14 +2654,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         botUserId: Long? = null,
         avatarShape: String? = null,
         avatarColor: String? = null,
+        avatarExpression: String? = null,
+        initialPromptToSend: String? = null,
     ) {
         val clean = username.trim().trimStart('@')
         if (clean.isBlank()) return
+        val cleanPrompt = initialPromptToSend?.trim()?.takeIf { it.isNotEmpty() }
         val existing = _state.value.chats.firstOrNull { ch ->
             (botUserId != null && botUserId > 0L && ch.peerUserId == botUserId) ||
                 matchesBotUsername(ch.username, clean)
         }
-        if (existing != null) {
+        if (existing != null && (!existing.id.startsWith("bot:") || !_state.value.isAuthenticated)) {
             openChat(
                 chatId = existing.id,
                 provisionalTitle = displayName.ifBlank { existing.title },
@@ -2117,7 +2674,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 provisionalAvatarColor = avatarColor ?: existing.avatarColor,
                 provisionalPeerUserId = botUserId ?: existing.peerUserId,
                 provisionalBio = description.ifBlank { existing.peerBio },
+                provisionalAvatarExpression = avatarExpression ?: existing.avatarExpression,
             )
+            if (cleanPrompt != null) {
+                updateDraft(existing.id, cleanPrompt)
+                enqueueOrSendMessage(existing.id, cleanPrompt)
+            }
             return
         }
 
@@ -2132,9 +2694,18 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             provisionalAvatarColor = avatarColor,
             provisionalPeerUserId = botUserId,
             provisionalBio = description.trim().ifBlank { null },
+            provisionalAvatarExpression = avatarExpression,
         )
+        if (cleanPrompt != null) {
+            updateDraft(provisionalId, cleanPrompt)
+        }
 
-        if (!_state.value.isAuthenticated) return
+        if (!_state.value.isAuthenticated) {
+            if (cleanPrompt != null) {
+                enqueueOrSendMessage(provisionalId, cleanPrompt)
+            }
+            return
+        }
         val capturedGen = generationFence.currentGeneration
         chatsEpoch.incrementAndGet()
         viewModelScope.launch {
@@ -2155,6 +2726,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 _state.update { cur ->
                     val existingReal = cur.chats.firstOrNull { it.id == resolvedChatId }
                     val provChat = cur.chats.firstOrNull { it.id == provisionalId }
+                    val preservedDraft = existingReal?.draftText?.takeIf { it.isNotBlank() }
+                        ?: provChat?.draftText
                     val migratedChat = (existingReal ?: provChat ?: TelegramChatItem(
                         id = resolvedChatId,
                         title = title,
@@ -2172,8 +2745,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         username = "@$clean",
                         avatarShape = avatarShape ?: existingReal?.avatarShape ?: provChat?.avatarShape,
                         avatarColor = avatarColor ?: existingReal?.avatarColor ?: provChat?.avatarColor,
+                        avatarExpression = avatarExpression ?: existingReal?.avatarExpression ?: provChat?.avatarExpression,
                         peerUserId = botUserId ?: existingReal?.peerUserId ?: provChat?.peerUserId,
                         peerBio = description.trim().ifBlank { existingReal?.peerBio ?: provChat?.peerBio },
+                        draftText = preservedDraft ?: "",
                     )
                     val remaining = cur.chats.filterNot { it.id == provisionalId || it.id == resolvedChatId }
                     val nextMsgs = cur.messagesByChat.toMutableMap().apply {
@@ -2198,10 +2773,16 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         activeChatId = if (cur.activeChatId == provisionalId) resolvedChatId else cur.activeChatId,
                     )
                 }
+                if (cleanPrompt != null) {
+                    updateDraft(resolvedChatId, cleanPrompt)
+                    enqueueOrSendMessage(resolvedChatId, cleanPrompt)
+                }
                 resolvedChatId.toLongOrNull()?.let { numId ->
                     fetchServerMessagesForChat(resolvedChatId, numId, markReadAfterLoad = false)
                     fetchPinnedMessages(resolvedChatId, numId)
-                    fetchServerDraft(resolvedChatId)
+                    if (cleanPrompt == null) {
+                        fetchServerDraft(resolvedChatId)
+                    }
                 }
             }.onFailure { err ->
                 if (isUnauthorizedError(err)) {
@@ -2272,6 +2853,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     isBot = true,
                     avatarShape = matched.avatarShape.ifBlank { ch.avatarShape },
                     avatarColor = matched.avatarColor.ifBlank { ch.avatarColor },
+                    avatarExpression = matched.avatarExpression?.takeIf { it.isNotBlank() } ?: ch.avatarExpression,
                     botExecutionState = matched.executionState.ifBlank { ch.botExecutionState },
                     peerUserId = matched.botUserId.takeIf { it > 0L } ?: ch.peerUserId,
                     peerBio = matched.description.ifBlank { ch.peerBio },
@@ -2424,65 +3006,13 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Contract #11: telegram.e2ee.createSecretChat expects {peerId, chatId, deviceId?}
+     * ZS-7: Server-backed E2EE prekeys & secret chat initialization (honest fail-closed gate, zero local Alice+Bob simulation).
      */
-    fun createSecretChat(peerName: String) {
-        val cleanPeer = peerName.trim().ifBlank { return }
-        val id = "secret-${UUID.randomUUID().toString().take(8)}"
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                hostRequestResult("telegram.e2ee.initDevice")
-                hostRequestResult(
-                    "telegram.e2ee.createSecretChat",
-                    JSONObject()
-                        .put("peerId", cleanPeer)
-                        .put("chatId", id),
-                )
-            }
-            result.onSuccess { resp ->
-                val actualChatId = resp.optNonNullString("chatId").ifBlank { id }
-                val fpObj = resp.optJSONObject("safetyFingerprint")
-                val hexFp = fpObj?.optNonNullString("hex_fingerprint").orEmpty()
-                val emojiDisplay = fpObj?.optNonNullString("emoji_display").orEmpty()
-                val now = System.currentTimeMillis()
-                val secretChat = TelegramChatItem(
-                    id = actualChatId,
-                    title = "🔒 $cleanPeer",
-                    subtitle = "端到端加密聊天 · X3DH + Double Ratchet",
-                    preview = emojiDisplay.ifBlank { "端到端密钥协商已完成" },
-                    time = nowTimeLabel(now),
-                    kind = ConversationKind.SECRET,
-                    isSecretChat = true,
-                    secretFingerprintSeed = hexFp.ifBlank { actualChatId },
-                    ttlSeconds = 86_400,
-                    online = false,
-                    lastMessageAtMs = now,
-                )
-                val initMsg = TelegramMessageItem(
-                    id = "msg-sec-$actualChatId",
-                    conversationId = actualChatId,
-                    senderId = "system",
-                    senderName = "E2EE 安全引擎",
-                    text = "🔐 已建立端到端加密通道 (${resp.optNonNullString("protocol", "X3DH + Double Ratchet")})\n安全校验表情：$emojiDisplay",
-                    outgoing = false,
-                    time = nowTimeLabel(now),
-                    timestampMs = now,
-                    deliveryState = "sent",
-                    ttlSeconds = 86_400,
-                )
-                _state.update { current ->
-                    current.copy(
-                        chats = sortTelegramChats(listOf(secretChat) + current.chats),
-                        messagesByChat = current.messagesByChat + (actualChatId to listOf(initMsg)),
-                        subScreen = TelegramSubScreen.CHAT,
-                        activeChatId = actualChatId,
-                    )
-                }
-            }.onFailure { err ->
-                postBanner("建立加密聊天失败：${err.message ?: "未知错误"}")
-            }
-        }
-    }
+    fun refreshE2eeStatus() = agentResilienceController.refreshE2eeStatus()
+
+    fun publishE2eePrekeys() = agentResilienceController.publishE2eePrekeys()
+
+    fun createSecretChat(peerName: String) = agentResilienceController.createSecretChat(peerName)
 
     fun openSecretChatFingerprintDialog(chatId: String?) {
         _state.update { it.copy(secretChatDialogChatId = chatId) }
@@ -2551,6 +3081,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 chats = current.chats.map { if (it.id == conversationId) it.copy(draftText = draft) else it },
             )
         }
+        agentResilienceController.persistLocalDraft(
+            accountId = _state.value.activeAccountId,
+            chatId = conversationId,
+            text = draft,
+            replyToId = _state.value.replyTarget?.id,
+        )
     }
 
     fun saveServerDraft(conversationId: String, text: String, replyToId: Long? = null) {
@@ -2638,7 +3174,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     fun setInChatSearch(active: Boolean, query: String = "") {
         val convId = _state.value.activeChatId
-        _state.update { it.copy(inChatSearchActive = active, inChatSearchQuery = query) }
+        agentResilienceController.setInChatSearch(active, query)
         if (active && query.isNotBlank() && convId != null) {
             if (_state.value.isAuthenticated && convId.toLongOrNull() != null) {
                 searchServerMessages(query, chatId = convId)
@@ -2649,6 +3185,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             }
         }
     }
+
+    fun nextInChatSearchMatch() = agentResilienceController.nextInChatSearchMatch()
+
+    fun prevInChatSearchMatch() = agentResilienceController.prevInChatSearchMatch()
 
     fun sendComposerMessage(
         conversationId: String,
@@ -2674,7 +3214,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             val (plain, entities) = TelegramEntitiesEngine.parseMarkdownAndAutoEntities(trimmed)
             val prevMsg = editing
             updateMessageInChat(conversationId, editing.id) {
-                it.copy(text = plain, entities = entities, edited = true)
+                it.copy(text = plain, rawMarkdownText = trimmed, entities = entities, edited = true)
             }
             _state.update { current ->
                 current.copy(
@@ -2744,6 +3284,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             senderId = currentServerUserId?.toString() ?: actorId,
             senderName = _state.value.activeAccount?.displayName ?: "我",
             text = plainText,
+            rawMarkdownText = trimmed,
             entities = entities,
             contentType = "text",
             outgoing = true,
@@ -3009,18 +3550,38 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        val startTs = System.currentTimeMillis()
+        mikaRunStepTimestamps[conversationId] = mutableListOf("已投递至 Mika HostChannel" to startTs)
+        syncMikaUnifiedOpenBotState(
+            threadId = conversationId,
+            title = cleanPrompt.take(48),
+            detail = "已投递至 Mika HostChannel",
+            status = "running",
+            isCompleted = false,
+        )
+
         bridge.submitPhoneTask(cleanPrompt, conversationId) { stepUpdate ->
+            val stepTs = System.currentTimeMillis()
+            recordMikaStepTimestampIfDistinct(conversationId, stepUpdate, stepTs)
+            val nextStatus = classifyMikaStepStatus(stepUpdate)
+            val updatedTrace = buildMikaRealTimestampTrace(cardId, conversationId)
             updateMessageInChat(conversationId, cardId) { existing ->
                 existing.copy(
-                    mikaStepLogs = (existing.mikaStepLogs + stepUpdate).takeLast(8),
-                    mikaTaskStatus = when {
-                        stepUpdate.contains("完成") || stepUpdate.contains("Done", ignoreCase = true) -> "completed"
-                        stepUpdate.contains("失败") || stepUpdate.contains("异常") || stepUpdate.contains("取消") -> "failed"
-                        stepUpdate.contains("待确认") || stepUpdate.contains("接管") -> "waiting_confirmation"
-                        else -> "running"
-                    },
+                    mikaStepLogs = (existing.mikaStepLogs + stepUpdate).takeLast(12),
+                    mikaTaskStatus = nextStatus,
+                    turnTrace = updatedTrace ?: existing.turnTrace,
                 )
             }
+            if (updatedTrace != null) {
+                agentResilienceController.recordTurnTrace(cardId, updatedTrace)
+            }
+            syncMikaUnifiedOpenBotState(
+                threadId = conversationId,
+                title = cleanPrompt.take(48),
+                detail = stepUpdate,
+                status = nextStatus,
+                isCompleted = nextStatus == "completed",
+            )
         }
         refreshMikaSnapshot()
     }
@@ -3031,15 +3592,47 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             postBanner("Mika 手机操控桥接不可用")
             return
         }
+        val targetThread = threadId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _state.value.mikaSnapshot.pendingAskThreadId?.trim()?.takeIf { it.isNotEmpty() }
         bridge.resolveConfirmation(approved, threadId, askId)
+        if (approved) {
+            _state.update { cur ->
+                val updatedTasks = cur.backgroundTasks.map { task ->
+                    val matches = (targetThread != null && (task.id == "mika-$targetThread" || (task.kind == BackgroundTaskKind.MIKA_PHONE && task.chatId == targetThread))) ||
+                        (targetThread == null && task.kind == BackgroundTaskKind.MIKA_PHONE)
+                    if (matches && (task.status == BackgroundTaskStatus.WAITING || task.status == BackgroundTaskStatus.ANOMALY_DETECTED)) {
+                        task.copy(status = BackgroundTaskStatus.RUNNING)
+                    } else task
+                }
+                cur.copy(backgroundTasks = updatedTasks)
+            }
+        } else {
+            clearMikaUnifiedTask(targetThread)
+        }
         refreshMikaSnapshot()
+        billingCommunityController.refreshOrcaInbox()
         postBanner(if (approved) "已批准 Mika 操作确认" else "已拒绝 Mika 操作请求")
     }
 
     fun answerMikaInput(text: String, threadId: String? = null, askId: String? = null): Boolean {
         val bridge = mikaBridge ?: return false
+        val targetThread = threadId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _state.value.mikaSnapshot.pendingAskThreadId?.trim()?.takeIf { it.isNotEmpty() }
         val ok = bridge.answerAsk(text, threadId, askId)
-        if (ok) refreshMikaSnapshot()
+        if (ok) {
+            _state.update { cur ->
+                val updatedTasks = cur.backgroundTasks.map { task ->
+                    val matches = (targetThread != null && (task.id == "mika-$targetThread" || (task.kind == BackgroundTaskKind.MIKA_PHONE && task.chatId == targetThread))) ||
+                        (targetThread == null && task.kind == BackgroundTaskKind.MIKA_PHONE)
+                    if (matches && (task.status == BackgroundTaskStatus.WAITING || task.status == BackgroundTaskStatus.ANOMALY_DETECTED)) {
+                        task.copy(status = BackgroundTaskStatus.RUNNING)
+                    } else task
+                }
+                cur.copy(backgroundTasks = updatedTasks)
+            }
+            refreshMikaSnapshot()
+            billingCommunityController.refreshOrcaInbox()
+        }
         return ok
     }
 
@@ -3211,6 +3804,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             current.copy(
                 messagesByChat = current.messagesByChat + (conversationId to updated),
                 chats = updatedChats,
+                inChatSearchState = refreshInChatSearchForMessages(current, conversationId, updated),
             )
         }
         val numericChatId = conversationId.toLongOrNull()
@@ -3330,8 +3924,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * K-F20: NEVER prepend fake "【即时中文译文】" / "[Instant Translation · EN] " strings!
-     * Route through real Magpie LLM (magpie.chatComplete) and fail honestly when unconfigured.
+     * K-F20 / C2-#9: NEVER prepend fake "【即时中文译文】" / "[Instant Translation · EN] " strings!
+     * When authenticated on a numeric server chat/message, invoke `telegram.server.translateMessage` first;
+     * otherwise (or if server translation is unsupported/unavailable) fall back to real Magpie LLM
+     * (`magpie.chatComplete`) and fail honestly when unconfigured.
      */
     fun translateMessage(conversationId: String, messageId: String) {
         val target = _state.value.messagesByChat[conversationId]?.firstOrNull { it.id == messageId } ?: return
@@ -3339,19 +3935,55 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             updateMessageInChat(conversationId, messageId) { it.copy(translatedText = null) }
             return
         }
-        val targetLang = if (_state.value.uiLanguage.startsWith("en", ignoreCase = true)) "English" else "Simplified Chinese"
+        val isEn = _state.value.uiLanguage.startsWith("en", ignoreCase = true)
+        val targetLangCode = if (isEn) "en" else "zh-CN"
+        val targetLangLabel = if (isEn) "English" else "Simplified Chinese"
+        val isAuthed = _state.value.isAuthenticated
+        val numericChatId = conversationId.toLongOrNull()
+        val numericMsgId = messageId.toLongOrNull()
+        val capturedGen = generationFence.currentGeneration
+
         viewModelScope.launch {
+            if (isAuthed && numericChatId != null && numericMsgId != null) {
+                val serverResult = withContext(Dispatchers.IO) {
+                    hostRequestResult(
+                        "telegram.server.translateMessage",
+                        JSONObject()
+                            .put("chatId", numericChatId)
+                            .put("messageId", numericMsgId)
+                            .put("targetLang", targetLangCode)
+                            .put("text", target.text),
+                    )
+                }
+                if (!generationFence.isCurrent(capturedGen)) return@launch
+                if (serverResult.isSuccess) {
+                    val resp = serverResult.getOrNull()
+                    val serverTranslated = resp?.optNullableString("translated_text")
+                        ?: resp?.optNullableString("translatedText")
+                        ?: resp?.optNullableString("translation")
+                        ?: ""
+                    if (serverTranslated.isNotBlank()) {
+                        updateMessageInChat(conversationId, messageId) { it.copy(translatedText = serverTranslated.trim()) }
+                        return@launch
+                    }
+                } else if (isUnauthorizedError(serverResult.exceptionOrNull())) {
+                    handleUnauthorizedSession(serverResult.exceptionOrNull()?.message ?: "HTTP 401", capturedGen)
+                    return@launch
+                }
+            }
+
             val result = withContext(Dispatchers.IO) {
                 hostRequestResult(
                     "magpie.chatComplete",
                     JSONObject().put(
                         "messages",
                         JSONArray()
-                            .put(JSONObject().put("role", "system").put("content", "Translate the user message into $targetLang. Output only the translation."))
+                            .put(JSONObject().put("role", "system").put("content", "Translate the user message into $targetLangLabel. Output only the translation."))
                             .put(JSONObject().put("role", "user").put("content", target.text)),
                     ),
                 )
             }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
             result.onSuccess { resp ->
                 val reply = resp.optNonNullString("reply")
                     .ifBlank { resp.optNonNullString("content") }
@@ -3733,153 +4365,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun sendMediaAttachment(conversationId: String, fileName: String, mimeType: String, bytes: ByteArray) {
-        if (bytes.isEmpty()) {
-            postBanner("附件内容为空")
-            return
-        }
-        chatMessagesEpochFor(conversationId).incrementAndGet()
-        chatsEpoch.incrementAndGet()
-        val localBlobId = "blob-${UUID.randomUUID()}"
-        cachedVoiceBlobs[localBlobId] = bytes
-        val contentType = when {
-            mimeType.startsWith("image/") -> "photo"
-            mimeType.startsWith("video/") -> "video"
-            mimeType.startsWith("audio/") -> "audio"
-            else -> "document"
-        }
-        val nowMs = System.currentTimeMillis()
-        val clientNonce = UUID.randomUUID().toString()
-        val msgId = "msg-med-${clientNonce.take(8)}"
-        val optimistic = TelegramMessageItem(
-            id = msgId,
-            conversationId = conversationId,
-            senderId = currentServerUserId?.toString() ?: actorId,
-            senderName = _state.value.activeAccount?.displayName ?: "我",
-            text = fileName,
-            contentType = contentType,
-            outgoing = true,
-            time = nowTimeLabel(nowMs),
-            timestampMs = nowMs,
-            deliveryState = "sending",
-            mediaFileName = fileName,
-            mediaBlobId = localBlobId,
-            mediaMimeType = mimeType,
-            mediaSizeBytes = bytes.size,
-            clientNonce = clientNonce,
-        )
-        appendMessageToChat(conversationId, optimistic, clearDraft = false)
+    fun ensureMediaCached(mediaId: String, mimeType: String? = null, onReady: ((CachedMediaState) -> Unit)? = null) =
+        mediaVoiceController.ensureMediaCached(mediaId, mimeType, onReady)
 
-        val numericChatId = conversationId.toLongOrNull()
-        if (_state.value.isAuthenticated && numericChatId != null) {
-            val capturedGen = generationFence.currentGeneration
-            viewModelScope.launch {
-                val b64 = Base64.getEncoder().encodeToString(bytes)
-                val uploadRes = withContext(Dispatchers.IO) {
-                    hostRequestResult(
-                        "telegram.server.uploadMedia",
-                        JSONObject()
-                            .put("dataBase64", b64)
-                            .put("filename", fileName)
-                            .put("mimeType", mimeType)
-                            .put("chatId", numericChatId),
-                    )
-                }
-                if (!generationFence.isCurrent(capturedGen)) return@launch
-                val uploaded = uploadRes.getOrNull()
-                if (uploaded == null) {
-                    val err = uploadRes.exceptionOrNull()
-                    if (isUnauthorizedError(err)) {
-                        handleUnauthorizedSession(err?.message ?: "HTTP 401", capturedGen)
-                    } else {
-                        updateMessageInChat(conversationId, msgId) { it.copy(deliveryState = "failed") }
-                        postBanner("上传附件失败：${err?.message ?: "网络异常"}")
-                    }
-                    return@launch
-                }
-                val fileId = uploaded.optNonNullString("file_id").ifBlank { uploaded.optNonNullString("media_id") }
-                val thumb = uploaded.optNullableString("thumbnail_data_url")
-                if (fileId.isNotBlank()) cachedVoiceBlobs[fileId] = bytes
-                val sendRes = withContext(Dispatchers.IO) {
-                    hostRequestResult(
-                        "telegram.server.sendMessage",
-                        JSONObject()
-                            .put("chatId", numericChatId)
-                            .put("text", fileName)
-                            .put("mediaId", fileId)
-                            .put("clientNonce", clientNonce),
-                    )
-                }
-                if (!generationFence.isCurrent(capturedGen)) return@launch
-                sendRes.onSuccess { resp ->
-                    val serverMsgId = resp.optLong("message_id").takeIf { it > 0L }?.toString()
-                        ?: resp.optLong("id").takeIf { it > 0L }?.toString()
-                        ?: msgId
-                    val serverDateMs = resp.optLong("date_ms").takeIf { it > 0L } ?: nowMs
-                    reconcileOutgoingMessageSent(
-                        conversationId = conversationId,
-                        localMsgId = msgId,
-                        serverMsgId = serverMsgId,
-                        serverDateMs = serverDateMs,
-                        mediaBlobId = fileId.ifBlank { localBlobId },
-                        mediaThumbnailDataUrl = thumb,
-                    )
-                }.onFailure { err ->
-                    if (isUnauthorizedError(err)) {
-                        handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
-                    } else {
-                        updateMessageInChat(conversationId, msgId) { it.copy(deliveryState = "failed") }
-                        postBanner("发送媒体消息失败：${err.message ?: "网络异常"}")
-                    }
-                }
-            }
-        } else {
-            updateMessageInChat(conversationId, msgId) { it.copy(deliveryState = "sent") }
-        }
-    }
+    fun sendMediaAttachment(conversationId: String, fileName: String, mimeType: String, bytes: ByteArray) =
+        mediaVoiceController.sendMediaAttachment(conversationId, fileName, mimeType, bytes)
 
-    fun openMediaViewer(message: TelegramMessageItem?) {
-        _state.update { it.copy(viewingMediaMessage = message) }
-    }
+    fun openMediaViewer(message: TelegramMessageItem?) =
+        mediaVoiceController.openMediaViewer(message)
 
-    fun loadMediaBlob(blobId: String, sizeBytes: Int, onResult: (Result<ByteArray>) -> Unit) {
-        val local = cachedVoiceBlobs[blobId]
-        if (local != null) {
-            onResult(Result.success(local))
-            return
-        }
-        viewModelScope.launch {
-            val res = runCatching {
-                withContext(Dispatchers.IO) {
-                    if (_state.value.isAuthenticated) {
-                        val srvRes = hostRequestResult("telegram.server.downloadMedia", JSONObject().put("fileId", blobId))
-                        srvRes.getOrNull()?.let { dl ->
-                            val b64 = dl.optNonNullString("dataBase64").ifBlank { dl.optNonNullString("data_base64") }
-                            if (b64.isNotBlank()) {
-                                val decoded = Base64.getDecoder().decode(b64)
-                                cachedVoiceBlobs[blobId] = decoded
-                                return@withContext decoded
-                            }
-                        }
-                    }
-                    if (sizeBytes <= 0) error("媒体文件不可用")
-                    val host = mahayanaHost ?: error("媒体缓存为空")
-                    val output = java.io.ByteArrayOutputStream(sizeBytes.coerceAtLeast(1))
-                    var offset = 0
-                    while (offset < sizeBytes) {
-                        val reqLen = minOf(512 * 1024, sizeBytes - offset)
-                        val chunkResp = host.request("feature.messaging.blob.read", JSONObject().put("blobId", blobId).put("offset", offset).put("length", reqLen))
-                        val chunk = Base64.getDecoder().decode(chunkResp.optNonNullString("dataBase64"))
-                        check(chunk.isNotEmpty()) { "Empty media chunk" }
-                        output.write(chunk)
-                        offset += chunk.size
-                    }
-                    output.toByteArray()
-                }
-            }
-            onResult(res)
-        }
-    }
+    fun loadMediaBlob(blobId: String, sizeBytes: Int, onResult: (Result<ByteArray>) -> Unit) =
+        mediaVoiceController.loadMediaBlob(blobId, sizeBytes, onResult)
 
     fun clickInlineButton(
         conversationId: String,
@@ -3905,6 +4401,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     button.payload == "open_workspace" -> navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
                     button.payload == "stop_task" -> {
                         mikaBridge?.stopActiveTask()
+                        clearMikaUnifiedTask(conversationId)
                         postBanner("已向 Mika 手机智能体发送停止信号")
                     }
                     button.payload.startsWith(TelegramMikaChannel.ACTION_CONFIRM_APPROVE_PREFIX) -> {
@@ -3965,6 +4462,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                         } else msg.text to msg.entities
                                         msg.copy(
                                             text = plain,
+                                            rawMarkdownText = updatedText ?: msg.rawMarkdownText,
                                             entities = ents,
                                             inlineKeyboard = updatedKb ?: msg.inlineKeyboard,
                                         )
@@ -4241,241 +4739,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     // ------------------------------------------------------------------------
-    // Voice Waveform & Round Video Note Recording (Real RECORD_AUDIO Guard, K-F23)
+    // Voice Waveform & Media Playback (Delegated to TelegramMediaVoiceController)
     // ------------------------------------------------------------------------
 
-    fun toggleComposerRecordMode() {
-        _state.update { current ->
-            val nextMode = if (current.recordingState.mode == ComposerRecordMode.VOICE_MIC) {
-                ComposerRecordMode.ROUND_VIDEO_NOTE
-            } else {
-                ComposerRecordMode.VOICE_MIC
-            }
-            current.copy(recordingState = current.recordingState.copy(mode = nextMode))
-        }
-    }
+    fun toggleComposerRecordMode() = mediaVoiceController.toggleComposerRecordMode()
 
-    @SuppressLint("MissingPermission")
-    fun startVoiceOrVideoRecording() {
-        if (_state.value.recordingState.isRecording) return
-        val hasAudioPerm = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (!hasAudioPerm) {
-            // K-F23: Refuse recording cleanly when RECORD_AUDIO is denied; zero synthetic waveform
-            postBanner("未授予麦克风权限 (RECORD_AUDIO)，无法录制语音消息")
-            return
-        }
-        if (_state.value.recordingState.mode == ComposerRecordMode.VOICE_MIC) {
-            runCatching { voiceRecorder.start() }
-        }
-        val startedAt = System.currentTimeMillis()
-        _state.update {
-            it.copy(
-                recordingState = it.recordingState.copy(
-                    isRecording = true,
-                    lockedHandsFree = false,
-                    elapsedMs = 0L,
-                    dragOffsetX = 0f,
-                    dragOffsetY = 0f,
-                    liveBars = emptyList(),
-                ),
-            )
-        }
-        recordingTimerJob?.cancel()
-        recordingTimerJob = viewModelScope.launch {
-            var audioRecord: AudioRecord? = null
-            val minBuf = runCatching {
-                AudioRecord.getMinBufferSize(16_000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            }.getOrDefault(0)
-            if (minBuf > 0 && !voiceRecorder.isRecording) {
-                runCatching {
-                    audioRecord = AudioRecord(MediaRecorder.AudioSource.MIC, 16_000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2)
-                    audioRecord?.startRecording()
-                }
-            }
-            val pcmBuf = ShortArray(512)
-            try {
-                while (isActive && _state.value.recordingState.isRecording) {
-                    val elapsed = System.currentTimeMillis() - startedAt
-                    val bar = if (audioRecord != null && audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        val read = audioRecord?.read(pcmBuf, 0, pcmBuf.size) ?: 0
-                        TelegramWaveformCodec.computeRmsBar31(pcmBuf, read)
-                    } else {
-                        1
-                    }
-                    _state.update { current ->
-                        val nextBars = (current.recordingState.liveBars + bar).takeLast(100)
-                        current.copy(recordingState = current.recordingState.copy(elapsedMs = elapsed, liveBars = nextBars))
-                    }
-                    delay(90)
-                }
-            } finally {
-                runCatching { audioRecord?.stop() }
-                runCatching { audioRecord?.release() }
-            }
-        }
-    }
+    fun startVoiceOrVideoRecording() = mediaVoiceController.startVoiceOrVideoRecording()
 
-    fun updateRecordingDrag(dx: Float, dy: Float) {
-        if (!_state.value.recordingState.isRecording) return
-        if (dx < -140f) {
-            cancelRecording()
-            return
-        }
-        if (dy < -100f && !_state.value.recordingState.lockedHandsFree) {
-            _state.update { it.copy(recordingState = it.recordingState.copy(lockedHandsFree = true, dragOffsetX = 0f, dragOffsetY = 0f)) }
-            return
-        }
-        _state.update { it.copy(recordingState = it.recordingState.copy(dragOffsetX = dx, dragOffsetY = dy)) }
-    }
+    fun updateRecordingDrag(dx: Float, dy: Float) = mediaVoiceController.updateRecordingDrag(dx, dy)
 
-    fun cancelRecording() {
-        recordingTimerJob?.cancel()
-        if (voiceRecorder.isRecording) voiceRecorder.cancel()
-        _state.update { it.copy(recordingState = ActiveRecordingState(mode = it.recordingState.mode), toastBanner = "已取消录制") }
-    }
+    fun cancelRecording() = mediaVoiceController.cancelRecording()
 
-    fun finishAndSendRecording(conversationId: String) {
-        val snap = _state.value.recordingState
-        if (!snap.isRecording) return
-        recordingTimerJob?.cancel()
-        val recordedBytes = if (voiceRecorder.isRecording) {
-            voiceRecorder.stop().getOrNull()?.bytes
-        } else null
+    fun finishAndSendRecording(conversationId: String) = mediaVoiceController.finishAndSendRecording(conversationId)
 
-        val durationSec = ((snap.elapsedMs / 1000L).toInt()).coerceAtLeast(1)
-        val bars100 = TelegramWaveformCodec.normalizeTo100Bars(snap.liveBars, seedHint = conversationId)
-        val blobId = "voice-${UUID.randomUUID()}"
-        if (recordedBytes != null && recordedBytes.isNotEmpty()) {
-            cachedVoiceBlobs[blobId] = recordedBytes
-        }
+    fun playOrToggleAudioMessage(message: TelegramMessageItem, startFraction: Float? = null) =
+        mediaVoiceController.playOrToggleAudioMessage(message, startFraction)
 
-        val isRoundVideo = snap.mode == ComposerRecordMode.ROUND_VIDEO_NOTE
-        val nowMs = System.currentTimeMillis()
-        val msg = TelegramMessageItem(
-            id = "msg-rec-${UUID.randomUUID().toString().take(8)}",
-            conversationId = conversationId,
-            senderId = currentServerUserId?.toString() ?: actorId,
-            senderName = _state.value.activeAccount?.displayName ?: "我",
-            text = if (isRoundVideo) "⭕ 圆形视频消息 (${durationSec}s)" else "🎙 语音消息 (${durationSec}s)",
-            contentType = if (isRoundVideo) "videoNote" else "voice",
-            outgoing = true,
-            time = nowTimeLabel(nowMs),
-            timestampMs = nowMs,
-            deliveryState = "sent",
-            waveformBars = bars100,
-            durationSeconds = durationSec,
-            mediaBlobId = blobId,
-            mediaFileName = if (isRoundVideo) "$blobId.mp4" else "$blobId.m4a",
-            mediaMimeType = if (isRoundVideo) "video/mp4" else "audio/mp4",
-            mediaSizeBytes = recordedBytes?.size ?: 0,
-        )
-        appendMessageToChat(conversationId, msg, clearDraft = false)
-        _state.update { it.copy(recordingState = ActiveRecordingState(mode = snap.mode)) }
-    }
+    fun seekAudioPlayback(fraction: Float) = mediaVoiceController.seekAudioPlayback(fraction)
 
-    fun playOrToggleAudioMessage(message: TelegramMessageItem, startFraction: Float? = null) {
-        val currentAudio = _state.value.audioPlayback
-        if (currentAudio.active && currentAudio.messageId == message.id && startFraction == null) {
-            val nextPlaying = !currentAudio.isPlaying
-            runCatching {
-                if (nextPlaying) activeMediaPlayer?.start() else activeMediaPlayer?.pause()
-            }
-            _state.update { it.copy(audioPlayback = it.audioPlayback.copy(isPlaying = nextPlaying)) }
-            if (nextPlaying) launchAudioTicker() else audioProgressJob?.cancel()
-            return
-        }
+    fun cycleAudioSpeed() = mediaVoiceController.cycleAudioSpeed()
 
-        stopAudioPlayback()
-        val duration = message.durationSeconds.coerceAtLeast(1)
-        val initialFraction = (startFraction ?: 0f).coerceIn(0f, 0.99f)
-        val blobBytes = message.mediaBlobId?.let { cachedVoiceBlobs[it] }
-        if (blobBytes != null && blobBytes.isNotEmpty()) {
-            runCatching {
-                val dir = File(appContext.cacheDir, "fabushi-voice-playback").apply { mkdirs() }
-                val f = File(dir, "play-${message.id}.m4a").apply { writeBytes(blobBytes) }
-                activeMediaPlayer = MediaPlayer().apply {
-                    setDataSource(f.absolutePath)
-                    prepare()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        playbackParams = PlaybackParams().setSpeed(_state.value.audioPlayback.speedMultiplier)
-                    }
-                    seekTo((duration * 1000 * initialFraction).toInt())
-                    setOnCompletionListener { stopAudioPlayback() }
-                    start()
-                }
-            }
-        }
-        _state.update {
-            it.copy(
-                audioPlayback = FloatingAudioPlaybackState(
-                    active = true,
-                    messageId = message.id,
-                    conversationId = message.conversationId,
-                    title = if (message.contentType == "voice") "语音消息 · ${message.senderName}" else (message.mediaFileName ?: "音频播放"),
-                    subtitle = message.time,
-                    isPlaying = true,
-                    progressFraction = initialFraction,
-                    durationSeconds = duration,
-                    speedMultiplier = it.audioPlayback.speedMultiplier,
-                ),
-            )
-        }
-        launchAudioTicker()
-    }
-
-    fun seekAudioPlayback(fraction: Float) {
-        val bounded = fraction.coerceIn(0f, 0.99f)
-        runCatching {
-            activeMediaPlayer?.let { mp ->
-                if (mp.duration > 0) mp.seekTo((mp.duration * bounded).toInt())
-            }
-        }
-        _state.update { it.copy(audioPlayback = it.audioPlayback.copy(progressFraction = bounded)) }
-    }
-
-    fun cycleAudioSpeed() {
-        val speeds = listOf(1.0f, 1.5f, 2.0f, 0.5f)
-        val cur = _state.value.audioPlayback.speedMultiplier
-        val next = speeds[(speeds.indexOfFirst { kotlin.math.abs(it - cur) < 0.05f } + 1) % speeds.size]
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                activeMediaPlayer?.let { mp ->
-                    if (mp.isPlaying) mp.playbackParams = PlaybackParams().setSpeed(next)
-                }
-            }
-        }
-        _state.update { it.copy(audioPlayback = it.audioPlayback.copy(speedMultiplier = next)) }
-    }
-
-    fun stopAudioPlayback() {
-        audioProgressJob?.cancel()
-        runCatching { activeMediaPlayer?.stop() }
-        runCatching { activeMediaPlayer?.release() }
-        activeMediaPlayer = null
-        _state.update { it.copy(audioPlayback = FloatingAudioPlaybackState(speedMultiplier = it.audioPlayback.speedMultiplier)) }
-    }
-
-    private fun launchAudioTicker() {
-        audioProgressJob?.cancel()
-        audioProgressJob = viewModelScope.launch {
-            while (isActive && _state.value.audioPlayback.active && _state.value.audioPlayback.isPlaying) {
-                val cur = _state.value.audioPlayback
-                val mp = activeMediaPlayer
-                val nextFrac = if (mp != null && runCatching { mp.duration }.getOrDefault(0) > 0) {
-                    (mp.currentPosition.toFloat() / mp.duration.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    val step = (0.1f * cur.speedMultiplier) / cur.durationSeconds.coerceAtLeast(1).toFloat()
-                    cur.progressFraction + step
-                }
-                if (nextFrac >= 1f) {
-                    stopAudioPlayback()
-                    break
-                }
-                _state.update { it.copy(audioPlayback = it.audioPlayback.copy(progressFraction = nextFrac)) }
-                delay(100)
-            }
-        }
-    }
+    fun stopAudioPlayback() = mediaVoiceController.stopAudioPlayback()
 
     // ------------------------------------------------------------------------
     // VoIP Calls & VAD (Contract #19, K-F14: Honest Fail-Closed — Zero Fake Calls/VAD)
@@ -5076,6 +5360,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         approvalMode: String? = null,
         codingAgent: JSONObject? = null,
         openAfterCreate: Boolean = false,
+        avatarExpression: String? = null,
+        initialDraftPrompt: String? = null,
     ) {
         val cleanName = displayName.trim()
         if (cleanName.isBlank()) return
@@ -5083,6 +5369,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             postBanner("请先登录服务器账号后再创建 Fabushi 智能体")
             return
         }
+        val normalizedExpr = avatarExpression?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedStarterDraft = initialDraftPrompt?.trim()?.takeIf { it.isNotEmpty() }
         botsEpoch.incrementAndGet()
         chatsEpoch.incrementAndGet()
         val capturedGen = generationFence.currentGeneration
@@ -5093,6 +5381,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             username.trim().trimStart('@').takeIf { it.isNotBlank() }?.let { payload.put("username", it) }
             avatarShape?.let { payload.put("avatarShape", it) }
             avatarColor?.let { payload.put("avatarColor", it) }
+            normalizedExpr?.let { payload.put("avatarExpression", it) }
             preferredModel?.let { payload.put("preferredModel", it) }
             approvalMode?.let { payload.put("approvalMode", it) }
             codingAgent?.let { payload.put("codingAgent", it) }
@@ -5105,10 +5394,25 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val token = resp.optNonNullString("bot_token").ifBlank { resp.optNonNullString("token") }.ifBlank { null }
                 val botObj = resp.optJSONObject("bot") ?: resp
                 val parsedItem = parseFabushiBotDto(botObj, isFabushi = true)
+                val effectiveExpr = normalizedExpr ?: parsedItem?.avatarExpression
+                if (!effectiveExpr.isNullOrBlank()) {
+                    persistBotAvatarExpression(
+                        listOfNotNull(
+                            parsedItem?.botUserId?.takeIf { it > 0L }?.toString(),
+                            parsedItem?.agentId,
+                            parsedItem?.username,
+                            username.trim().trimStart('@'),
+                        ),
+                        effectiveExpr,
+                    )
+                }
                 val companionChatId = resp.optLong("companion_chat_id").takeIf { it > 0L }
                     ?: botObj.optLong("companion_chat_id").takeIf { it > 0L }
                     ?: parsedItem?.companionChatId
-                val botItem = parsedItem?.copy(companionChatId = companionChatId ?: parsedItem.companionChatId)
+                val botItem = parsedItem?.copy(
+                    companionChatId = companionChatId ?: parsedItem.companionChatId,
+                    avatarExpression = effectiveExpr ?: parsedItem.avatarExpression,
+                )
                 _state.update { cur ->
                     val nextBots = if (botItem != null) {
                         listOf(botItem) + cur.fabushiBots.filterNot { it.botUserId == botItem.botUserId }
@@ -5132,6 +5436,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                     botExecutionState = botItem.executionState,
                                     avatarShape = botItem.avatarShape,
                                     avatarColor = botItem.avatarColor,
+                                    avatarExpression = effectiveExpr ?: botItem.avatarExpression,
                                     peerUserId = botItem.botUserId,
                                     peerBio = botItem.description.ifBlank { null },
                                     lastMessageAtMs = nowMs,
@@ -5149,6 +5454,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 }
                 if (openAfterCreate && botItem != null) {
                     openBotChat(botItem)
+                    if (normalizedStarterDraft != null) {
+                        val targetCid = companionChatId?.toString() ?: _state.value.activeChatId
+                        if (!targetCid.isNullOrBlank()) {
+                            updateDraft(targetCid, normalizedStarterDraft)
+                        }
+                    }
                 }
             }.onFailure { err ->
                 if (isUnauthorizedError(err)) {
@@ -5158,6 +5469,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    private fun botAvatarExpressionPrefKey(botKey: String): String =
+        "bot_avatar_expr_${botKey.trim().lowercase(java.util.Locale.ROOT)}"
+
+    internal fun persistBotAvatarExpression(botKeys: List<String>, expression: String?) {
+        val clean = expression?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val editor = prefs.edit()
+        botKeys.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { key ->
+            editor.putString(botAvatarExpressionPrefKey(key), clean)
+        }
+        editor.apply()
+    }
+
+    internal fun loadPersistedBotAvatarExpression(vararg botKeys: String?): String? {
+        for (raw in botKeys) {
+            val key = raw?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val saved = prefs.getString(botAvatarExpressionPrefKey(key), null)?.trim()
+            if (!saved.isNullOrEmpty()) return saved
+        }
+        return null
     }
 
     fun patchFabushiBot(
@@ -5171,11 +5503,13 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         codingAgent: JSONObject? = null,
         thinkingLevel: String? = null,
         toolsetPreset: String? = null,
+        avatarExpression: String? = null,
     ) {
         if (!_state.value.isAuthenticated || botId.isBlank()) {
             postBanner("需要登录服务器账号才能更新智能体配置")
             return
         }
+        val normalizedExpr = avatarExpression?.trim()?.takeIf { it.isNotEmpty() }
         botsEpoch.incrementAndGet()
         chatsEpoch.incrementAndGet()
         val capturedGen = generationFence.currentGeneration
@@ -5190,13 +5524,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             codingAgent?.let { payload.put("codingAgent", it) }
             thinkingLevel?.let { payload.put("thinkingLevel", it) }
             toolsetPreset?.let { payload.put("toolsetPreset", it) }
+            normalizedExpr?.let { payload.put("avatarExpression", it) }
             val result = withContext(Dispatchers.IO) {
                 hostRequestResult("telegram.server.patchFabushiBot", payload)
             }
             if (!generationFence.isCurrent(capturedGen)) return@launch
             result.onSuccess { resp ->
                 val botObj = resp.optJSONObject("bot") ?: resp
-                val updated = parseFabushiBotDto(botObj, isFabushi = true)
+                val parsedUpdated = parseFabushiBotDto(botObj, isFabushi = true)
+                val effectiveExpr = normalizedExpr ?: parsedUpdated?.avatarExpression
+                if (effectiveExpr != null) {
+                    persistBotAvatarExpression(
+                        listOfNotNull(
+                            botId,
+                            parsedUpdated?.botUserId?.takeIf { it > 0L }?.toString(),
+                            parsedUpdated?.agentId,
+                            parsedUpdated?.username,
+                        ),
+                        effectiveExpr,
+                    )
+                }
+                val updated = parsedUpdated?.copy(avatarExpression = effectiveExpr ?: parsedUpdated.avatarExpression)
                 _state.update { cur ->
                     val nextBots = if (updated != null) {
                         val matchesBot: (FabushiBotItem) -> Boolean = {
@@ -5205,6 +5553,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         val exists = cur.fabushiBots.any(matchesBot)
                         if (exists) cur.fabushiBots.map { if (matchesBot(it)) updated else it }
                         else listOf(updated) + cur.fabushiBots
+                    } else if (effectiveExpr != null) {
+                        cur.fabushiBots.map { b ->
+                            val matchesId = b.botUserId.toString() == botId || b.agentId == botId || matchesBotUsername(b.username, botId)
+                            if (matchesId) b.copy(avatarExpression = effectiveExpr) else b
+                        }
                     } else cur.fabushiBots
                     val nextChats = if (updated != null) {
                         cur.chats.map { ch ->
@@ -5216,8 +5569,14 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                     title = updated.displayName.ifBlank { ch.title },
                                     avatarShape = updated.avatarShape.ifBlank { ch.avatarShape },
                                     avatarColor = updated.avatarColor.ifBlank { ch.avatarColor },
+                                    avatarExpression = updated.avatarExpression?.takeIf { it.isNotBlank() } ?: ch.avatarExpression,
                                 )
                             } else ch
+                        }
+                    } else if (effectiveExpr != null) {
+                        cur.chats.map { ch ->
+                            val matchesChat = ch.peerUserId?.toString() == botId || matchesBotUsername(ch.username, botId)
+                            if (matchesChat) ch.copy(avatarExpression = effectiveExpr) else ch
                         }
                     } else cur.chats
                     cur.copy(
@@ -5690,8 +6049,15 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     val items = cur.hermesStudio.approvals.map {
                         if (it.id == approvalId) it.copy(status = decision) else it
                     }
-                    cur.copy(hermesStudio = cur.hermesStudio.copy(approvals = items))
+                    val routineApprovals = cur.routinesTasks.approvals.map {
+                        if (it.id == approvalId) it.copy(status = decision) else it
+                    }
+                    cur.copy(
+                        hermesStudio = cur.hermesStudio.copy(approvals = items),
+                        routinesTasks = cur.routinesTasks.copy(approvals = routineApprovals),
+                    )
                 }
+                billingCommunityController.refreshOrcaInbox()
             }.onFailure { err ->
                 postBanner("审批决策失败：${err.message}")
             }
@@ -5752,6 +6118,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         defaultModel = presetMeta.flagshipModel,
                         apiKey = cleanKey,
                     )
+                    refreshMikaSnapshot()
                 }
                 _state.update { cur ->
                     val nextMagpie = if (providersResp != null) {
@@ -5762,10 +6129,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             presets = cur.magpieGateway.presets.map { if (it.id == presetId) it.copy(configured = true, healthy = true) else it },
                         )
                     }
-                    cur.copy(
+                    val nextCur = cur.copy(
                         magpieGateway = nextMagpie,
                         toastBanner = "已保存 $presetId 密钥并同步至本机安全存储",
                     )
+                    nextCur.copy(availableModels = computeAvailableModels(nextCur))
                 }
             }.onFailure { err ->
                 postBanner("保存 $presetId 密钥失败：${err.message ?: "未知错误"}")
@@ -6126,6 +6494,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun emergencyHumanTakeover(nodeId: String) {
         computersEpoch.incrementAndGet()
         mikaBridge?.stopActiveTask()
+        clearMikaUnifiedTask(null)
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 hostRequestResult("computer.leaseTakeover", JSONObject().put("nodeId", nodeId))
@@ -6659,14 +7028,27 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { res ->
                 val reqId = res.optNonNullString("requestId")
                 val code = res.optNonNullString("verificationCode")
+                val localOnly = res.optBoolean("localOnly", true) || !res.optBoolean("remoteSynced", false)
+                val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+                val honestStatus = if (localOnly) {
+                    if (isZh) "仅本地 SQLite 暂存 · 服务端跨设备同步暂未启用 (local_sqlite_only)"
+                    else "Local SQLite only · remote sync unavailable (local_sqlite_only)"
+                } else {
+                    res.optNonNullString("status", "pending")
+                }
                 _state.update { cur ->
                     cur.copy(
                         userVault = cur.userVault.copy(
                             activeSyncRequestId = reqId,
                             activeSyncVerificationCode = code,
-                            activeSyncStatus = "pending · 等待受信任桌面端批准",
+                            activeSyncStatus = honestStatus,
                         ),
-                        toastBanner = "已生成 X25519 设备信任环核验码：$code",
+                        toastBanner = if (localOnly) {
+                            if (isZh) "已生成本地设备核验码：$code（仅本地存储，未同步至远端服务器）"
+                            else "Generated local verification code: $code (local SQLite only)"
+                        } else {
+                            "已生成 X25519 设备信任环核验码：$code"
+                        },
                     )
                 }
             }.onFailure { err ->
@@ -7150,25 +7532,37 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun enterOfflineLocalMode() {
         alipayAutoPollJob?.cancel()
         prefs.edit().putBoolean("offline_local_mode", true).apply()
-        _state.update {
-            it.copy(
-                offlineLocalMode = true,
-                authError = null,
-                pendingTwoFactorChallengeToken = null,
-                pendingTwoFactorHint = null,
-                syncStatusLabel = "信息（本地）",
+        _state.update { cur ->
+            applyAutoWhatsNewIfEligible(
+                cur.copy(
+                    offlineLocalMode = true,
+                    authError = null,
+                    pendingTwoFactorChallengeToken = null,
+                    pendingTwoFactorHint = null,
+                    syncStatusLabel = "信息（本地）",
+                ),
             )
         }
     }
 
     fun signOutToAuthWizard() {
+        val prevAccountId = _state.value.activeAccountId
         generationFence.advance()
+        searchEpoch.incrementAndGet()
         alipayAutoPollJob?.cancel()
+        alipayAutoPollJob = null
         marketplaceOAuthPollJob?.cancel()
         marketplaceOAuthPollJob = null
+        typingTimeoutJobs.values.forEach { it.cancel() }
+        typingTimeoutJobs.clear()
         disconnectServerWebSocket()
         clearInFlightGuards()
+        agentResilienceController.onAccountReset()
+        mediaVoiceController.onAccountReset()
+        billingCommunityController.onAccountReset()
+        agentResilienceController.bumpEpochAsync()
         chatPtsMap.clear()
+        mikaRunStepTimestamps.clear()
         currentServerUserId = null
         prefs.edit().putBoolean("offline_local_mode", false).apply()
         // Snapshot old token for best-effort async server revocation BEFORE synchronous local SQLite clear (<1ms)
@@ -7176,6 +7570,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val oldEndpoint = oldSession?.optNonNullString("endpoint")?.ifBlank { null } ?: _state.value.serverEndpoint
         val oldToken = oldSession?.optNonNullString("token")?.ifBlank { null }
         val oldSessionId = oldSession?.optNullableString("sessionId")
+        agentResilienceController.clearAccountLocalCardsAndDraftsSync(prevAccountId)
         hostRequestResult("telegram.server.logout")
         if (oldToken != null) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -7399,10 +7794,36 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val updatedChats = cur.chats.map { c ->
                     if (c.id == chatId) c.copy(hasMoreHistory = hasMore) else c
                 }
+                val newTraces = buildMap<String, TurnTraceWaterfallModel> {
+                    putAll(cur.turnTracesByMessage)
+                    parsed.forEach { msg -> msg.turnTrace?.let { put(msg.id, it) } }
+                }
+                val newAskBlocks = buildMap<String, AskUiBlockModel> {
+                    putAll(cur.askUiBlocksByMessage)
+                    parsed.forEach { msg ->
+                        msg.askUiBlock?.let { blk ->
+                            val existingBlk = cur.askUiBlocksByMessage[msg.id]
+                            put(msg.id, if (existingBlk?.status == "submitted") existingBlk else blk)
+                        }
+                    }
+                }
+                val nextSearch = if (cur.activeChatId == chatId && cur.inChatSearchState.active && cur.inChatSearchState.query.isNotBlank()) {
+                    val mIds = agentResilienceController.computeInChatMatches(merged, cur.inChatSearchState.query)
+                    cur.inChatSearchState.copy(
+                        matchedMessageIds = mIds,
+                        activeMatchIndex = cur.inChatSearchState.activeMatchIndex.coerceIn(0, (mIds.size - 1).coerceAtLeast(0)),
+                    )
+                } else cur.inChatSearchState
                 cur.copy(
                     messagesByChat = cur.messagesByChat + (chatId to merged),
                     chats = updatedChats,
+                    turnTracesByMessage = newTraces,
+                    askUiBlocksByMessage = newAskBlocks,
+                    inChatSearchState = nextSearch,
                 )
+            }
+            parsed.lastOrNull { it.planCard != null }?.planCard?.let { plan ->
+                agentResilienceController.upsertChatPlan(chatId, plan)
             }
 
             if (markReadAfterLoad) {
@@ -7421,10 +7842,13 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     private fun connectServerWebSocket(endpoint: String, token: String, capturedGen: Long) {
         disconnectServerWebSocket(clearIntent = false)
-        wsEndpoint = endpoint
-        wsToken = token
-        wsShouldReconnect = true
-        wsReconnectAttempt = 0
+        synchronized(wsLifecycleLock) {
+            if (!generationFence.isCurrent(capturedGen)) return
+            wsEndpoint = endpoint
+            wsToken = token
+            wsShouldReconnect = true
+            wsReconnectAttempt = 0
+        }
         openWebSocketInternal(endpoint, token, capturedGen, isReconnect = false)
     }
 
@@ -7564,7 +7988,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     for (i in 0 until msgs.length()) {
                         val m = msgs.optJSONObject(i) ?: continue
                         val cid = m.optLong("chat_id").takeIf { it > 0L }
-                        if (cid != null) applyIncomingNewMessage(m, cid)
+                        if (cid != null) applyIncomingNewMessage(m, cid, capturedGen)
                     }
                 }
                 if (resp.optBoolean("snapshot_required", false)) {
@@ -7662,7 +8086,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         for (i in 0 until newMsgs.length()) {
                             val m = newMsgs.optJSONObject(i) ?: continue
                             val msgCid = m.optLong("chat_id").takeIf { it > 0L } ?: cid
-                            if (msgCid != null) applyIncomingNewMessage(m, msgCid)
+                            if (msgCid != null) applyIncomingNewMessage(m, msgCid, capturedGen)
                         }
                     }
                     val otherUpdates = payload.optJSONArray("other_updates")
@@ -7695,23 +8119,36 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         if (!generationFence.isCurrent(capturedGen)) return
         val type = event.optNonNullString("type")
         val data = event.optJSONObject("data") ?: JSONObject()
-        val chatIdNum = data.optLong("chat_id").takeIf { it > 0L } ?: fallbackChatId
+        val chatIdNum = data.optLong("chat_id").takeIf { it > 0L }
+            ?: data.optLong("chatId").takeIf { it > 0L }
+            ?: fallbackChatId
         val chatIdStr = chatIdNum?.toString()
 
         when (type) {
             "NewMessage" -> {
-                val cid = data.optLong("chat_id").takeIf { it > 0L } ?: fallbackChatId ?: return
-                applyIncomingNewMessage(data, cid)
+                val cid = data.optLong("chat_id").takeIf { it > 0L }
+                    ?: data.optLong("chatId").takeIf { it > 0L }
+                    ?: fallbackChatId
+                    ?: return
+                val msgPayload = data.optJSONObject("message") ?: data
+                applyIncomingNewMessage(msgPayload, cid, capturedGen)
             }
             "EditMessage" -> {
-                val cid = (data.optLong("chat_id").takeIf { it > 0L } ?: fallbackChatId)?.toString() ?: return
+                val cid = (data.optLong("chat_id").takeIf { it > 0L } ?: data.optLong("chatId").takeIf { it > 0L } ?: fallbackChatId)?.toString() ?: return
                 val msgId = data.optLong("id").takeIf { it > 0L }?.toString()
                     ?: data.optLong("message_id").takeIf { it > 0L }?.toString()
                     ?: return
                 chatMessagesEpochFor(cid).incrementAndGet()
                 val newText = extractMessageText(data)
                 val (plain, ents) = TelegramEntitiesEngine.parseMarkdownAndAutoEntities(newText)
-                updateMessageInChat(cid, msgId) { it.copy(text = plain, entities = ents, edited = true) }
+                updateMessageInChat(cid, msgId) {
+                    it.copy(
+                        text = plain,
+                        rawMarkdownText = newText.takeIf { s -> s.isNotEmpty() },
+                        entities = ents,
+                        edited = true,
+                    )
+                }
             }
             "DeleteMessages" -> {
                 val cid = chatIdStr ?: return
@@ -7732,6 +8169,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     cur.copy(
                         messagesByChat = cur.messagesByChat + (cid to remaining),
                         chats = updatedChats,
+                        inChatSearchState = refreshInChatSearchForMessages(cur, cid, remaining),
                     )
                 }
             }
@@ -7938,6 +8376,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val botUserId = data.optLong("bot_user_id", 0L)
                 val execState = data.optNonNullString("state", "").trim().lowercase()
                 val detail = data.optNullableString("detail")
+                val turnKind = data.optNullableString("turn_kind")
+                    ?: data.optNullableString("active_turn_kind")
+                    ?: data.optNullableString("turnKind")
+                    ?: if (execState == "routine_running") "routine-run" else ""
                 botsEpoch.incrementAndGet()
                 val uiLang = _state.value.uiLanguage
                 val subtitle = formatBotActivitySubtitle(execState, detail, uiLang)
@@ -7954,6 +8396,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                 typingLabel = subtitle,
                                 botExecutionState = execState,
                                 botActivityDetail = detail,
+                                activeTurnKind = if (execState.isEmpty() || execState == "idle") "" else turnKind.ifBlank { c.activeTurnKind },
                             )
                         } else c
                     }
@@ -7964,6 +8407,48 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     if (execState.isEmpty() || execState == "idle") {
                         drainNextQueuedMessageIfIdle(cid)
                     }
+                }
+            }
+            "ChatPlanUpdated", "ChatPlan", "PlanUpdated" -> {
+                val cid = chatIdStr
+                    ?: data.optLong("chat_id", 0L).takeIf { it > 0L }?.toString()
+                    ?: data.optLong("chatId", 0L).takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("chat_id")
+                    ?: data.optNullableString("chatId")
+                    ?: return
+                val planObj = data.optJSONObject("chat_plan")
+                    ?: data.optJSONObject("chatPlan")
+                    ?: data.optJSONObject("plan")
+                    ?: data
+                AgentPayloadParsers.parseChatPlanJson(planObj, cid)?.let { plan ->
+                    agentResilienceController.upsertChatPlan(cid, plan)
+                }
+            }
+            "TurnTraceUpdated", "TurnTrace" -> {
+                val msgId = data.optLong("message_id", 0L).takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("message_id")
+                    ?: data.optNullableString("messageId")
+                    ?: return
+                val traceObj = data.optJSONObject("turn_trace")
+                    ?: data.optJSONObject("turnTrace")
+                    ?: data.optJSONObject("trace")
+                    ?: data
+                AgentPayloadParsers.parseTurnTraceJson(traceObj, msgId)?.let { trace ->
+                    agentResilienceController.recordTurnTrace(msgId, trace)
+                }
+            }
+            "AskUiBlock", "AskUiRequested" -> {
+                val msgId = data.optLong("message_id", 0L).takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("message_id")
+                    ?: data.optNullableString("messageId")
+                    ?: return
+                val askObj = data.optJSONObject("ask_ui")
+                    ?: data.optJSONObject("askUi")
+                    ?: data.optJSONObject("askUiBlock")
+                    ?: data.optJSONObject("ui_block")
+                    ?: data
+                AgentPayloadParsers.parseAskUiBlockJson(askObj)?.let { block ->
+                    agentResilienceController.recordAskUiBlock(msgId, block)
                 }
             }
             "MiniAppControlStatus" -> {
@@ -7994,7 +8479,28 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     ?: data.optNullableString("agent_name")
                 val queuedCount = data.optInt("queued_count", data.optInt("queue_len", 0)).coerceAtLeast(0)
                 val loopHops = data.optInt("loop_hops", data.optInt("hop", 0)).coerceAtLeast(0)
-                val maxHops = data.optInt("max_hops", 6).coerceAtLeast(1)
+                val maxHops = data.optInt("max_hops", CHANNEL_ASSIGNMENT_LIMIT).coerceAtLeast(1)
+                val loopHalted = data.optBoolean("loop_halted", loopHops >= maxHops)
+                val awaitingArr = data.optJSONArray("awaiting_replies")
+                val awaitingParsed = if (awaitingArr != null) {
+                    buildList<AwaitingBotReplyItem> {
+                        for (i in 0 until awaitingArr.length()) {
+                            val o = awaitingArr.optJSONObject(i) ?: continue
+                            val bid = o.optNullableString("bot_id") ?: o.optNullableString("id") ?: "bot-$i"
+                            val name = o.optNullableString("bot_name") ?: o.optNullableString("name") ?: bid
+                            add(
+                                AwaitingBotReplyItem(
+                                    botId = bid,
+                                    botName = name,
+                                    avatarShape = o.optNullableString("avatar_shape"),
+                                    avatarColor = o.optNullableString("avatar_color"),
+                                    status = AwaitingBotReplyStatus.fromWire(o.optNullableString("status")),
+                                    detail = o.optNullableString("detail").orEmpty(),
+                                ),
+                            )
+                        }
+                    }
+                } else null
                 _state.update { cur ->
                     val prev = cur.multiBotFloorByChat[cid] ?: MultiBotFloorState(chatId = cid)
                     val next = prev.copy(
@@ -8003,6 +8509,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         loopHops = loopHops,
                         maxHops = maxHops,
                         updatedAtMs = System.currentTimeMillis(),
+                        awaitingReplies = awaitingParsed ?: prev.awaitingReplies,
+                        loopHalted = loopHalted,
                     )
                     cur.copy(multiBotFloorByChat = cur.multiBotFloorByChat + (cid to next))
                 }
@@ -8012,7 +8520,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val fromAgent = data.optNullableString("from_agent") ?: data.optNullableString("from")
                 val toAgent = data.optNullableString("to_agent") ?: data.optNullableString("to")
                 val hop = data.optInt("hop", 1).coerceAtLeast(0)
-                val maxHops = data.optInt("max_hops", 6).coerceAtLeast(1)
+                val maxHops = data.optInt("max_hops", CHANNEL_ASSIGNMENT_LIMIT).coerceAtLeast(1)
+                val loopHalted = data.optBoolean("loop_halted", hop >= maxHops)
                 _state.update { cur ->
                     val prev = cur.multiBotFloorByChat[cid] ?: MultiBotFloorState(chatId = cid)
                     val next = prev.copy(
@@ -8022,6 +8531,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         loopHops = hop,
                         maxHops = maxHops,
                         updatedAtMs = System.currentTimeMillis(),
+                        loopHalted = loopHalted,
                     )
                     cur.copy(multiBotFloorByChat = cur.multiBotFloorByChat + (cid to next))
                 }
@@ -8031,22 +8541,38 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    internal fun applyIncomingNewMessage(msgJson: JSONObject, chatIdNum: Long) {
+    internal fun applyIncomingNewMessage(msgJson: JSONObject, chatIdNum: Long, capturedGen: Long? = null) {
+        if (capturedGen != null && !generationFence.isCurrent(capturedGen)) return
         val chatIdStr = chatIdNum.toString()
         val myUid = currentServerUserId
         val chatSnapshot = _state.value.chats.firstOrNull { it.id == chatIdStr }
         val parsed = parseServerMessageJson(msgJson, chatIdStr, myUid, chatSnapshot?.readOutboxMaxId ?: 0L) ?: return
         chatMessagesEpochFor(chatIdStr).incrementAndGet()
-        chatsEpoch.incrementAndGet()
+        val nextChatsEpoch = chatsEpoch.incrementAndGet()
 
+        var chatWasMissing = false
+        var applied = false
         _state.update { cur ->
+            if (capturedGen != null && !generationFence.isCurrent(capturedGen)) return@update cur
+            applied = true
             val existing = cur.messagesByChat[chatIdStr].orEmpty()
             val matchingExisting = existing.firstOrNull {
                 it.id == parsed.id || (parsed.clientNonce != null && it.clientNonce == parsed.clientNonce)
             }
-            val mergedParsed = if (matchingExisting?.deliveryState == "read") {
-                parsed.copy(deliveryState = "read")
-            } else parsed
+            val preservedRawMarkdown = if (
+                matchingExisting != null &&
+                !matchingExisting.rawMarkdownText.isNullOrBlank() &&
+                matchingExisting.text == parsed.text &&
+                parsed.rawMarkdownText == parsed.text
+            ) {
+                matchingExisting.rawMarkdownText
+            } else {
+                parsed.rawMarkdownText
+            }
+            val mergedParsed = parsed.copy(
+                deliveryState = if (matchingExisting?.deliveryState == "read") "read" else parsed.deliveryState,
+                rawMarkdownText = preservedRawMarkdown,
+            )
             val deduped = existing.filterNot {
                 it.id == mergedParsed.id || (mergedParsed.clientNonce != null && it.clientNonce == mergedParsed.clientNonce)
             } + mergedParsed
@@ -8064,22 +8590,101 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             }.lineSequence().firstOrNull().orEmpty().take(72)
 
             val isActiveChat = cur.activeChatId == chatIdStr && cur.subScreen == TelegramSubScreen.CHAT
-            val updatedChats = cur.chats.map { c ->
-                if (c.id == chatIdStr) {
-                    c.copy(
-                        preview = previewText,
-                        time = parsed.time,
-                        lastMessageAtMs = maxOf(c.lastMessageAtMs, parsed.timestampMs),
-                        lastMessageOutgoing = parsed.outgoing,
-                        lastDeliveryState = parsed.deliveryState,
-                        unreadCount = if (!parsed.outgoing && !isActiveChat) c.unreadCount + 1 else c.unreadCount,
-                    )
-                } else c
+            val missing = cur.chats.none { it.id == chatIdStr }
+            chatWasMissing = missing
+            val updatedChats = if (missing) {
+                val provisionalTitle = msgJson.optNullableString("chat_title")
+                    ?: msgJson.optNullableString("chatTitle")
+                    ?: parsed.senderName.takeIf { it.isNotBlank() && it != "对方" && it != "我" }
+                    ?: "会话 #$chatIdStr"
+                val provisionalChat = TelegramChatItem(
+                    id = chatIdStr,
+                    title = provisionalTitle,
+                    subtitle = "",
+                    preview = previewText,
+                    time = parsed.time,
+                    kind = resolveConversationKind(msgJson),
+                    isBot = msgJson.optBoolean("is_bot", false),
+                    unreadCount = if (!parsed.outgoing && !isActiveChat) 1 else 0,
+                    lastMessageAtMs = parsed.timestampMs,
+                    lastMessageOutgoing = parsed.outgoing,
+                    lastDeliveryState = parsed.deliveryState,
+                    peerUserId = parsed.senderId.toLongOrNull()?.takeIf { !parsed.outgoing },
+                )
+                listOf(provisionalChat) + cur.chats
+            } else {
+                cur.chats.map { c ->
+                    if (c.id == chatIdStr) {
+                        c.copy(
+                            preview = previewText,
+                            time = parsed.time,
+                            lastMessageAtMs = maxOf(c.lastMessageAtMs, parsed.timestampMs),
+                            lastMessageOutgoing = parsed.outgoing,
+                            lastDeliveryState = parsed.deliveryState,
+                            unreadCount = if (!parsed.outgoing && !isActiveChat) c.unreadCount + 1 else c.unreadCount,
+                        )
+                    } else c
+                }
             }
+            val nextTraces = parsed.turnTrace?.let { cur.turnTracesByMessage + (parsed.id to it) } ?: cur.turnTracesByMessage
+            val nextAsks = parsed.askUiBlock?.let { cur.askUiBlocksByMessage + (parsed.id to it) } ?: cur.askUiBlocksByMessage
+            val nextSearch = refreshInChatSearchForMessages(cur, chatIdStr, sortedMsgs)
+
             cur.copy(
                 messagesByChat = cur.messagesByChat + (chatIdStr to sortedMsgs),
                 chats = sortTelegramChats(updatedChats),
+                turnTracesByMessage = nextTraces,
+                askUiBlocksByMessage = nextAsks,
+                inChatSearchState = nextSearch,
             )
+        }
+        if (!applied) return
+        parsed.planCard?.let { plan ->
+            agentResilienceController.upsertChatPlan(chatIdStr, plan)
+        }
+        if (chatWasMissing && _state.value.isAuthenticated) {
+            val refreshGen = capturedGen ?: generationFence.currentGeneration
+            viewModelScope.launch {
+                val chatsResp = withContext(Dispatchers.IO) {
+                    hostRequestResult("telegram.server.listChats").getOrNull()
+                } ?: return@launch
+                if (!generationFence.isCurrent(refreshGen)) return@launch
+                val serverChats = parseServerChats(chatsResp)
+                if (serverChats.isEmpty()) return@launch
+                _state.update { cur ->
+                    if (!generationFence.isCurrent(refreshGen)) return@update cur
+                    if (chatsEpoch.get() == nextChatsEpoch) {
+                        val merged = mergeServerChats(cur.chats, serverChats).toMutableList()
+                        if (merged.none { it.id == chatIdStr }) {
+                            cur.chats.firstOrNull { it.id == chatIdStr }?.let { merged.add(0, it) }
+                        }
+                        cur.copy(chats = sortTelegramChats(merged))
+                    } else {
+                        val serverMeta = serverChats.firstOrNull { it.id == chatIdStr } ?: return@update cur
+                        val patchedChats = cur.chats.map { existing ->
+                            if (existing.id == chatIdStr) {
+                                val keepNewerWs = existing.lastMessageAtMs >= serverMeta.lastMessageAtMs
+                                existing.copy(
+                                    title = serverMeta.title.ifBlank { existing.title },
+                                    subtitle = serverMeta.subtitle.ifBlank { existing.subtitle },
+                                    username = serverMeta.username ?: existing.username,
+                                    kind = serverMeta.kind,
+                                    isBot = serverMeta.isBot,
+                                    avatarShape = serverMeta.avatarShape ?: existing.avatarShape,
+                                    avatarColor = serverMeta.avatarColor ?: existing.avatarColor,
+                                    avatarExpression = serverMeta.avatarExpression ?: existing.avatarExpression,
+                                    peerUserId = serverMeta.peerUserId ?: existing.peerUserId,
+                                    preview = if (keepNewerWs) existing.preview else serverMeta.preview,
+                                    time = if (keepNewerWs) existing.time else serverMeta.time,
+                                    lastMessageAtMs = maxOf(existing.lastMessageAtMs, serverMeta.lastMessageAtMs),
+                                    unreadCount = maxOf(existing.unreadCount, serverMeta.unreadCount),
+                                )
+                            } else existing
+                        }
+                        cur.copy(chats = sortTelegramChats(patchedChats))
+                    }
+                }
+            }
         }
     }
 
@@ -8203,6 +8808,14 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             draftText = draftText,
             pinnedMessageIds = if (pinnedMsgId != null) listOf(pinnedMsgId) else emptyList(),
             username = peerUsername?.let { "@${it.trimStart('@')}" },
+            avatarShape = c.optNullableString("avatar_shape") ?: c.optNullableString("avatarShape"),
+            avatarColor = c.optNullableString("avatar_color") ?: c.optNullableString("avatarColor"),
+            avatarExpression = c.optNullableString("avatar_expression")
+                ?: c.optNullableString("avatarExpression")
+                ?: loadPersistedBotAvatarExpression(
+                    c.optLong("peer_user_id").takeIf { it > 0L }?.toString(),
+                    peerUsername,
+                ),
         )
     }
 
@@ -8270,6 +8883,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 botActivityDetail = prev?.botActivityDetail ?: remote.botActivityDetail,
                 avatarShape = prev?.avatarShape ?: remote.avatarShape,
                 avatarColor = prev?.avatarColor ?: remote.avatarColor,
+                avatarExpression = prev?.avatarExpression ?: remote.avatarExpression,
                 hasMoreHistory = prev?.hasMoreHistory ?: remote.hasMoreHistory,
                 draftText = remote.draftText.ifEmpty { prev?.draftText.orEmpty() },
             )
@@ -8361,6 +8975,47 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val durationSec = m.optInt("duration_seconds", contentData?.optInt("duration", 0) ?: 0)
         val thumbUrl = m.optNullableString("thumbnail_data_url")
             ?: contentData?.optNullableString("thumbnail_data_url")
+        val waveformB64 = m.optNullableString("waveform_base64")
+            ?: m.optNullableString("waveform")
+            ?: contentData?.optNullableString("waveform_base64")
+            ?: contentData?.optNullableString("waveform")
+        val waveformArr = m.optJSONArray("waveform_bars") ?: contentData?.optJSONArray("waveform_bars")
+        val waveformBars = when {
+            !waveformB64.isNullOrBlank() -> TelegramWaveformCodec.decodeBase64(waveformB64)
+            waveformArr != null && waveformArr.length() > 0 -> buildList {
+                for (i in 0 until waveformArr.length()) {
+                    add(waveformArr.optInt(i, 0).coerceIn(0, TelegramWaveformCodec.MAX_BAR_VALUE))
+                }
+            }
+            else -> emptyList()
+        }
+        val toolCallsJson = m.optNullableString("tool_calls_json")
+            ?: m.optNullableString("toolCallsJson")
+            ?: m.optJSONArray("tool_calls")?.toString()
+            ?: contentData?.optNullableString("tool_calls_json")
+        val reasoning = m.optNullableString("reasoning")
+            ?: contentData?.optNullableString("reasoning")
+
+        val planObj = (if (!m.isNull("chat_plan")) m.optJSONObject("chat_plan") else null)
+            ?: (if (!m.isNull("chatPlan")) m.optJSONObject("chatPlan") else null)
+            ?: contentData?.let { cd -> if (!cd.isNull("chat_plan")) cd.optJSONObject("chat_plan") else null }
+            ?: contentData?.let { cd -> if (!cd.isNull("chatPlan")) cd.optJSONObject("chatPlan") else null }
+        val parsedPlanCard = AgentPayloadParsers.parseChatPlanJson(planObj, chatId)
+
+        val traceObj = (if (!m.isNull("turn_trace")) m.optJSONObject("turn_trace") else null)
+            ?: (if (!m.isNull("turnTrace")) m.optJSONObject("turnTrace") else null)
+            ?: contentData?.let { cd -> if (!cd.isNull("turn_trace")) cd.optJSONObject("turn_trace") else null }
+            ?: contentData?.let { cd -> if (!cd.isNull("turnTrace")) cd.optJSONObject("turnTrace") else null }
+        val parsedTurnTrace = AgentPayloadParsers.parseTurnTraceJson(traceObj, idStr, senderName)
+
+        val askUiObj = (if (!m.isNull("ask_ui")) m.optJSONObject("ask_ui") else null)
+            ?: (if (!m.isNull("askUi")) m.optJSONObject("askUi") else null)
+            ?: (if (!m.isNull("askUiBlock")) m.optJSONObject("askUiBlock") else null)
+            ?: (if (!m.isNull("ui_block")) m.optJSONObject("ui_block") else null)
+            ?: contentData?.let { cd -> if (!cd.isNull("ask_ui")) cd.optJSONObject("ask_ui") else null }
+            ?: contentData?.let { cd -> if (!cd.isNull("askUiBlock")) cd.optJSONObject("askUiBlock") else null }
+        val parsedAskUi = AgentPayloadParsers.parseAskUiBlockJson(askUiObj)
+
         val clientNonce = m.optNullableString("client_nonce")
         val isEdited = m.optBoolean("is_edited", false) ||
             m.optLong("edit_date", 0L) > 0L ||
@@ -8380,12 +9035,15 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         } else null
         val contactPhone = if (contentType == "contact") contentData?.optNullableString("phone") else null
 
+        val mediaGroupId = m.optMediaGroupId() ?: contentData?.optMediaGroupId() ?: contentObj?.optMediaGroupId()
+
         return TelegramMessageItem(
             id = idStr,
             conversationId = chatId,
             senderId = if (senderIdNum > 0L) senderIdNum.toString() else senderName,
             senderName = senderName,
             text = plain,
+            rawMarkdownText = rawText.takeIf { it.isNotEmpty() },
             entities = ents,
             contentType = contentType,
             outgoing = isOutgoing,
@@ -8401,6 +9059,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             inlineKeyboard = inlineKeyboard,
             poll = poll,
             pollId = pollId,
+            waveformBars = waveformBars,
             durationSeconds = durationSec,
             mediaFileName = mediaFileName,
             mediaBlobId = mediaBlobId,
@@ -8413,7 +9072,34 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             contactName = contactName,
             contactPhone = contactPhone,
             clientNonce = clientNonce,
+            planCard = parsedPlanCard,
+            turnTrace = parsedTurnTrace,
+            askUiBlock = parsedAskUi,
+            toolCallsJson = toolCallsJson,
+            reasoning = reasoning,
+            mediaGroupId = mediaGroupId,
         )
+    }
+
+    private fun JSONObject.optMediaGroupId(): String? {
+        for (key in listOf("media_group_id", "mediaGroupId", "grouped_id")) {
+            if (!has(key) || isNull(key)) continue
+            val raw = opt(key) ?: continue
+            when (raw) {
+                is Number -> {
+                    val num = raw.toLong()
+                    if (num > 0L) return num.toString()
+                }
+                is String -> {
+                    val s = raw.trim()
+                    if (s.isNotEmpty() && !s.equals("null", ignoreCase = true) && s != "0") {
+                        val asLong = s.toLongOrNull()
+                        if (asLong == null || asLong > 0L) return s
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun extractMessageText(m: JSONObject): String {
@@ -8702,9 +9388,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 totalTurns = ca.optInt("total_turns", 0),
             )
         }
+        val agentId = b.optNonNullString("agent_id", "")
+        val serverExpr = b.optNullableString("avatar_expression")
+            ?: b.optNullableString("avatarExpression")
+        val resolvedExpr = serverExpr ?: loadPersistedBotAvatarExpression(
+            botUserId.takeIf { it > 0L }?.toString(),
+            agentId,
+            username,
+        )
         return FabushiBotItem(
             botUserId = botUserId,
-            agentId = b.optNonNullString("agent_id", ""),
+            agentId = agentId,
             username = username,
             displayName = displayName,
             description = b.optNonNullString("description", ""),
@@ -8722,6 +9416,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             skillsCount = b.optInt("skills_count", 0),
             isFabushiBot = isFabushi,
             codingAgent = codingItem,
+            avatarExpression = resolvedExpr,
         )
     }
 
@@ -9141,7 +9836,29 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private fun decodeConfirmSegment(encoded: String): String =
         runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(encoded)
 
+    private fun refreshInChatSearchForMessages(
+        cur: TelegramUiState,
+        chatId: String,
+        messages: List<TelegramMessageItem>,
+    ): InChatSearchState {
+        if (cur.activeChatId != chatId || !cur.inChatSearchState.active || cur.inChatSearchState.query.isBlank()) {
+            return cur.inChatSearchState
+        }
+        val mIds = agentResilienceController.computeInChatMatches(messages, cur.inChatSearchState.query)
+        val prevActiveId = cur.inChatSearchState.activeMatchMessageId
+        val preservedIdx = prevActiveId?.let { id -> mIds.indexOf(id).takeIf { it >= 0 } }
+        val nextIdx = preservedIdx ?: cur.inChatSearchState.activeMatchIndex.coerceIn(0, (mIds.size - 1).coerceAtLeast(0))
+        return cur.inChatSearchState.copy(
+            matchedMessageIds = mIds,
+            activeMatchIndex = nextIdx,
+        )
+    }
+
     private fun appendMessageToChat(conversationId: String, message: TelegramMessageItem, clearDraft: Boolean) {
+        if (clearDraft) {
+            chatDraftEpochFor(conversationId).incrementAndGet()
+            agentResilienceController.persistLocalDraft(_state.value.activeAccountId, conversationId, "")
+        }
         _state.update { current ->
             val existing = current.messagesByChat[conversationId].orEmpty()
             val match = existing.firstOrNull {
@@ -9169,6 +9886,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 messagesByChat = current.messagesByChat + (conversationId to list),
                 chats = sortTelegramChats(updatedChats),
                 replyTarget = if (clearDraft) null else current.replyTarget,
+                inChatSearchState = refreshInChatSearchForMessages(current, conversationId, list),
             )
         }
     }
@@ -9182,7 +9900,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             val updated = current.messagesByChat[conversationId].orEmpty().map {
                 if (it.id == messageId) transform(it) else it
             }
-            current.copy(messagesByChat = current.messagesByChat + (conversationId to updated))
+            current.copy(
+                messagesByChat = current.messagesByChat + (conversationId to updated),
+                inChatSearchState = refreshInChatSearchForMessages(current, conversationId, updated),
+            )
         }
     }
 
@@ -9254,12 +9975,57 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun openInChatBrowser(url: String, title: String = "") {
+    fun openInChatBrowser(
+        url: String,
+        title: String = "",
+        takeoverMode: Boolean = false,
+        takeoverChatId: String? = null,
+        takeoverCardId: String? = null,
+        takeoverInstruction: String = "",
+        isOAuthFlow: Boolean = false,
+    ) {
         val clean = url.trim()
         if (!isSafeInChatBrowserUrl(clean)) {
             postBanner(if (isEnglishLanguage(_state.value.uiLanguage)) "Blocked unsupported URL scheme" else "已拦截不安全的链接协议")
             return
         }
+        val cur = _state.value
+        var resolvedTakeover = takeoverMode
+        var resolvedChatId = takeoverChatId
+        var resolvedCardId = takeoverCardId
+        var resolvedInstruction = takeoverInstruction
+        if (!resolvedTakeover) {
+            val activeCidStr = cur.activeChatId
+            val activeNumeric = activeCidStr?.toLongOrNull()
+            val matchingCard = activeNumeric?.let { cid ->
+                cur.localCardsByChat[cid].orEmpty().lastOrNull { card ->
+                    val normKind = card.cardKind.trim().lowercase(java.util.Locale.ROOT)
+                    !card.terminal &&
+                        normKind in setOf("browserlivepreview", "clickcaptcha", "qrlogin") &&
+                        runCatching {
+                            val obj = JSONObject(card.payloadJson)
+                            val cardUrl = (obj.optNullableString("url")
+                                ?: obj.optNullableString("previewUrl")
+                                ?: obj.optNullableString("targetUrl")
+                                ?: obj.optNullableString("reauthUrl"))?.trim()
+                            cardUrl == clean || (cardUrl.isNullOrBlank() && normKind == "browserlivepreview")
+                        }.getOrDefault(false)
+                }
+            }
+            if (matchingCard != null) {
+                resolvedTakeover = true
+                resolvedChatId = activeCidStr
+                resolvedCardId = matchingCard.cardId
+                val obj = runCatching { JSONObject(matchingCard.payloadJson) }.getOrNull()
+                if (resolvedInstruction.isBlank()) {
+                    resolvedInstruction = obj?.optNullableString("instruction")
+                        ?: obj?.optNullableString("summary")
+                        ?: obj?.optNullableString("reason")
+                        ?: ""
+                }
+            }
+        }
+        val detectedOAuth = isOAuthFlow || isOAuthBrowserUrl(clean)
         _state.update {
             it.copy(
                 inChatBrowser = InChatBrowserState(
@@ -9267,19 +10033,117 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     url = clean,
                     title = title.ifBlank { clean },
                     isLoading = true,
+                    takeoverMode = resolvedTakeover,
+                    takeoverChatId = resolvedChatId,
+                    takeoverCardId = resolvedCardId,
+                    takeoverInstruction = resolvedInstruction,
+                    isOAuthFlow = detectedOAuth,
                 ),
             )
         }
     }
 
+    fun resumeBrowserTakeover(chatId: String? = null, cardId: String? = null) {
+        val explicitChatId = chatId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitCardId = cardId?.trim()?.takeIf { it.isNotEmpty() }
+        val snapBrowser = _state.value.inChatBrowser
+        if (!snapBrowser.takeoverMode && explicitChatId == null && explicitCardId == null) {
+            return
+        }
+
+        var shouldDispatchResume = false
+        var resolvedChatId: String? = null
+        var resolvedCardId: String? = null
+        var numericCid: Long? = null
+
+        _state.update { cur ->
+            shouldDispatchResume = false
+            val b = cur.inChatBrowser
+            if (!b.takeoverMode && explicitChatId == null && explicitCardId == null) {
+                return@update cur
+            }
+            val cidStr = explicitChatId
+                ?: b.takeoverChatId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: cur.activeChatId
+            val cidNum = cidStr?.toLongOrNull()
+            val targetCardId = explicitCardId
+                ?: b.takeoverCardId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: cidNum?.let { cid ->
+                    cur.localCardsByChat[cid].orEmpty()
+                        .lastOrNull {
+                            !it.terminal &&
+                                it.cardKind.trim().lowercase(java.util.Locale.ROOT) in setOf("browserlivepreview", "clickcaptcha", "qrlogin")
+                        }
+                        ?.cardId
+                }
+            val targetCard = if (cidNum != null && !targetCardId.isNullOrBlank()) {
+                cur.localCardsByChat[cidNum].orEmpty().firstOrNull { it.cardId == targetCardId }
+            } else {
+                null
+            }
+            if (targetCard?.terminal == true) {
+                return@update cur.copy(inChatBrowser = InChatBrowserState())
+            }
+            shouldDispatchResume = true
+            resolvedChatId = cidStr
+            resolvedCardId = targetCardId
+            numericCid = cidNum
+            val nextCardsByChat = if (cidNum != null && !targetCardId.isNullOrBlank()) {
+                val updated = cur.localCardsByChat[cidNum].orEmpty().map { c ->
+                    if (c.cardId == targetCardId) c.copy(status = "completed", terminal = true) else c
+                }
+                cur.localCardsByChat + (cidNum to updated)
+            } else {
+                cur.localCardsByChat
+            }
+            cur.copy(
+                inChatBrowser = InChatBrowserState(),
+                localCardsByChat = nextCardsByChat,
+            )
+        }
+
+        if (!shouldDispatchResume) return
+
+        val finalNumericCid = numericCid
+        val finalCardId = resolvedCardId
+        if (finalNumericCid != null && !finalCardId.isNullOrBlank()) {
+            updateLocalCardStatus(
+                chatId = finalNumericCid,
+                cardId = finalCardId,
+                status = "completed",
+            )
+        }
+
+        val finalChatId = resolvedChatId
+        val matchingTask = finalChatId?.let { cid ->
+            _state.value.backgroundTasks.firstOrNull { it.chatId == cid && it.status.isActive }
+        }
+        val isEn = isEnglishLanguage(_state.value.uiLanguage)
+        if (matchingTask != null) {
+            wakeBackgroundTask(matchingTask.id)
+        } else if (!finalChatId.isNullOrBlank()) {
+            val resumeMsg = if (isEn) {
+                "I've completed the browser step — please continue."
+            } else {
+                "已完成浏览器接管操作，请继续执行。"
+            }
+            enqueueOrSendMessage(finalChatId, resumeMsg)
+        }
+
+        billingCommunityController.refreshOrcaInbox()
+        postBanner(if (isEn) "Takeover completed — bot resumed" else "已完成接管并通知智能体继续执行")
+    }
+
     fun updateInChatBrowserState(url: String? = null, title: String? = null, isLoading: Boolean? = null) {
         _state.update { cur ->
             val b = cur.inChatBrowser
+            val nextUrl = url?.takeIf { isSafeInChatBrowserUrl(it) } ?: b.url
             cur.copy(
                 inChatBrowser = b.copy(
-                    url = url?.takeIf { isSafeInChatBrowserUrl(it) } ?: b.url,
+                    url = nextUrl,
                     title = title?.ifBlank { b.title } ?: b.title,
                     isLoading = isLoading ?: b.isLoading,
+                    isOAuthFlow = b.isOAuthFlow || isOAuthBrowserUrl(nextUrl),
                 ),
             )
         }
@@ -9572,7 +10436,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (openInBrowser && isSafeInChatBrowserUrl(authUrl)) {
-                    openInChatBrowser(authUrl, app.name)
+                    openInChatBrowser(authUrl, app.name, isOAuthFlow = true)
                 }
                 pollMarketplaceOAuth(attemptId, capturedGen)
             }.onFailure { err ->
@@ -9775,6 +10639,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+            billingCommunityController.refreshOrcaInbox()
         }
     }
 
@@ -9784,6 +10649,19 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val cleanSched = schedule.trim().ifBlank { "0 9 * * *" }
         if (cleanName.isEmpty() || cleanPrompt.isEmpty()) {
             postBanner("请填写定时任务名称与执行提示词")
+            return
+        }
+        val scheduleCheck = validateRoutineCronInterval(cleanSched)
+        if (scheduleCheck.isFailure) {
+            val isEn = isEnglishLanguage(_state.value.uiLanguage)
+            val reason = scheduleCheck.exceptionOrNull()?.message.orEmpty()
+            postBanner(
+                if (isEn) {
+                    reason.ifBlank { "Routine interval must be at least $ROUTINE_MIN_INTERVAL_MINUTES minutes" }
+                } else {
+                    "定时任务周期不合法（最小间隔 $ROUTINE_MIN_INTERVAL_MINUTES 分钟）：${reason.ifBlank { cleanSched }}"
+                },
+            )
             return
         }
         val capturedGen = generationFence.currentGeneration
@@ -9908,6 +10786,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun decideServerApproval(id: String, approved: Boolean) {
         val capturedGen = generationFence.currentGeneration
         routinesEpoch.incrementAndGet()
+        val hadHermesStudioMatch = _state.value.hermesStudio.approvals.any { it.id == id }
+        val hadRoutineMatch = _state.value.routinesTasks.approvals.any { it.id == id }
         val nextStatus = if (approved) "approved" else "denied"
         _state.update { cur ->
             cur.copy(
@@ -9916,20 +10796,45 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         if (it.id == id) it.copy(status = nextStatus) else it
                     },
                 ),
+                hermesStudio = cur.hermesStudio.copy(
+                    approvals = cur.hermesStudio.approvals.map {
+                        if (it.id == id) it.copy(status = nextStatus) else it
+                    },
+                ),
             )
         }
+        billingCommunityController.refreshOrcaInbox()
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                hostRequestResult(
-                    "telegram.server.hermesApprovalDecide",
-                    JSONObject()
-                        .put("id", id)
-                        .put("approved", approved)
-                        .put("decision", if (approved) "approve" else "deny"),
-                )
+            val hermesResult = if (hadHermesStudioMatch) {
+                withContext(Dispatchers.IO) {
+                    hostRequestResult(
+                        "hermes.approvalsDecide",
+                        JSONObject().put("approvalId", id).put("decision", nextStatus),
+                    )
+                }
+            } else {
+                null
+            }
+            val serverResult = if (hadRoutineMatch || !hadHermesStudioMatch) {
+                withContext(Dispatchers.IO) {
+                    hostRequestResult(
+                        "telegram.server.hermesApprovalDecide",
+                        JSONObject()
+                            .put("id", id)
+                            .put("approved", approved)
+                            .put("decision", if (approved) "approve" else "deny"),
+                    )
+                }
+            } else {
+                null
             }
             if (!generationFence.isCurrent(capturedGen)) return@launch
-            result.onSuccess {
+            val authoritative = if (hadHermesStudioMatch && !hadRoutineMatch) {
+                hermesResult ?: Result.success(JSONObject())
+            } else {
+                serverResult ?: hermesResult ?: Result.success(JSONObject())
+            }
+            authoritative.onSuccess {
                 postBanner(if (approved) "已批准高风险执行请求" else "已拒绝高风险执行请求")
             }.onFailure { err ->
                 if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
@@ -9996,6 +10901,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         toastBanner = if (approved) "已批准后台任务继续执行" else "已中止后台任务",
                     )
                 }
+                billingCommunityController.refreshOrcaInbox()
             }.onFailure { err ->
                 if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
                 else postBanner("审批后台任务失败：${err.message ?: "网络异常"}")
@@ -10040,91 +10946,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(activeContextSheetChatId = null) }
     }
 
-    fun compactChatContext(chatId: String, reason: ContextCompactionReason = ContextCompactionReason.MANUAL) {
-        val before = resolveContextUsageForChat(chatId)
-        if (before.compacting) return
-        val compactionId = "cmp-${UUID.randomUUID().toString().take(8)}"
-        val startedMs = System.currentTimeMillis()
-        val runningState = before.copy(
-            compacting = true,
-            compactionId = compactionId,
-            compactionStartedAtMs = startedMs,
-            compactionFinishedAtMs = null,
-            compactionStatus = ContextCompactionStatus.RUNNING,
-            compactionReason = reason,
-            manualError = null,
-        )
-        _state.update { cur ->
-            cur.copy(
-                contextUsageByChat = cur.contextUsageByChat + (chatId to runningState),
-                activeContextSheetChatId = null,
-            )
-        }
-        viewModelScope.launch {
-            // Send `/compact` to server bot when authenticated, then finalize deterministic marker & token drop
-            val numericChatId = chatId.toLongOrNull()
-            if (_state.value.isAuthenticated && numericChatId != null) {
-                withContext(Dispatchers.IO) {
-                    hostRequestResult(
-                        "telegram.server.sendMessage",
-                        JSONObject()
-                            .put("chatId", numericChatId)
-                            .put("text", "/compact")
-                            .put("silent", true),
-                    )
-                }
-            }
-            delay(450L)
-            val finishedMs = System.currentTimeMillis()
-            val targetAfterTokens = (before.usedTokens * 0.24).toLong().coerceAtLeast(850L).coerceAtMost(before.usedTokens)
-            val marker = ContextCompactionMarkerModel(
-                compactionId = compactionId,
-                status = ContextCompactionStatus.COMPLETED,
-                beforeTokens = before.usedTokens,
-                afterTokens = targetAfterTokens,
-                reason = reason,
-            )
-            val isZh = !isEnglishLanguage(_state.value.uiLanguage)
-            val markerMsg = TelegramMessageItem(
-                id = "cmp-msg-$compactionId",
-                conversationId = chatId,
-                senderId = "system",
-                senderName = if (isZh) "上下文引擎" else "Context",
-                text = marker.summaryText(isZh),
-                contentType = "context_compaction",
-                outgoing = false,
-                time = nowTimeLabel(finishedMs),
-                timestampMs = finishedMs,
-                deliveryState = "sent",
-                contextCompaction = marker,
-            )
-            appendMessageToChat(chatId, markerMsg, clearDraft = false)
-            _state.update { cur ->
-                val refreshed = resolveContextUsageForChat(chatId).copy(
-                    compacting = false,
-                    compactionId = compactionId,
-                    compactionStartedAtMs = startedMs,
-                    compactionFinishedAtMs = finishedMs,
-                    compactionStatus = ContextCompactionStatus.COMPLETED,
-                    compactionReason = reason,
-                    lastCompactionBeforeTokens = before.usedTokens,
-                    lastCompactionAfterTokens = targetAfterTokens,
-                    usedTokens = targetAfterTokens,
-                )
-                cur.copy(
-                    contextUsageByChat = cur.contextUsageByChat + (chatId to refreshed),
-                    toastBanner = marker.summaryText(isZh),
-                )
-            }
-        }
-    }
+    fun compactChatContext(chatId: String, reason: ContextCompactionReason = ContextCompactionReason.MANUAL) =
+        agentResilienceController.compactChatContext(chatId, reason)
 
     fun startNewBotChatSession(chatId: String) {
         val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        val numericId = chatId.toLongOrNull()
         _state.update { cur ->
             cur.copy(
                 activeContextSheetChatId = null,
                 planCardByChat = cur.planCardByChat - chatId,
+                chatPlansByChat = if (numericId != null) cur.chatPlansByChat - numericId else cur.chatPlansByChat,
                 queuedMessagesByChat = cur.queuedMessagesByChat - chatId,
                 contextUsageByChat = cur.contextUsageByChat - chatId,
             )
@@ -10134,31 +10966,20 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     // ------------------------------------------------------------------------
-    // Staged Progress: ChatPlan Card & Turn Trace Waterfall (Desktop v2.1.9)
+    // Staged Progress: Single-Active-Plan `ChatPlan` & Real `TurnTrace` (ZS-1, ZS-2)
     // ------------------------------------------------------------------------
 
-    fun upsertChatPlan(chatId: String, plan: ChatPlanCardModel) {
-        _state.update { cur ->
-            val autoCollapse = cur.themeSettings.chatDetails.collapseCompletedPlans &&
-                plan.steps.isNotEmpty() &&
-                plan.steps.all { it.status == ChatPlanStepStatus.COMPLETED }
-            cur.copy(
-                planCardByChat = cur.planCardByChat + (chatId to plan.copy(collapsed = plan.collapsed || autoCollapse)),
-            )
-        }
-    }
+    fun upsertChatPlan(chatId: String, plan: ChatPlanCardModel) =
+        agentResilienceController.upsertChatPlan(chatId, plan)
 
-    fun toggleChatPlanCollapsed(chatId: String) {
-        _state.update { cur ->
-            val existing = cur.planCardByChat[chatId] ?: return@update cur
-            cur.copy(planCardByChat = cur.planCardByChat + (chatId to existing.copy(collapsed = !existing.collapsed)))
-        }
-    }
+    fun toggleChatPlanCollapsed(chatId: String) =
+        agentResilienceController.toggleChatPlanCollapsed(chatId)
 
-    fun openTurnTraceSheet(message: TelegramMessageItem) {
-        val trace = message.turnTrace ?: buildDerivedTraceForMessage(message)
-        _state.update { it.copy(activeTraceModal = trace) }
-    }
+    fun openTurnTraceSheet(message: TelegramMessageItem) =
+        agentResilienceController.openTurnTraceSheet(message)
+
+    fun openTurnTraceSheet(messageId: String) =
+        agentResilienceController.openTurnTraceSheetById(messageId)
 
     fun closeTurnTraceSheet() {
         _state.update { it.copy(activeTraceModal = null) }
@@ -10183,71 +11004,6 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             val active = cur.activeTraceModal ?: return@update cur
             cur.copy(activeTraceModal = active.cycleReplaySpeed())
         }
-    }
-
-    private fun buildDerivedTraceForMessage(message: TelegramMessageItem): TurnTraceWaterfallModel {
-        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
-        var cursorMs = 0L
-        val steps = mutableListOf<TurnStepItem>()
-        val spans = mutableListOf<TraceSpanItem>()
-        val tokensEst = ContextUsageEngine.estimateTextTokens(message.text)
-
-        if (message.mikaStepLogs.isNotEmpty()) {
-            message.mikaStepLogs.forEachIndexed { idx, log ->
-                val dur = 900L + (idx * 350L)
-                val failed = log.contains("error", ignoreCase = true) || log.contains("失败")
-                steps += TurnStepItem(
-                    id = "step-${message.id}-$idx",
-                    kind = if (idx == 0) TurnStepKind.THINKING else TurnStepKind.PROGRESS,
-                    label = log.take(80),
-                    detail = log,
-                    failed = failed,
-                    stderr = if (failed) log else null,
-                    durationMs = dur,
-                )
-                spans += TraceSpanItem(
-                    id = "span-${message.id}-$idx",
-                    depth = if (idx == 0) 0 else 1,
-                    kind = if (idx == 0) TraceSpanKind.MODEL else TraceSpanKind.TOOL,
-                    label = log.take(44),
-                    detail = log,
-                    startMs = cursorMs,
-                    endMs = cursorMs + dur,
-                    failed = failed,
-                    tokens = if (idx == 0) tokensEst else null,
-                )
-                cursorMs += dur
-            }
-        } else {
-            val dur = (450L + tokensEst * 8L).coerceIn(450L, 18_000L)
-            steps += TurnStepItem(
-                id = "step-${message.id}-reply",
-                kind = TurnStepKind.THINKING,
-                label = if (isZh) "生成回复" else "Generated response",
-                detail = message.text.take(120),
-                durationMs = dur,
-            )
-            spans += TraceSpanItem(
-                id = "span-${message.id}-model",
-                depth = 0,
-                kind = TraceSpanKind.MODEL,
-                label = message.senderName.ifBlank { if (isZh) "模型推理" else "Model turn" },
-                startMs = 0L,
-                endMs = dur,
-                tokens = tokensEst,
-            )
-        }
-        return TurnTraceWaterfallModel(
-            messageId = message.id,
-            title = if (isZh) "执行追踪" else "Trace",
-            agentName = message.senderName,
-            steps = steps,
-            spans = spans,
-            totalTokens = tokensEst,
-            llmCalls = spans.count { it.kind == TraceSpanKind.MODEL }.coerceAtLeast(1),
-            toolCalls = spans.count { it.kind == TraceSpanKind.TOOL },
-            errorCount = spans.count { it.failed },
-        )
     }
 
     // ------------------------------------------------------------------------
@@ -10299,14 +11055,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun steerQueuedMessage(chatId: String, queuedId: String) {
-        val list = _state.value.queuedMessagesByChat[chatId].orEmpty()
-        val item = list.firstOrNull { it.id == queuedId } ?: return
-        _state.update { cur ->
-            val remaining = cur.queuedMessagesByChat[chatId].orEmpty().filterNot { it.id == queuedId }
-            val nextMap = if (remaining.isEmpty()) cur.queuedMessagesByChat - chatId else cur.queuedMessagesByChat + (chatId to remaining)
-            cur.copy(queuedMessagesByChat = nextMap)
-        }
-        sendComposerMessage(chatId, item.text)
+        agentResilienceController.steerQueuedMessage(chatId, queuedId)
     }
 
     fun moveQueuedMessage(chatId: String, queuedId: String, moveUp: Boolean) {
@@ -10371,11 +11120,128 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         mikaBridge?.let {
             runCatching { it.stopActiveTask() }
         }
+        clearMikaUnifiedTask(chatId)
     }
 
     private fun drainNextQueuedMessageIfIdle(chatId: String) {
+        if (chatId in _state.value.pausedQueueChats) return
         val next = _state.value.queuedMessagesByChat[chatId]?.firstOrNull() ?: return
         steerQueuedMessage(chatId, next.id)
+    }
+
+    fun toggleQueuePaused(chatId: String) {
+        var nowPaused = false
+        _state.update { cur ->
+            nowPaused = chatId !in cur.pausedQueueChats
+            val nextSet = if (nowPaused) cur.pausedQueueChats + chatId else cur.pausedQueueChats - chatId
+            cur.copy(pausedQueueChats = nextSet)
+        }
+        if (!nowPaused) {
+            val chat = _state.value.chats.firstOrNull { it.id == chatId }
+            val idle = chat == null || chat.botExecutionState.trim().lowercase() in setOf("", "idle")
+            if (idle) drainNextQueuedMessageIfIdle(chatId)
+        }
+    }
+
+    fun stopMultiBotFloorLoop(chatId: String) {
+        stopBotGeneration(chatId)
+        _state.update { cur ->
+            val prev = cur.multiBotFloorByChat[chatId] ?: return@update cur
+            cur.copy(
+                multiBotFloorByChat = cur.multiBotFloorByChat + (
+                    chatId to prev.copy(
+                        currentSpeaker = null,
+                        loopHops = 0,
+                        loopHalted = false,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                ),
+            )
+        }
+    }
+
+    fun resumeMultiBotFloorLoop(chatId: String) {
+        _state.update { cur ->
+            val prev = cur.multiBotFloorByChat[chatId] ?: return@update cur
+            cur.copy(
+                multiBotFloorByChat = cur.multiBotFloorByChat + (
+                    chatId to prev.copy(
+                        loopHops = 0,
+                        loopHalted = false,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                ),
+            )
+        }
+        val isZh = !isEnglishLanguage(_state.value.uiLanguage)
+        sendComposerMessage(chatId, if (isZh) "继续下一轮协作" else "Continue next round", silent = false)
+    }
+
+    fun createOrOpenSideTopic(chatId: String, title: String) {
+        val clean = title.trim().ifBlank { return }
+        val localId = "topic-${System.currentTimeMillis()}"
+        val topic = TelegramForumTopic(
+            id = localId,
+            conversationId = chatId,
+            title = clean,
+            iconEmoji = "💬",
+            lastPreview = "",
+        )
+        _state.update { cur ->
+            val existing = cur.topicsByChat[chatId].orEmpty()
+            cur.copy(
+                topicsByChat = cur.topicsByChat + (chatId to (existing + topic)),
+                activeTopicId = localId,
+            )
+        }
+        val numericId = chatId.toLongOrNull()
+        if (_state.value.isAuthenticated && numericId != null) {
+            val capturedGen = generationFence.currentGeneration
+            viewModelScope.launch {
+                val params = JSONObject()
+                    .put("chatId", numericId)
+                    .put("title", clean)
+                    .put("iconEmoji", "💬")
+                val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.createTopic", params) }
+                if (!generationFence.isCurrent(capturedGen)) return@launch
+                res.onSuccess { resp ->
+                    val topicObj = resp.optJSONObject("topic") ?: resp
+                    val serverId = topicObj.optLong("id", 0L).takeIf { it > 0L }?.toString()
+                        ?: topicObj.optNullableString("id")
+                    if (!serverId.isNullOrBlank()) {
+                        _state.update { cur ->
+                            val updatedTopics = cur.topicsByChat[chatId].orEmpty().map {
+                                if (it.id == localId) it.copy(id = serverId) else it
+                            }
+                            cur.copy(
+                                topicsByChat = cur.topicsByChat + (chatId to updatedTopics),
+                                activeTopicId = if (cur.activeTopicId == localId) serverId else cur.activeTopicId,
+                            )
+                        }
+                    }
+                    refreshServerTopics(chatId, pendingCreatedTitle = clean)
+                }.onFailure { err ->
+                    postBanner("创建话题失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun deleteLocalForumTopic(chatId: String, topicId: String) {
+        _state.update { cur ->
+            val remaining = cur.topicsByChat[chatId].orEmpty().filterNot { it.id == topicId }
+            cur.copy(
+                topicsByChat = cur.topicsByChat + (chatId to remaining),
+                activeTopicId = if (cur.activeTopicId == topicId) null else cur.activeTopicId,
+            )
+        }
+    }
+
+    fun branchSideThreadFromMessage(chatId: String, msg: TelegramMessageItem) {
+        val snippet = msg.text.lineSequence().firstOrNull()?.trim()?.take(24)
+            ?.takeIf { it.isNotBlank() }
+            ?: if (isEnglishLanguage(_state.value.uiLanguage)) "Side Thread" else "支线讨论"
+        createOrOpenSideTopic(chatId, snippet)
     }
 
     // ------------------------------------------------------------------------
@@ -10403,16 +11269,21 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val task = _state.value.backgroundTasks.firstOrNull { it.id == taskId } ?: return
         if (task.kind == BackgroundTaskKind.MIKA_PHONE) {
             mikaBridge?.let { runCatching { it.stopActiveTask() } }
+            clearMikaUnifiedTask(task.chatId ?: task.id.removePrefix("mika-"))
         }
         if (task.kind == BackgroundTaskKind.SERVER_TASK) {
             approveServerBackgroundTask(taskId, approved = false)
         }
         _state.update { cur ->
             cur.copy(
+                routinesTasks = cur.routinesTasks.copy(
+                    serverTasks = cur.routinesTasks.serverTasks.filterNot { it.id == taskId },
+                ),
                 backgroundTasks = cur.backgroundTasks.filterNot { it.id == taskId },
                 toastBanner = if (isEnglishLanguage(cur.uiLanguage)) "Stopped ${task.title}" else "已停止后台任务：${task.title}",
             )
         }
+        billingCommunityController.refreshOrcaInbox()
     }
 
     private fun syncActiveSleepBackgroundTask(chatId: String, title: String, execState: String, detail: String?) {
@@ -10444,12 +11315,544 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     // Interactive ask_ui Card Resolution (OpenBot / Desktop OB-F15)
     // ------------------------------------------------------------------------
 
-    fun resolveAskUiBlock(conversationId: String, messageId: String, option: AskUiOption) {
-        updateMessageInChat(conversationId, messageId) { msg ->
-            val block = msg.askUiBlock ?: return@updateMessageInChat msg
-            msg.copy(askUiBlock = block.copy(resolvedSelection = option.label))
+    private fun tryHandleMikaAskUiResponse(
+        conversationId: String,
+        messageId: String,
+        optionId: String?,
+        optionLabel: String?,
+        formValues: Map<String, String>,
+    ): Boolean {
+        val curMsg = _state.value.messagesByChat[conversationId]?.firstOrNull { it.id == messageId }
+        val isMikaMessage = messageId.startsWith("mika-") || curMsg?.mikaAskId != null || curMsg?.mikaTaskId != null
+        if (!isMikaMessage) return false
+        val block = _state.value.askUiBlocksByMessage[messageId] ?: curMsg?.askUiBlock ?: return false
+        if (AgentPayloadParsers.validateAskUiBlock(block).isFailure) return false
+
+        val threadId = curMsg?.mikaTaskId?.takeIf { it.isNotBlank() } ?: conversationId
+        val askId = curMsg?.mikaAskId
+        when (optionId) {
+            "approve" -> resolveMikaConfirmation(approved = true, threadId = threadId, askId = askId)
+            "decline" -> resolveMikaConfirmation(approved = false, threadId = threadId, askId = askId)
+            "open_workspace" -> navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
+            "stop_task" -> {
+                mikaBridge?.let { runCatching { it.stopActiveTask() } }
+                clearMikaUnifiedTask(threadId)
+                postBanner("已向 Mika 手机智能体发送停止信号")
+            }
+            else -> {
+                val answer = formValues["answer"]?.trim()
+                    ?: formValues.values.firstOrNull { it.isNotBlank() }?.trim()
+                if (!answer.isNullOrBlank()) {
+                    answerMikaInput(answer, threadId = threadId, askId = askId)
+                } else {
+                    return false
+                }
+            }
         }
-        sendComposerMessage(conversationId, option.label)
+        val maskedValues = AgentPayloadParsers.maskSecretFields(formValues, block.fields)
+        val updatedBlock = block.copy(
+            status = "submitted",
+            resolvedSelection = optionLabel ?: optionId ?: "已提交",
+            resolvedValues = maskedValues,
+        )
+        updateMessageInChat(conversationId, messageId) { msg ->
+            msg.copy(
+                askUiBlock = updatedBlock,
+                mikaRequiresConfirmation = false,
+            )
+        }
+        _state.update { cur ->
+            cur.copy(askUiBlocksByMessage = cur.askUiBlocksByMessage + (messageId to updatedBlock))
+        }
+        return true
+    }
+
+    fun resolveAskUiBlock(conversationId: String, messageId: String, option: AskUiOption) {
+        if (tryHandleMikaAskUiResponse(conversationId, messageId, option.id, option.label, emptyMap())) {
+            return
+        }
+        agentResilienceController.resolveAskUiBlock(conversationId, messageId, option)
+    }
+
+    fun submitAskUiResponse(
+        conversationId: String,
+        messageId: String,
+        optionId: String? = null,
+        formValues: Map<String, String> = emptyMap(),
+    ): Boolean {
+        val curMsg = _state.value.messagesByChat[conversationId]?.firstOrNull { it.id == messageId }
+        val block = _state.value.askUiBlocksByMessage[messageId] ?: curMsg?.askUiBlock
+        val optLabel = optionId?.let { oid -> block?.options?.firstOrNull { it.id == oid }?.label }
+        if (tryHandleMikaAskUiResponse(conversationId, messageId, optionId, optLabel, formValues)) {
+            return true
+        }
+        return agentResilienceController.submitAskUiResponse(conversationId, messageId, optionId, formValues)
+    }
+
+    // ------------------------------------------------------------------------
+    // Desktop v2.2.6+ Flagship Alignment Facades (M3 -> M4/M5)
+    // ------------------------------------------------------------------------
+
+    fun hydrateLocalCardsForChat(chatId: Long) = agentResilienceController.hydrateLocalCards(chatId)
+
+    fun upsertLocalCard(
+        chatId: Long,
+        cardKind: String,
+        payloadJson: JSONObject,
+        cardId: String? = null,
+        anchorRemoteMsgId: Long = 0L,
+        status: String = "AwaitingUser",
+        allowOverwriteTerminal: Boolean = false,
+    ) {
+        agentResilienceController.upsertLocalCard(
+            chatId = chatId,
+            cardKind = cardKind,
+            payloadJson = payloadJson,
+            cardId = cardId,
+            anchorRemoteMsgId = anchorRemoteMsgId,
+            status = status,
+            allowOverwriteTerminal = allowOverwriteTerminal,
+        )
+        billingCommunityController.refreshOrcaInbox()
+    }
+
+    fun updateLocalCardStatus(chatId: Long, cardId: String, status: String, payloadJson: JSONObject? = null) {
+        agentResilienceController.updateLocalCardStatus(chatId, cardId, status, payloadJson)
+        billingCommunityController.refreshOrcaInbox()
+    }
+
+    fun deleteLocalCard(chatId: Long, cardId: String) {
+        agentResilienceController.deleteLocalCard(chatId, cardId)
+        billingCommunityController.refreshOrcaInbox()
+    }
+
+    fun diagnoseMarketplaceConnection(connectionId: String, targetChatId: Long? = null) {
+        agentResilienceController.diagnoseMarketplaceConnection(connectionId, targetChatId)
+    }
+
+    fun reconnectMarketplaceConnection(
+        connectionId: String,
+        authCode: String? = null,
+        credential: String? = null,
+        targetChatId: Long? = null,
+    ) {
+        agentResilienceController.reconnectMarketplaceConnection(connectionId, authCode, credential, targetChatId)
+        if (authCode.isNullOrBlank() && credential.isNullOrBlank()) {
+            val matchingReauthUrl = _state.value.localCardsByChat.values.flatten()
+                .filterNot { it.terminal }
+                .firstNotNullOfOrNull { card ->
+                    runCatching {
+                        val obj = JSONObject(card.payloadJson)
+                        val cid = obj.optNullableString("connectionId") ?: obj.optNullableString("connection_id")
+                        if (cid.equals(connectionId, ignoreCase = true)) {
+                            obj.optNullableString("reauthUrl") ?: obj.optNullableString("authorizeUrl")
+                        } else null
+                    }.getOrNull()
+                }
+            if (matchingReauthUrl != null && isSafeInChatBrowserUrl(matchingReauthUrl)) {
+                openInChatBrowser(matchingReauthUrl, connectionId, isOAuthFlow = true)
+            }
+        }
+    }
+
+    fun sanitizeDiagnosticError(raw: String, maxChars: Int = 1000): String =
+        agentResilienceController.sanitizeError(raw, maxChars)
+
+    fun nextResilienceAttempt(scopeKey: String): Pair<Long, Long>? =
+        agentResilienceController.nextAttempt(scopeKey)
+
+    fun checkResilienceAttempt(scopeKey: String, attemptId: Long, epoch: Long? = null): Boolean =
+        agentResilienceController.checkAttempt(scopeKey, attemptId, epoch)
+
+    fun setSelectedReasoningEffort(effort: ReasoningEffortLevel) {
+        _state.update { it.copy(selectedReasoningEffort = effort) }
+    }
+
+    internal fun computeAvailableModels(cur: TelegramUiState): List<LiveModelOption> {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<LiveModelOption>()
+        // 1. Live configured Magpie providers
+        cur.magpieGateway.presets.filter { it.configured }.forEach { preset ->
+            val mid = preset.flagshipModel.trim()
+            if (mid.isNotEmpty() && seen.add("${preset.id}:$mid")) {
+                result += LiveModelOption(
+                    modelId = mid,
+                    providerId = preset.id,
+                    providerName = preset.name,
+                    protocol = preset.protocol,
+                    region = preset.region,
+                    isLiveDiscovered = true,
+                    configured = true,
+                )
+            }
+        }
+        // 2. Live server bot preferred models
+        cur.fabushiBots.forEach { bot ->
+            val mid = bot.preferredModel?.trim().orEmpty()
+            if (mid.isNotEmpty() && seen.add("bot:$mid")) {
+                result += LiveModelOption(
+                    modelId = mid,
+                    providerId = "server",
+                    providerName = bot.displayName.ifBlank { "Server Bot" },
+                    isLiveDiscovered = true,
+                    configured = true,
+                )
+            }
+        }
+        // 3. Live billing BYOK models
+        cur.billingState.byokProviders.forEach { byok ->
+            byok.models.forEach { mid ->
+                val clean = mid.trim()
+                if (clean.isNotEmpty() && seen.add("${byok.slug}:$clean")) {
+                    result += LiveModelOption(
+                        modelId = clean,
+                        providerId = byok.slug,
+                        providerName = byok.displayName,
+                        protocol = byok.protocol,
+                        isLiveDiscovered = true,
+                        configured = byok.enabled,
+                    )
+                }
+            }
+        }
+        // 4. Mika main model if active
+        val mikaModel = cur.mikaSnapshot.mainModelLabel.trim()
+        if (mikaModel.isNotEmpty() && seen.add("mika:$mikaModel")) {
+            result += LiveModelOption(
+                modelId = mikaModel,
+                providerId = "mika",
+                providerName = "Mika On-Device",
+                isLiveDiscovered = true,
+                configured = true,
+            )
+        }
+        return result
+    }
+
+    // V51 Billing facades
+    fun refreshBillingOverview(workspaceId: String? = null) = billingCommunityController.refreshBillingOverview(workspaceId)
+    fun checkoutSubscription(planId: String, rail: String, seats: Int = 1, returnUrl: String? = null) =
+        billingCommunityController.checkoutSubscription(planId, rail, seats, returnUrl)
+    fun checkoutCredits(amountCents: Long, rail: String, returnUrl: String? = null) =
+        billingCommunityController.checkoutCredits(amountCents, rail, returnUrl)
+    suspend fun verifyGooglePlayIap(productId: String, purchaseToken: String, orderId: String? = null): Result<JSONObject> =
+        billingCommunityController.verifyGooglePlayIap(productId, purchaseToken, orderId)
+    fun paySubscriptionWithCredit(planId: String, seats: Int = 1) = billingCommunityController.paySubscriptionWithCredit(planId, seats)
+    fun cancelSubscription(reason: String? = null, immediate: Boolean = false) = billingCommunityController.cancelSubscription(reason, immediate)
+    fun updateExtraUsage(enabled: Boolean, monthlyCapCents: Long? = null) = billingCommunityController.updateExtraUsage(enabled, monthlyCapCents)
+    fun updateAutoRecharge(enabled: Boolean, thresholdCents: Long? = null, amountCents: Long? = null) =
+        billingCommunityController.updateAutoRecharge(enabled, thresholdCents, amountCents)
+    fun updateBillingPreferences(
+        extraUsageEnabled: Boolean? = null,
+        monthlyCapCents: Long? = null,
+        autoRechargeEnabled: Boolean? = null,
+        autoRechargeThresholdCents: Long? = null,
+        autoRechargeAmountCents: Long? = null,
+    ) = billingCommunityController.updateBillingPreferences(
+        extraUsageEnabled,
+        monthlyCapCents,
+        autoRechargeEnabled,
+        autoRechargeThresholdCents,
+        autoRechargeAmountCents,
+    )
+    fun redeemBillingCode(code: String) = billingCommunityController.redeemBillingCode(code)
+    fun refreshBudgets(workspaceId: String? = null) = billingCommunityController.refreshBudgets(workspaceId)
+    fun upsertBudget(name: String, monthlyLimitCents: Long, workspaceId: String? = null, policyId: String? = null, alertThresholdPct: Int = 80) =
+        billingCommunityController.upsertBudget(name, monthlyLimitCents, workspaceId, policyId, alertThresholdPct)
+    fun deleteBudget(policyId: String) = billingCommunityController.deleteBudget(policyId)
+    fun refreshApiKeys(workspaceId: String? = null) = billingCommunityController.refreshApiKeys(workspaceId)
+    fun createApiKey(name: String, scopes: List<String>, expiresInDays: Int? = null, workspaceId: String? = null) =
+        billingCommunityController.createApiKey(name, scopes, expiresInDays, workspaceId)
+    fun revokeApiKey(keyId: String) = billingCommunityController.revokeApiKey(keyId)
+    fun refreshByokProviders(workspaceId: String? = null) = billingCommunityController.refreshByokProviders(workspaceId)
+    fun upsertByokProvider(slug: String, protocol: String, baseUrl: String, apiKey: String?, displayName: String? = null, models: List<String> = emptyList()) =
+        billingCommunityController.upsertByokProvider(slug, protocol, baseUrl, apiKey, displayName, models)
+    fun deleteByokProvider(slug: String) = billingCommunityController.deleteByokProvider(slug)
+    fun exportBillingUsageCsv(days: Int = 30) = billingCommunityController.exportBillingUsageCsv(days)
+    fun clearLastCreatedApiKeySecret() = billingCommunityController.clearLastCreatedApiKeySecret()
+    fun clearLastCheckoutUrl() = billingCommunityController.clearLastCheckoutUrl()
+    fun clearLastExportedCsv() = billingCommunityController.clearLastExportedCsv()
+
+    // Bluesky / ATProto Community facades
+    fun setCommunityTheme(mode: CommunityThemeMode) = billingCommunityController.setCommunityTheme(mode)
+    fun refreshCommunityFeeds() = billingCommunityController.refreshCommunityFeeds()
+    fun refreshCommunityLists(actor: String? = null) = billingCommunityController.refreshCommunityLists(actor)
+    fun loadCommunityFeed(
+        feedUri: String? = null,
+        cursor: String? = null,
+        limit: Int = 30,
+        append: Boolean = false,
+        actor: String? = null,
+        listId: String? = null,
+        tab: String? = null,
+        sort: String? = null,
+    ) = billingCommunityController.loadCommunityFeed(feedUri, cursor, limit, append, actor, listId, tab, sort)
+    fun loadCommunityProfilePosts(actor: String, limit: Int = 30) =
+        billingCommunityController.loadCommunityProfilePosts(actor, limit)
+    fun loadPostThread(uri: String, depth: Int = 6) = billingCommunityController.loadPostThread(uri, depth)
+    fun createCommunityPost(
+        text: String,
+        replyToUri: String? = null,
+        quoteUri: String? = null,
+        mediaIds: List<String> = emptyList(),
+        threadgate: String? = null,
+        postgate: String? = null,
+    ) = billingCommunityController.createCommunityPost(text, replyToUri, quoteUri, mediaIds, threadgate, postgate)
+    fun deleteCommunityPost(uri: String) = billingCommunityController.deleteCommunityPost(uri)
+    fun toggleCommunityLike(uri: String) = billingCommunityController.toggleCommunityLike(uri)
+    fun toggleCommunityRepost(uri: String) = billingCommunityController.toggleCommunityRepost(uri)
+    fun toggleCommunityBookmark(uri: String) = billingCommunityController.toggleCommunityBookmark(uri)
+    fun refreshCommunityNotifications(cursor: String? = null) = billingCommunityController.refreshCommunityNotifications(cursor)
+    fun searchCommunity(query: String, cursor: String? = null) = billingCommunityController.searchCommunity(query, cursor)
+    fun loadCommunityProfile(actor: String) = billingCommunityController.loadCommunityProfile(actor)
+    fun toggleCommunityFollow(actor: String, follow: Boolean) = billingCommunityController.toggleCommunityFollow(actor, follow)
+    fun refreshCommunityBookmarks() = billingCommunityController.refreshCommunityBookmarks()
+    fun refreshCommunityBots() = billingCommunityController.refreshCommunityBots()
+    fun reportCommunityContent(postId: String, reasonType: String = "other", reason: String = "") =
+        billingCommunityController.reportCommunityContent(postId, reasonType, reason)
+    fun translateCommunityPost(post: CommunityPostItem) =
+        billingCommunityController.translateCommunityPost(post)
+
+    // Apple Content Hub & Creations facades
+    fun loadCatalog(category: String = "all", query: String? = null) = billingCommunityController.loadCatalog(category, query)
+    fun updateCatalogItemState(itemId: String, progressPercent: Int? = null, bookmarked: Boolean? = null, played: Boolean? = null) =
+        billingCommunityController.updateCatalogItemState(itemId, progressPercent, bookmarked, played)
+    fun loadCatalogLeaderboard(itemId: String, limit: Int = 20) =
+        billingCommunityController.loadCatalogLeaderboard(itemId, limit)
+    fun submitCatalogReview(itemId: String, rating: Int, title: String? = null, comment: String = "") =
+        billingCommunityController.submitCatalogReview(itemId, rating, title, comment)
+    fun playOrToggleCatalogMusicTrack(item: CatalogItemModel) =
+        billingCommunityController.playOrToggleCatalogMusicTrack(item)
+    fun toggleNowPlayingPlayback() = billingCommunityController.toggleNowPlayingPlayback()
+    fun stopNowPlayingTrack() = billingCommunityController.stopCatalogMusicPlayback(clearState = true)
+    fun setNowPlayingTrack(track: NowPlayingTrackState?) = billingCommunityController.setNowPlayingTrack(track)
+    fun refreshCreations() = billingCommunityController.refreshCreations()
+    fun createCreation(kind: String, title: String, summary: String = "", payload: JSONObject = JSONObject()) =
+        billingCommunityController.createCreation(kind, title, summary, payload)
+    fun updateCreation(
+        creationId: String,
+        title: String? = null,
+        summary: String? = null,
+        visibility: String? = null,
+        expectedRevision: Int? = null,
+        payload: JSONObject? = null,
+    ) = billingCommunityController.updateCreation(creationId, title, summary, visibility, expectedRevision, payload)
+    fun submitCreationForReview(creationId: String) = billingCommunityController.submitCreationForReview(creationId)
+    fun unpublishCreation(creationId: String) = billingCommunityController.unpublishCreation(creationId)
+
+    // Custom JSON Theme facades
+    fun validateCustomThemeJson(json: String): Result<JSONObject> = billingCommunityController.validateCustomThemeJson(json)
+    fun saveCustomThemeJson(json: String, id: String? = null) = billingCommunityController.saveCustomThemeJson(json, id)
+    fun refreshCustomThemes() = billingCommunityController.refreshCustomThemes()
+    fun deleteCustomTheme(id: String) {
+        if (_state.value.themeSettings.activeCustomThemeId == id) {
+            updateThemeSettings {
+                it.copy(
+                    activeCustomThemeId = null,
+                    customThemePalette = emptyMap(),
+                    customThemeAppearance = null,
+                )
+            }
+        }
+        billingCommunityController.deleteCustomTheme(id)
+    }
+
+    // IM Parity facades
+    fun fetchInstantView(url: String) = billingCommunityController.fetchInstantView(url)
+    fun closeInstantView() = billingCommunityController.closeInstantView()
+    fun refreshScheduledMessages(chatId: String) = billingCommunityController.refreshScheduledMessages(chatId)
+    fun sendScheduledMessage(chatId: String, text: String, scheduledAtMs: Long, sendWhenOnline: Boolean = false) =
+        billingCommunityController.sendScheduledMessage(chatId, text, scheduledAtMs, sendWhenOnline)
+    fun sendScheduledMessageNow(chatId: String, messageId: String) = billingCommunityController.sendScheduledMessageNow(chatId, messageId)
+    fun refreshServerTopics(chatId: String, pendingCreatedTitle: String? = null) {
+        val numericId = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.listTopics", JSONObject().put("chatId", numericId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("topics") ?: JSONArray()
+                val topics = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val tid = o.optLong("id", 0L).takeIf { it > 0L }?.toString()
+                            ?: o.optNullableString("id")
+                            ?: continue
+                        add(
+                            TelegramForumTopic(
+                                id = tid,
+                                conversationId = chatId,
+                                title = o.optNullableString("title") ?: "Topic #$tid",
+                                iconEmoji = o.optNullableString("icon_emoji")
+                                    ?: o.optNullableString("iconEmoji")
+                                    ?: "💡",
+                                isPinned = o.optBoolean("is_pinned", false),
+                                isClosed = o.optBoolean("is_closed", false),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur ->
+                    val prevTopics = cur.topicsByChat[chatId].orEmpty()
+                    val reconciledActive = if (cur.activeChatId == chatId) {
+                        reconcileActiveTopicAfterRefresh(
+                            previousTopics = prevTopics,
+                            refreshedTopics = topics,
+                            activeTopicId = cur.activeTopicId,
+                            pendingTitle = pendingCreatedTitle,
+                        )
+                    } else {
+                        cur.activeTopicId
+                    }
+                    cur.copy(
+                        topicsByChat = cur.topicsByChat + (chatId to topics),
+                        activeTopicId = reconciledActive,
+                    )
+                }
+            }
+        }
+    }
+
+    fun createServerTopic(chatId: String, title: String, iconEmoji: String = "💡", iconColor: Long? = null) {
+        val numericId = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("chatId", numericId).put("title", title).put("iconEmoji", iconEmoji)
+            iconColor?.let { params.put("iconColor", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.createTopic", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { refreshServerTopics(chatId, pendingCreatedTitle = title) }
+                .onFailure { err -> postBanner("创建话题失败：${err.message}") }
+        }
+    }
+    fun refreshServerStories() = billingCommunityController.refreshServerStories()
+
+    // Orca "Needs You" Inbox facades
+    fun refreshOrcaInbox() = billingCommunityController.refreshOrcaInbox()
+    fun toggleOrcaFyiCollapsed() = billingCommunityController.toggleOrcaFyiCollapsed()
+
+    fun handleOrcaInboxDecision(item: OrcaInboxItem, approved: Boolean) {
+        val isEn = isEnglishLanguage(_state.value.uiLanguage)
+        when (item.kind.trim().lowercase(java.util.Locale.ROOT)) {
+            "mika_confirmation" -> {
+                resolveMikaConfirmation(approved = approved, threadId = item.mikaThreadId ?: item.chatId, askId = item.mikaAskId)
+            }
+            "mika_input" -> {
+                val threadId = item.mikaThreadId?.takeIf { it.isNotBlank() } ?: item.chatId?.takeIf { it.isNotBlank() }
+                if (approved) {
+                    if (!threadId.isNullOrBlank()) {
+                        openChat(threadId)
+                    } else {
+                        navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
+                    }
+                } else {
+                    mikaBridge?.let { runCatching { it.stopActiveTask() } }
+                    clearMikaUnifiedTask(threadId)
+                    _state.update { cur ->
+                        val snap = cur.mikaSnapshot
+                        val clearAsk = item.mikaAskId == null || snap.pendingAskId == item.mikaAskId
+                        cur.copy(
+                            mikaSnapshot = snap.copy(
+                                pendingInputPrompt = null,
+                                pendingAskId = if (clearAsk) null else snap.pendingAskId,
+                            ),
+                        )
+                    }
+                    postBanner(if (isEn) "Dismissed Mika input request" else "已取消 Mika 输入请求")
+                }
+            }
+            "approval" -> {
+                val apprId = item.approvalId ?: item.id.removePrefix("appr-").removePrefix("hermes-appr-")
+                if (apprId.isNotBlank()) {
+                    decideServerApproval(apprId, approved)
+                }
+            }
+            "task_attention" -> {
+                val rawTaskId = item.taskId?.takeIf { it.isNotBlank() } ?: item.id.removePrefix("task-")
+                val task = _state.value.backgroundTasks.firstOrNull { it.id == rawTaskId }
+                if (approved) {
+                    if (task?.kind == BackgroundTaskKind.SERVER_TASK) {
+                        _state.update { cur ->
+                            cur.copy(
+                                routinesTasks = cur.routinesTasks.copy(
+                                    serverTasks = cur.routinesTasks.serverTasks.map {
+                                        if (it.id == rawTaskId) it.copy(status = BackgroundTaskStatus.RUNNING) else it
+                                    },
+                                ),
+                                backgroundTasks = cur.backgroundTasks.map {
+                                    if (it.id == rawTaskId) it.copy(status = BackgroundTaskStatus.RUNNING) else it
+                                },
+                            )
+                        }
+                        approveServerBackgroundTask(rawTaskId, approved = true)
+                    } else {
+                        wakeBackgroundTask(rawTaskId)
+                    }
+                } else {
+                    stopBackgroundTask(rawTaskId)
+                }
+            }
+            "connector_reauth" -> {
+                val connId = item.connectionId ?: item.id.removePrefix("conn-reauth-")
+                if (approved && connId.isNotBlank()) {
+                    reconnectMarketplaceConnection(connId, targetChatId = item.chatId?.toLongOrNull())
+                } else if (!approved) {
+                    val cid = item.chatId?.toLongOrNull()
+                    if (!item.cardId.isNullOrBlank() && cid != null) {
+                        _state.update { cur ->
+                            val updated = cur.localCardsByChat[cid].orEmpty().map { c ->
+                                if (c.cardId == item.cardId) c.copy(status = "dismissed", terminal = true) else c
+                            }
+                            cur.copy(localCardsByChat = cur.localCardsByChat + (cid to updated))
+                        }
+                        updateLocalCardStatus(cid, item.cardId, "dismissed")
+                    } else if (connId.isNotBlank()) {
+                        _state.update { cur ->
+                            cur.copy(
+                                marketplace = cur.marketplace.copy(
+                                    connections = cur.marketplace.connections.map { conn ->
+                                        if (conn.appId.equals(connId, ignoreCase = true) && conn.status.equals("needs_reauth", ignoreCase = true)) {
+                                            conn.copy(status = "reauth_dismissed")
+                                        } else conn
+                                    },
+                                ),
+                            )
+                        }
+                        postBanner(
+                            if (isEn) {
+                                "Dismissed reconnect reminder for $connId — reconnect anytime in Marketplace"
+                            } else {
+                                "已忽略 $connId 的重连提醒，可随时在应用市场中重新连接"
+                            },
+                        )
+                    } else {
+                        navigateTo(TelegramSubScreen.MARKETPLACE)
+                    }
+                }
+            }
+            "takeover" -> {
+                if (approved && !item.chatId.isNullOrBlank()) {
+                    openChat(item.chatId)
+                } else if (!approved && !item.cardId.isNullOrBlank()) {
+                    val cid = item.chatId?.toLongOrNull()
+                    if (cid != null) {
+                        _state.update { cur ->
+                            val updated = cur.localCardsByChat[cid].orEmpty().map { c ->
+                                if (c.cardId == item.cardId) c.copy(status = "dismissed", terminal = true) else c
+                            }
+                            cur.copy(localCardsByChat = cur.localCardsByChat + (cid to updated))
+                        }
+                        updateLocalCardStatus(cid, item.cardId, "dismissed")
+                    }
+                }
+            }
+            else -> {
+                if (approved && !item.chatId.isNullOrBlank()) openChat(item.chatId)
+            }
+        }
+        billingCommunityController.refreshOrcaInbox()
     }
 
     // ------------------------------------------------------------------------
@@ -10480,7 +11883,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                     )
                                 }
                             } else {
-                                val raw = promptsArr.optString(j).orEmpty().trim()
+                                val raw = promptsArr.optNonNullString(j).trim()
                                 if (raw.isNotBlank()) add(MarketplacePromptItem("p-$j", raw))
                             }
                         }
@@ -10525,7 +11928,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 val skills = buildList {
                     if (skillsArr != null) {
                         for (j in 0 until skillsArr.length()) {
-                            val s = skillsArr.optString(j).orEmpty().trim()
+                            val s = skillsArr.optNonNullString(j).trim()
                             if (s.isNotBlank()) add(s)
                         }
                     }
@@ -10614,7 +12017,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     val n = o.optNonNullString("name")
                     if (n.isNotBlank()) add(MarketplaceToolSchema(n, o.optNonNullString("description")))
                 } else {
-                    val n = arr.optString(i).orEmpty().trim()
+                    val n = arr.optNonNullString(i).trim()
                     if (n.isNotBlank()) add(MarketplaceToolSchema(n))
                 }
             }
@@ -10790,11 +12193,10 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         typingTimeoutJobs.values.forEach { it.cancel() }
         typingTimeoutJobs.clear()
         mikaEventsJob?.cancel()
-        recordingTimerJob?.cancel()
-        audioProgressJob?.cancel()
         callTimerJob?.cancel()
-        if (voiceRecorder.isRecording) voiceRecorder.cancel()
-        stopAudioPlayback()
+        agentResilienceController.onAccountReset()
+        mediaVoiceController.close()
+        billingCommunityController.onAccountReset()
         runCatching { wsHttpClient.dispatcher.executorService.shutdown() }
         runCatching { wsHttpClient.connectionPool.evictAll() }
         runCatching { mahayanaHost?.close() }
@@ -10818,9 +12220,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             SlashCommandSuggestion("/moa", "启动 Hermes Mixture-of-Agents 多模型协同推理", "@HermesStudioBot"),
             SlashCommandSuggestion("/dharma", "打开全球法布施小程序", "@GlobalDharmaBot"),
             SlashCommandSuggestion("/wallet", "打开自托管 TON 钱包"),
-            SlashCommandSuggestion("/hermes", "打开 Hermes 智能体工作室"),
-            SlashCommandSuggestion("/magpie", "打开 Magpie AI 网关控制台"),
-            SlashCommandSuggestion("/computer", "打开多设备云电脑与 UU-Remote 控制台"),
+            SlashCommandSuggestion("/compact", "请求服务端压缩当前对话上下文"),
+            SlashCommandSuggestion("/new", "开启全新的智能体上下文会话"),
         )
         return TelegramUiState(
             stickerPacks = stickerPacks,

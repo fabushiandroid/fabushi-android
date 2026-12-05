@@ -88,6 +88,8 @@ class TelegramMikaChannel(
     private val _events = MutableSharedFlow<MikaChannelCardEvent>(replay = 0, extraBufferCapacity = 64)
     val events: SharedFlow<MikaChannelCardEvent> = _events.asSharedFlow()
 
+    fun hasEventCollectors(): Boolean = _events.subscriptionCount.value > 0
+
     private val _deliveredEvents = CopyOnWriteArrayList<MikaChannelCardEvent>()
     val acknowledgedMessageIds: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
 

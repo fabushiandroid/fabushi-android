@@ -136,9 +136,9 @@ class MahayanaHostJniIntegrationTest {
         try {
             MahayanaHost(context, featureHostTest = false).use { host ->
                 val info = host.request("feature.info")
-                assertEquals("2.0.0", info.getString("runtimeVersion"))
-                assertEquals("1.6.6", info.getString("desktopParityVersion"))
-                assertEquals("6ca754c", info.getString("desktopParityCommit"))
+                assertEquals("2.6.0", info.getString("runtimeVersion"))
+                assertEquals("2.2.6", info.getString("desktopParityVersion"))
+                assertEquals("25fd2165", info.getString("desktopParityCommit"))
 
                 // 1. 5-bit 100-bar Waveform & <60ms VAD Barge-in
                 val bars = JSONArray((0 until 100).map { it % 32 })

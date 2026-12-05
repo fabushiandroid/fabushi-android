@@ -4,6 +4,14 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,11 +67,10 @@ import com.ombhrum.fabushi.AndroidMediaViewer
 import com.ombhrum.fabushi.AndroidUpdateUiState
 import com.ombhrum.fabushi.ConversationKind
 import com.ombhrum.fabushi.FabushiAppAgentSurface
-import com.ombhrum.fabushi.MessagingUiState
 import kotlinx.coroutines.delay
 
 /**
- * Single Unified Apple iOS Messages + OpenBot Mobile Android Shell (`F12`, `F13`, `F15` + Desktop v2.1.18):
+ * Single Unified Apple iOS Messages + OpenBot Mobile Android Shell (`F12`, `F13`, `F15` + Desktop v2.2.6+):
  * - Adaptive 2-column split on tablets & unfolded foldables (`maxWidth >= 700.dp`) with collapsible `76.dp` rail
  * - Persistent translucent 4-tab mobile bottom bar (`信息` / `联系人` / `智能体` / `设置`) on compact phones
  * - Slide-over OpenBot Workspace Drawer + Live Marketplace, Usage & Credits, Routines & Tasks, Context Ring,
@@ -76,7 +83,6 @@ fun TelegramAndroidShell(
     telegramViewModel: TelegramViewModel = viewModel(),
     mikaBridgeCallbacks: MikaBridgeCallbacks? = null,
     mikaWorkspaceContent: (@Composable (onBackToTelegram: () -> Unit) -> Unit)? = null,
-    externalMessagingState: MessagingUiState? = null,
     updateState: AndroidUpdateUiState? = null,
     appAgentSurface: FabushiAppAgentSurface? = null,
     onCheckForUpdates: () -> Unit = {},
@@ -112,11 +118,18 @@ fun TelegramAndroidShell(
     }
 
     val openUrl: (String) -> Unit = { url ->
-        if (isSafeInChatBrowserUrl(url)) {
-            telegramViewModel.openInChatBrowser(url)
-        } else {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        val clean = url.trim()
+        when {
+            isSafeInChatBrowserUrl(clean) -> telegramViewModel.openInChatBrowser(clean)
+            isAllowedExternalDeepLinkScheme(clean) -> {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(clean)))
+                }
+            }
+            else -> {
+                telegramViewModel.showToastBanner(
+                    if (isEnglishLanguage(state.uiLanguage)) "Blocked unsafe URL scheme" else "已拦截不安全的链接协议",
+                )
             }
         }
     }
@@ -124,8 +137,14 @@ fun TelegramAndroidShell(
     val uiStrings = remember(state.uiLanguage) { resolveUiStrings(state.uiLanguage) }
     val isZh = !uiStrings.isEnglish
     val totalUnread = remember(state.chats) { state.chats.filter { !it.isArchived }.sumOf { it.unreadCount } }
+    val reducedMotion = state.themeSettings.chatDetails.reducedMotion
+    var showRailAccountSwitcher by remember { mutableStateOf(false) }
+    var lastActiveChat by remember { mutableStateOf<TelegramChatItem?>(null) }
+    LaunchedEffect(state.activeChat) {
+        if (state.activeChat != null) lastActiveChat = state.activeChat
+    }
 
-    ProvideTelegramTheme(settings = state.themeSettings) {
+    ProvideTelegramTheme(settings = state.themeSettings, customThemes = state.customThemes) {
         CompositionLocalProvider(LocalAppleUiStrings provides uiStrings) {
             val palette = LocalTelegramPalette.current
 
@@ -167,14 +186,6 @@ fun TelegramAndroidShell(
                 return@CompositionLocalProvider
             }
 
-            val showBottomTabBar = when (state.subScreen) {
-                TelegramSubScreen.HOME,
-                TelegramSubScreen.CONTACTS,
-                TelegramSubScreen.BOTFATHER -> true
-                TelegramSubScreen.SETTINGS -> state.settingsPage == TelegramSettingsPage.OVERVIEW
-                else -> false
-            }
-
             val activeTab = when (state.subScreen) {
                 TelegramSubScreen.CONTACTS -> AppleShellTab.CONTACTS
                 TelegramSubScreen.BOTFATHER,
@@ -183,10 +194,26 @@ fun TelegramAndroidShell(
                 TelegramSubScreen.CLOUD_COMPUTER,
                 TelegramSubScreen.MARKETPLACE,
                 TelegramSubScreen.USAGE_CREDITS,
-                TelegramSubScreen.ROUTINES_TASKS -> AppleShellTab.AGENTS
+                TelegramSubScreen.ROUTINES_TASKS,
+                TelegramSubScreen.COMMUNITY,
+                TelegramSubScreen.CONTENT_HUB,
+                TelegramSubScreen.ORCA_WORKSPACE -> AppleShellTab.AGENTS
                 TelegramSubScreen.SETTINGS,
-                TelegramSubScreen.MAGPIE_GATEWAY -> AppleShellTab.SETTINGS
+                TelegramSubScreen.MAGPIE_GATEWAY,
+                TelegramSubScreen.BILLING_SUBSCRIPTIONS -> AppleShellTab.SETTINGS
                 else -> AppleShellTab.MESSAGES
+            }
+
+            val selectShellTab: (AppleShellTab) -> Unit = { tab ->
+                when (tab) {
+                    AppleShellTab.MESSAGES -> telegramViewModel.navigateTo(TelegramSubScreen.HOME)
+                    AppleShellTab.CONTACTS -> telegramViewModel.navigateTo(TelegramSubScreen.CONTACTS)
+                    AppleShellTab.AGENTS -> telegramViewModel.navigateTo(TelegramSubScreen.BOTFATHER)
+                    AppleShellTab.SETTINGS -> telegramViewModel.navigateTo(
+                        TelegramSubScreen.SETTINGS,
+                        TelegramSettingsPage.OVERVIEW,
+                    )
+                }
             }
 
             BoxWithConstraints(
@@ -194,7 +221,11 @@ fun TelegramAndroidShell(
                     .fillMaxSize()
                     .background(palette.appBackground),
             ) {
-                val isWideSplit = maxWidth >= 700.dp
+                val layoutSpec = resolveAdaptiveShellLayout(
+                    widthDp = maxWidth.value.toInt(),
+                    subScreen = state.subScreen,
+                    settingsPage = state.settingsPage,
+                )
 
                 val renderHomePane: @Composable () -> Unit = {
                     TelegramHomeScreen(
@@ -203,6 +234,7 @@ fun TelegramAndroidShell(
                         onToggleArchiveExpanded = telegramViewModel::toggleArchiveExpanded,
                         onGlobalSearchChange = telegramViewModel::setGlobalSearch,
                         onOpenChat = { chatId -> telegramViewModel.openChat(chatId) },
+                        onOpenChatAtMessage = { chatId, msgId -> telegramViewModel.openChat(chatId, jumpToMessageId = msgId) },
                         onToggleSelectChat = telegramViewModel::toggleChatSelection,
                         onClearSelection = telegramViewModel::clearChatSelection,
                         onTogglePinChat = telegramViewModel::togglePinChat,
@@ -216,6 +248,9 @@ fun TelegramAndroidShell(
                         onLockAppNow = telegramViewModel::lockAppNow,
                         onRefreshChats = telegramViewModel::refreshAllFromHost,
                         onOpenWorkspaceDrawer = { telegramViewModel.setWorkspaceDrawerOpen(true) },
+                        onSwitchAccount = telegramViewModel::switchAccount,
+                        onAddAccount = { name, phone, user -> telegramViewModel.addAccount(name, phone, user) },
+                        onOpenStory = telegramViewModel::openStory,
                     )
                 }
 
@@ -330,7 +365,7 @@ fun TelegramAndroidShell(
                         onCycleAudioSpeed = telegramViewModel::cycleAudioSpeed,
                         onStopAudio = telegramViewModel::stopAudioPlayback,
                         onSetAttachmentSheetOpen = telegramViewModel::setComposerAttachmentSheetOpen,
-                        onPatchFabushiBot = { id, name, desc, shape, color, model, appr ->
+                        onPatchFabushiBot = { id, name, desc, shape, color, model, appr, expr ->
                             telegramViewModel.patchFabushiBot(
                                 botId = id,
                                 displayName = name,
@@ -339,6 +374,7 @@ fun TelegramAndroidShell(
                                 avatarColor = color,
                                 preferredModel = model,
                                 approvalMode = appr,
+                                avatarExpression = expr,
                             )
                         },
                         onBindBotComputer = { botId, nodeId, clear ->
@@ -362,73 +398,136 @@ fun TelegramAndroidShell(
                         onOpenBackgroundTaskChat = { cid -> telegramViewModel.openChat(cid) },
                         onResolveAskUiBlock = { msgId, opt -> telegramViewModel.resolveAskUiBlock(activeChat.id, msgId, opt) },
                         onOpenUrl = openUrl,
+                        onInChatSearchNext = telegramViewModel::nextInChatSearchMatch,
+                        onInChatSearchPrev = telegramViewModel::prevInChatSearchMatch,
+                        onConsumeJumpToMessage = telegramViewModel::clearPendingJumpToMessage,
+                        onRequestMediaCache = { mediaId, mime -> telegramViewModel.ensureMediaCached(mediaId, mime) },
+                        onSelectReasoningEffort = telegramViewModel::setSelectedReasoningEffort,
+                        onSubmitAskUiForm = { msgId, vals ->
+                            telegramViewModel.submitAskUiResponse(activeChat.id, msgId, optionId = null, formValues = vals)
+                        },
+                        onReconnectConnector = { connId ->
+                            telegramViewModel.reconnectMarketplaceConnection(connId, targetChatId = activeChat.id.toLongOrNull())
+                        },
+                        onUpdateLocalCardStatus = { cardId, nextStatus ->
+                            activeChat.id.toLongOrNull()?.let { cid ->
+                                telegramViewModel.updateLocalCardStatus(cid, cardId, nextStatus)
+                            }
+                        },
+                        onDeleteLocalCard = { cardId ->
+                            activeChat.id.toLongOrNull()?.let { cid ->
+                                telegramViewModel.deleteLocalCard(cid, cardId)
+                            }
+                        },
+                        onCreateTopic = { title -> telegramViewModel.createOrOpenSideTopic(activeChat.id, title) },
+                        onDeleteTopic = { tid -> telegramViewModel.deleteLocalForumTopic(activeChat.id, tid) },
+                        onBranchSideThread = { msg -> telegramViewModel.branchSideThreadFromMessage(activeChat.id, msg) },
+                        onToggleQueuePaused = { telegramViewModel.toggleQueuePaused(activeChat.id) },
+                        onStopMultiBotLoop = { telegramViewModel.stopMultiBotFloorLoop(activeChat.id) },
+                        onResumeMultiBotLoop = { telegramViewModel.resumeMultiBotFloorLoop(activeChat.id) },
+                        onFetchInstantView = telegramViewModel::fetchInstantView,
+                        onCloseInstantView = telegramViewModel::closeInstantView,
+                        onSendScheduledMessage = { txt, whenMs, online ->
+                            telegramViewModel.sendScheduledMessage(activeChat.id, txt, whenMs, online)
+                        },
+                        onSendScheduledNow = { msgId -> telegramViewModel.sendScheduledMessageNow(activeChat.id, msgId) },
+                        onRefreshScheduledMessages = { telegramViewModel.refreshScheduledMessages(activeChat.id) },
                     )
                 }
 
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // Minimized VoIP Banner (honest unavailable notice if ever non-IDLE)
-                    if (state.callState.phase != CallPhase.IDLE && state.callState.isMinimized) {
-                        TelegramCallOverlay(
-                            callState = state.callState,
-                            onToggleMute = telegramViewModel::toggleCallMute,
-                            onToggleSpeaker = telegramViewModel::toggleCallSpeaker,
-                            onToggleVideo = telegramViewModel::toggleCallVideo,
-                            onToggleScreenShare = telegramViewModel::toggleCallScreenShare,
-                            onToggleMinimize = { telegramViewModel.setCallMinimized(!state.callState.isMinimized) },
-                            onEndCall = telegramViewModel::endCall,
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Persistent 76dp Tablet Navigation Rail on >=700dp (mutually exclusive with phone bottom bar!)
+                    if (layoutSpec.showTabletNavigationRail) {
+                        AppleTabletNavigationRail(
+                            activeTab = activeTab,
+                            unreadMessagesCount = totalUnread,
+                            activeAccount = state.activeAccount,
+                            showSplitToggle = layoutSpec.showWideSplitPane,
+                            splitRailCollapsed = state.splitPaneRailCollapsed,
+                            reducedMotion = reducedMotion,
+                            onOpenWorkspaceDrawer = { telegramViewModel.setWorkspaceDrawerOpen(true) },
+                            onToggleSplitRail = telegramViewModel::toggleSplitPaneRail,
+                            onSelectTab = selectShellTab,
+                            onOpenAccountSwitcher = { showRailAccountSwitcher = true },
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(0.75.dp)
+                                .background(palette.groupedBorder),
                         )
                     }
 
-                    // Minimized MiniApp PiP Banner (crisp vector icon, zero raw emoji)
-                    if (state.miniAppPip.minimized && state.subScreen != TelegramSubScreen.GLOBAL_DHARMA) {
-                        Surface(
-                            color = palette.cardBg,
-                            shadowElevation = 2.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .statusBarsPadding()
-                                .clickable { telegramViewModel.restoreMiniAppFromPip() }
-                                .testTag("telegram-miniapp-pip-banner"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                    Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+
+                        // Minimized MiniApp PiP Banner (crisp vector icon, zero raw emoji)
+                        if (state.miniAppPip.minimized && state.subScreen != TelegramSubScreen.GLOBAL_DHARMA) {
+                            Surface(
+                                color = palette.cardBg,
+                                shadowElevation = 2.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .clickable { telegramViewModel.restoreMiniAppFromPip() }
+                                    .testTag("telegram-miniapp-pip-banner"),
                             ) {
-                                TelegramIcon(TelegramGlyph.DHARMA_WHEEL, tint = palette.goldMerit, size = 18.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "${state.miniAppPip.appTitle} · ${state.miniAppPip.statusText}",
-                                    color = palette.primaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = telegramViewModel::dismissMiniAppPip) {
-                                    Text(uiStrings.done, color = palette.topBarActionColor, fontSize = 12.sp)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.DHARMA_WHEEL, tint = palette.goldMerit, size = 18.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "${state.miniAppPip.appTitle} · ${state.miniAppPip.statusText}",
+                                        color = palette.primaryText,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = telegramViewModel::dismissMiniAppPip) {
+                                        Text(uiStrings.done, color = palette.topBarActionColor, fontSize = 12.sp)
+                                    }
                                 }
                             }
+                            TelegramHairlineDivider()
                         }
-                        TelegramHairlineDivider()
-                    }
 
-                    // Main Content Area — OpenBot Adaptive 2-Column Split on >= 700dp tablets/foldables!
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (isWideSplit && (state.subScreen == TelegramSubScreen.HOME || state.subScreen == TelegramSubScreen.CHAT)) {
-                            Row(modifier = Modifier.fillMaxSize()) {
-                                if (state.splitPaneRailCollapsed) {
-                                    // 76dp OpenBot Collapsed Avatar Rail
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxHeight()
-                                            .width(76.dp)
-                                            .background(palette.topBarBackground)
-                                            .statusBarsPadding()
-                                            .padding(vertical = 10.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
+                        // Main Content Area — Adaptive 2-Column Split (>= 700dp) OR Animated Phone Transitions (< 700dp)
+                        val shellPaneKey = if (layoutSpec.showWideSplitPane) "SPLIT_HOME_CHAT" else state.subScreen.name
+                        AnimatedContent(
+                            targetState = shellPaneKey,
+                            transitionSpec = {
+                                if (reducedMotion || layoutSpec.isTablet) {
+                                    fadeIn(snap(0)) togetherWith fadeOut(snap(0))
+                                } else if (targetState == TelegramSubScreen.CHAT.name) {
+                                    (slideInHorizontally(tween(240)) { it / 3 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutHorizontally(tween(220)) { -it / 6 } + fadeOut(tween(160)))
+                                } else if (initialState == TelegramSubScreen.CHAT.name) {
+                                    (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutHorizontally(tween(240)) { it / 3 } + fadeOut(tween(160)))
+                                } else {
+                                    fadeIn(tween(160)) togetherWith fadeOut(tween(120))
+                                }
+                            },
+                            label = "shellPaneTransition",
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        ) { paneKey ->
+                            if (paneKey == "SPLIT_HOME_CHAT") {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    if (state.splitPaneRailCollapsed) {
+                                        // 76dp OpenBot Collapsed Plush Chat Avatar Rail
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .width(76.dp)
+                                                .background(palette.topBarBackground)
+                                                .statusBarsPadding()
+                                                .padding(vertical = 10.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
                                         Box(
                                             modifier = Modifier
                                                 .size(38.dp)
@@ -466,6 +565,10 @@ fun TelegramAndroidShell(
                                                         isBot = chat.isBot,
                                                         avatarShape = chat.avatarShape,
                                                         avatarColor = chat.avatarColor,
+                                                        avatarExpression = chat.avatarExpression,
+                                                        botExecutionState = chat.botExecutionState,
+                                                        ringKind = if (sel) SidebarPlushRingKind.SELECTED else SidebarPlushRingKind.DEFAULT,
+                                                        reducedMotion = reducedMotion,
                                                     )
                                                 }
                                             }
@@ -509,20 +612,22 @@ fun TelegramAndroidShell(
                                     }
                                 }
                             }
-                        } else {
-                        when (state.subScreen) {
-                            TelegramSubScreen.HOME -> {
-                                renderHomePane()
-                            }
+                            } else {
+                                val targetScreen = runCatching { TelegramSubScreen.valueOf(paneKey) }.getOrDefault(state.subScreen)
+                                when (targetScreen) {
+                                    TelegramSubScreen.HOME -> {
+                                        renderHomePane()
+                                    }
 
-                            TelegramSubScreen.CHAT -> {
-                                val activeChat = state.activeChat
-                                if (activeChat == null) {
-                                    LaunchedEffect(Unit) { telegramViewModel.closeChat() }
-                                } else {
-                                    renderActiveChatPane(activeChat)
-                                }
-                            }
+                                    TelegramSubScreen.CHAT -> {
+                                        // Exit-race guard: use lastActiveChat while CHAT animates out to HOME
+                                        val activeChat = state.activeChat ?: lastActiveChat
+                                        if (activeChat == null) {
+                                            LaunchedEffect(Unit) { telegramViewModel.closeChat() }
+                                        } else {
+                                            renderActiveChatPane(activeChat)
+                                        }
+                                    }
 
                             TelegramSubScreen.MARKETPLACE -> {
                                 MarketplaceScreen(
@@ -543,6 +648,9 @@ fun TelegramAndroidShell(
                                     onInstallAgent = { ag -> telegramViewModel.installMarketplaceAgent(ag) },
                                     onInstallSkill = { sk -> telegramViewModel.installMarketplaceSkill(sk) },
                                     onTryPrompt = telegramViewModel::tryMarketplacePromptInChat,
+                                    onDiagnoseApp = { appId -> telegramViewModel.diagnoseMarketplaceConnection(appId) },
+                                    onReconnectApp = { appId -> telegramViewModel.reconnectMarketplaceConnection(appId) },
+                                    onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
                                 )
                             }
 
@@ -554,6 +662,7 @@ fun TelegramAndroidShell(
                                     onBack = { telegramViewModel.navigateTo(TelegramSubScreen.HOME) },
                                     onSelectRangeDays = telegramViewModel::setUsageRangeDays,
                                     onRefresh = { telegramViewModel.refreshUsageAndCredits() },
+                                    onOpenBilling = { telegramViewModel.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) },
                                 )
                             }
 
@@ -572,6 +681,177 @@ fun TelegramAndroidShell(
                                     onApproveTask = telegramViewModel::approveServerBackgroundTask,
                                     onWakeTask = telegramViewModel::wakeBackgroundTask,
                                     onStopTask = telegramViewModel::stopBackgroundTask,
+                                    onInspectTask = { task ->
+                                        when {
+                                            task.kind == BackgroundTaskKind.MIKA_PHONE ->
+                                                telegramViewModel.navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
+                                            !task.chatId.isNullOrBlank() ->
+                                                telegramViewModel.openChat(task.chatId)
+                                            else ->
+                                                telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE)
+                                        }
+                                    },
+                                )
+                            }
+
+                            TelegramSubScreen.COMMUNITY -> {
+                                CommunityHubScreen(
+                                    state = state,
+                                    isZh = isZh,
+                                    onBack = { telegramViewModel.navigateTo(TelegramSubScreen.HOME) },
+                                    onSelectThemeMode = telegramViewModel::setCommunityTheme,
+                                    onRefreshFeeds = telegramViewModel::refreshCommunityFeeds,
+                                    onLoadFeed = { feedUri, cursor, append, listId ->
+                                        telegramViewModel.loadCommunityFeed(
+                                            feedUri = feedUri,
+                                            cursor = cursor,
+                                            append = append,
+                                            listId = listId,
+                                        )
+                                    },
+                                    onLoadThread = telegramViewModel::loadPostThread,
+                                    onCreatePost = { text, replyTo, quoteUri, threadgate, postgate ->
+                                        telegramViewModel.createCommunityPost(
+                                            text = text,
+                                            replyToUri = replyTo,
+                                            quoteUri = quoteUri,
+                                            threadgate = threadgate,
+                                            postgate = postgate,
+                                        )
+                                    },
+                                    onDeletePost = telegramViewModel::deleteCommunityPost,
+                                    onToggleLike = telegramViewModel::toggleCommunityLike,
+                                    onToggleRepost = telegramViewModel::toggleCommunityRepost,
+                                    onToggleBookmark = telegramViewModel::toggleCommunityBookmark,
+                                    onRefreshNotifications = { telegramViewModel.refreshCommunityNotifications() },
+                                    onSearch = { q -> telegramViewModel.searchCommunity(q) },
+                                    onLoadProfile = telegramViewModel::loadCommunityProfile,
+                                    onToggleFollow = telegramViewModel::toggleCommunityFollow,
+                                    onRefreshBookmarks = telegramViewModel::refreshCommunityBookmarks,
+                                    onRefreshLists = { telegramViewModel.refreshCommunityLists() },
+                                    onRefreshBots = telegramViewModel::refreshCommunityBots,
+                                    onReportContent = telegramViewModel::reportCommunityContent,
+                                    onChatWithBot = { bot ->
+                                        telegramViewModel.openBotByUsername(
+                                            username = bot.handle,
+                                            displayName = bot.displayName,
+                                            description = bot.description,
+                                            botUserId = bot.chatBotId,
+                                            avatarShape = bot.avatarShape,
+                                            avatarColor = bot.avatarColor,
+                                        )
+                                    },
+                                    onOpenUrl = openUrl,
+                                    onLoadServerMediaBlob = telegramViewModel::loadMediaBlob,
+                                    onShowToast = telegramViewModel::showToastBanner,
+                                    onTranslatePost = telegramViewModel::translateCommunityPost,
+                                )
+                            }
+
+                            TelegramSubScreen.BILLING_SUBSCRIPTIONS -> {
+                                BillingSubscriptionHubScreen(
+                                    state = state,
+                                    palette = palette,
+                                    isZh = isZh,
+                                    onBack = { telegramViewModel.navigateTo(TelegramSubScreen.SETTINGS) },
+                                    onRefresh = {
+                                        telegramViewModel.refreshBillingOverview()
+                                        telegramViewModel.refreshBudgets()
+                                        telegramViewModel.refreshApiKeys()
+                                        telegramViewModel.refreshByokProviders()
+                                    },
+                                    onCheckoutSubscription = { planId, rail, seats ->
+                                        telegramViewModel.checkoutSubscription(planId, rail, seats)
+                                    },
+                                    onCheckoutCredits = { amountCents, rail ->
+                                        telegramViewModel.checkoutCredits(amountCents, rail)
+                                    },
+                                    onVerifyGooglePlayIap = telegramViewModel::verifyGooglePlayIap,
+                                    onPayWithCredit = telegramViewModel::paySubscriptionWithCredit,
+                                    onCancelSubscription = telegramViewModel::cancelSubscription,
+                                    onUpdateExtraUsage = telegramViewModel::updateExtraUsage,
+                                    onUpdateAutoRecharge = telegramViewModel::updateAutoRecharge,
+                                    onRedeemCode = telegramViewModel::redeemBillingCode,
+                                    onUpsertBudget = { name, limitCents, policyId, alertPct ->
+                                        telegramViewModel.upsertBudget(
+                                            name = name,
+                                            monthlyLimitCents = limitCents,
+                                            policyId = policyId,
+                                            alertThresholdPct = alertPct,
+                                        )
+                                    },
+                                    onDeleteBudget = telegramViewModel::deleteBudget,
+                                    onCreateApiKey = { name, scopes, expiresDays ->
+                                        telegramViewModel.createApiKey(name, scopes, expiresDays)
+                                    },
+                                    onRevokeApiKey = telegramViewModel::revokeApiKey,
+                                    onUpsertByok = { slug, protocol, baseUrl, apiKey, displayName, models ->
+                                        telegramViewModel.upsertByokProvider(slug, protocol, baseUrl, apiKey, displayName, models)
+                                    },
+                                    onDeleteByok = telegramViewModel::deleteByokProvider,
+                                    onExportCsv = telegramViewModel::exportBillingUsageCsv,
+                                    onClearLastCreatedApiKeySecret = telegramViewModel::clearLastCreatedApiKeySecret,
+                                    onClearLastCheckoutUrl = telegramViewModel::clearLastCheckoutUrl,
+                                    onClearLastExportedCsv = telegramViewModel::clearLastExportedCsv,
+                                    onOpenInChatBrowser = { u -> telegramViewModel.openInChatBrowser(u) },
+                                    onOpenUsageAnalytics = { telegramViewModel.navigateTo(TelegramSubScreen.USAGE_CREDITS) },
+                                    onShowToast = telegramViewModel::showToastBanner,
+                                )
+                            }
+
+                            TelegramSubScreen.CONTENT_HUB -> {
+                                ContentHubScreen(
+                                    state = state,
+                                    palette = palette,
+                                    isZh = isZh,
+                                    onBack = { telegramViewModel.navigateTo(TelegramSubScreen.HOME) },
+                                    onLoadCatalog = telegramViewModel::loadCatalog,
+                                    onUpdateCatalogItemState = telegramViewModel::updateCatalogItemState,
+                                    onLoadLeaderboard = { id -> telegramViewModel.loadCatalogLeaderboard(id) },
+                                    onSubmitReview = telegramViewModel::submitCatalogReview,
+                                    onSetNowPlayingTrack = telegramViewModel::setNowPlayingTrack,
+                                    onRefreshCreations = telegramViewModel::refreshCreations,
+                                    onCreateCreation = telegramViewModel::createCreation,
+                                    onUpdateCreation = { id, title, summary ->
+                                        telegramViewModel.updateCreation(id, title = title, summary = summary)
+                                    },
+                                    onSubmitCreationReview = telegramViewModel::submitCreationForReview,
+                                    onUnpublishCreation = telegramViewModel::unpublishCreation,
+                                    onOpenGlobalDharma = { telegramViewModel.navigateTo(TelegramSubScreen.GLOBAL_DHARMA) },
+                                    onOpenMiniAppPluginId = onOpenMiniAppPluginId,
+                                    onPlayOrToggleMusicTrack = telegramViewModel::playOrToggleCatalogMusicTrack,
+                                )
+                            }
+
+                            TelegramSubScreen.ORCA_WORKSPACE -> {
+                                OrcaWorkspaceScreen(
+                                    state = state,
+                                    palette = palette,
+                                    isZh = isZh,
+                                    onBack = { telegramViewModel.navigateTo(TelegramSubScreen.BOTFATHER) },
+                                    onRefresh = {
+                                        telegramViewModel.refreshRoutinesAndTasks()
+                                        telegramViewModel.refreshMikaSnapshot()
+                                        telegramViewModel.refreshOrcaInbox()
+                                    },
+                                    onToggleFyiCollapsed = telegramViewModel::toggleOrcaFyiCollapsed,
+                                    onDecideInboxItem = telegramViewModel::handleOrcaInboxDecision,
+                                    onOpenChat = { cid -> telegramViewModel.openChat(cid) },
+                                    onCreateBotFromTemplate = { tpl ->
+                                        telegramViewModel.createFabushiBot(
+                                            displayName = if (isZh) tpl.nameZh else tpl.nameEn,
+                                            username = tpl.handleHint,
+                                            description = if (isZh) tpl.descriptionZh else tpl.descriptionEn,
+                                            avatarShape = tpl.avatarShape,
+                                            avatarColor = tpl.avatarColor,
+                                            openAfterCreate = true,
+                                            avatarExpression = tpl.avatarExpression,
+                                            initialDraftPrompt = if (isZh) tpl.starterPromptZh else tpl.starterPromptEn,
+                                        )
+                                    },
+                                    onOpenBot = telegramViewModel::openBotChat,
+                                    onHandoffToBot = telegramViewModel::handoffToBot,
+                                    onOpenRoutines = { telegramViewModel.navigateTo(TelegramSubScreen.ROUTINES_TASKS) },
                                 )
                             }
 
@@ -635,6 +915,12 @@ fun TelegramAndroidShell(
                                     onOpenMarketplace = { telegramViewModel.navigateTo(TelegramSubScreen.MARKETPLACE) },
                                     onOpenUsage = { telegramViewModel.navigateTo(TelegramSubScreen.USAGE_CREDITS) },
                                     onOpenRoutines = { telegramViewModel.navigateTo(TelegramSubScreen.ROUTINES_TASKS) },
+                                    orcaInboxState = state.orcaInboxState,
+                                    onOpenOrca = { telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE) },
+                                    onOpenCommunity = { telegramViewModel.navigateTo(TelegramSubScreen.COMMUNITY) },
+                                    onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
+                                    onOpenBilling = { telegramViewModel.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) },
+                                    onApproveOrcaItem = telegramViewModel::handleOrcaInboxDecision,
                                 )
                             }
 
@@ -678,6 +964,16 @@ fun TelegramAndroidShell(
                                     onOpenUsage = { telegramViewModel.navigateTo(TelegramSubScreen.USAGE_CREDITS) },
                                     onOpenRoutines = { telegramViewModel.navigateTo(TelegramSubScreen.ROUTINES_TASKS) },
                                     onOpenWhatsNew = { telegramViewModel.setWhatsNewVisible(true) },
+                                    onValidateCustomTheme = telegramViewModel::validateCustomThemeJson,
+                                    onSaveCustomTheme = { json -> telegramViewModel.saveCustomThemeJson(json) },
+                                    onDeleteCustomTheme = telegramViewModel::deleteCustomTheme,
+                                    onRefreshCustomThemes = telegramViewModel::refreshCustomThemes,
+                                    onSwitchAccount = telegramViewModel::switchAccount,
+                                    onAddAccount = { name, phone, user -> telegramViewModel.addAccount(name, phone, user) },
+                                    onOpenBilling = { telegramViewModel.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) },
+                                    onOpenCommunity = { telegramViewModel.navigateTo(TelegramSubScreen.COMMUNITY) },
+                                    onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
+                                    onOpenOrca = { telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE) },
                                 )
                             }
 
@@ -692,6 +988,8 @@ fun TelegramAndroidShell(
                                     onEmulateTonConnect = telegramViewModel::emulateTonConnectUri,
                                     onResolveTonConnect = telegramViewModel::resolveTonConnect,
                                     onBack = { telegramViewModel.navigateTo(TelegramSubScreen.SETTINGS) },
+                                    billingState = state.billingState,
+                                    onOpenBilling = { telegramViewModel.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) },
                                 )
                             }
 
@@ -706,6 +1004,7 @@ fun TelegramAndroidShell(
                                     onAskDharmaAi = telegramViewModel::askDharmaAi,
                                     onMinimizeToPip = telegramViewModel::minimizeGlobalDharmaToPip,
                                     onBack = { telegramViewModel.navigateTo(TelegramSubScreen.SETTINGS) },
+                                    uiLanguage = state.uiLanguage,
                                 )
                             }
 
@@ -729,28 +1028,74 @@ fun TelegramAndroidShell(
                                     onBack = { telegramViewModel.navigateTo(TelegramSubScreen.HOME) },
                                 )
                             }
-                        }
-                        }
-                    }
-
-                    // Persistent 4-Tab Mobile Bottom Bar (Desktop v1.6.9 aligned — zero desktop Remote tab)
-                    if (showBottomTabBar) {
-                        ApplePersistentBottomTabBar(
-                            activeTab = activeTab,
-                            unreadMessagesCount = totalUnread,
-                            onSelectTab = { tab ->
-                                when (tab) {
-                                    AppleShellTab.MESSAGES -> telegramViewModel.navigateTo(TelegramSubScreen.HOME)
-                                    AppleShellTab.CONTACTS -> telegramViewModel.navigateTo(TelegramSubScreen.CONTACTS)
-                                    AppleShellTab.AGENTS -> telegramViewModel.navigateTo(TelegramSubScreen.BOTFATHER)
-                                    AppleShellTab.SETTINGS -> telegramViewModel.navigateTo(
-                                        TelegramSubScreen.SETTINGS,
-                                        TelegramSettingsPage.OVERVIEW,
-                                    )
                                 }
-                            },
+                            }
+                        }
+
+                        // Shell-Docked Unified Background Tasks Bar (suppressed when Chat pane is visible to avoid duplicates!)
+                        val showShellBgTasksBar = shouldShowShellBackgroundTasksBar(
+                            layoutSpec = layoutSpec,
+                            subScreen = state.subScreen,
+                            backgroundTasks = state.backgroundTasks,
                         )
+                        val activeNowPlaying = state.contentHubState.nowPlaying
+                        if (showShellBgTasksBar) {
+                            UnifiedBackgroundTasksBar(
+                                tasks = state.backgroundTasks,
+                                palette = palette,
+                                isZh = isZh,
+                                applyNavBarsPadding = !layoutSpec.showPhoneBottomBar && activeNowPlaying == null,
+                                onWakeTask = telegramViewModel::wakeBackgroundTask,
+                                onStopTask = telegramViewModel::stopBackgroundTask,
+                                onInspectTask = { task ->
+                                    when {
+                                        task.kind == BackgroundTaskKind.MIKA_PHONE ->
+                                            telegramViewModel.navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
+                                        !task.chatId.isNullOrBlank() ->
+                                            telegramViewModel.openChat(task.chatId)
+                                        else ->
+                                            telegramViewModel.navigateTo(TelegramSubScreen.ROUTINES_TASKS)
+                                    }
+                                },
+                            )
+                        }
+
+                        // Shell-Docked Persistent Mini Now-Playing Bar (F26)
+                        if (activeNowPlaying != null) {
+                            ContentHubNowPlayingBar(
+                                track = activeNowPlaying,
+                                palette = palette,
+                                isZh = isZh,
+                                applyNavBarsPadding = !layoutSpec.showPhoneBottomBar,
+                                onTogglePlay = telegramViewModel::toggleNowPlayingPlayback,
+                                onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
+                                onDismiss = telegramViewModel::stopNowPlayingTrack,
+                            )
+                        }
+
+                        // Persistent 4-Tab Mobile Bottom Bar on < 700dp (mutually exclusive with Tablet Rail!)
+                        if (layoutSpec.showPhoneBottomBar) {
+                            ApplePersistentBottomTabBar(
+                                activeTab = activeTab,
+                                unreadMessagesCount = totalUnread,
+                                onSelectTab = selectShellTab,
+                            )
+                        }
                     }
+                }
+
+                // Tablet Rail Account Switcher Sheet
+                if (showRailAccountSwitcher) {
+                    MultiAccountPlushSwitcherSheet(
+                        accounts = state.accounts,
+                        activeAccountId = state.activeAccountId,
+                        onSwitchAccount = { id ->
+                            telegramViewModel.switchAccount(id)
+                            showRailAccountSwitcher = false
+                        },
+                        onAddAccount = { name, phone, user -> telegramViewModel.addAccount(name, phone, user) },
+                        onDismiss = { showRailAccountSwitcher = false },
+                    )
                 }
 
                 // Root Overlays
@@ -773,29 +1118,12 @@ fun TelegramAndroidShell(
                         message = mediaMsg.toLegacyChatMessage(),
                         onLoadBlob = telegramViewModel::loadMediaBlob,
                         onClose = { telegramViewModel.openMediaViewer(null) },
+                        cachedLocalPath = mediaMsg.mediaBlobId?.let { state.mediaCacheById[it]?.localPath },
+                        onToast = telegramViewModel::showToastBanner,
                     )
                 }
 
-                TelegramTalkModeOrbOverlay(
-                    orbState = state.talkOrbState,
-                    onClose = { telegramViewModel.setTalkModeOrbVisible(false) },
-                    onSimulateBargeIn = telegramViewModel::triggerTalkModeBargeIn,
-                    onSubmitUtterance = telegramViewModel::submitTalkModeUtterance,
-                )
-
-                if (state.callState.phase != CallPhase.IDLE && !state.callState.isMinimized) {
-                    TelegramCallOverlay(
-                        callState = state.callState,
-                        onToggleMute = telegramViewModel::toggleCallMute,
-                        onToggleSpeaker = telegramViewModel::toggleCallSpeaker,
-                        onToggleVideo = telegramViewModel::toggleCallVideo,
-                        onToggleScreenShare = telegramViewModel::toggleCallScreenShare,
-                        onToggleMinimize = { telegramViewModel.setCallMinimized(!state.callState.isMinimized) },
-                        onEndCall = telegramViewModel::endCall,
-                    )
-                }
-
-                // Desktop v2.1.18 + OpenBot Mobile Root Overlays
+                // Desktop v2.1.18 + v2.2.6+ OpenBot Mobile Root Overlays
                 OpenBotWorkspaceDrawer(
                     visible = state.workspaceDrawerOpen,
                     state = state,
@@ -809,6 +1137,10 @@ fun TelegramAndroidShell(
                     onOpenBots = { telegramViewModel.navigateTo(TelegramSubScreen.BOTFATHER) },
                     onOpenSettings = { telegramViewModel.navigateTo(TelegramSubScreen.SETTINGS, TelegramSettingsPage.OVERVIEW) },
                     onOpenWhatsNew = { telegramViewModel.setWhatsNewVisible(true) },
+                    onOpenCommunity = { telegramViewModel.navigateTo(TelegramSubScreen.COMMUNITY) },
+                    onOpenBilling = { telegramViewModel.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) },
+                    onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
+                    onOpenOrca = { telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE) },
                 )
 
                 state.activeContextSheetChatId?.let { ctxChatId ->
@@ -841,6 +1173,8 @@ fun TelegramAndroidShell(
                     isZh = isZh,
                     onUpdateState = telegramViewModel::updateInChatBrowserState,
                     onDismiss = telegramViewModel::closeInChatBrowser,
+                    onResumeBotTakeover = { telegramViewModel.resumeBrowserTakeover() },
+                    onShowToast = telegramViewModel::showToastBanner,
                 )
 
                 WhatsNewSheet(
@@ -850,8 +1184,25 @@ fun TelegramAndroidShell(
                     onDismiss = { telegramViewModel.setWhatsNewVisible(false) },
                 )
 
-                // Toast Notification Pill (respects bottom tab bar clearance)
+                // Server-Backed Story Viewer Overlay (F33)
+                state.viewingStoryId?.let { sid ->
+                    state.stories.firstOrNull { it.id == sid }?.let { story ->
+                        StoryViewerOverlay(
+                            story = story,
+                            isZh = isZh,
+                            reducedMotion = reducedMotion,
+                            onClose = telegramViewModel::closeStory,
+                        )
+                    }
+                }
+
+                // Toast Notification Pill (respects bottom tab bar + shell-docked bars clearance)
                 state.toastBanner?.let { banner ->
+                    val hasNowPlaying = state.contentHubState.nowPlaying != null
+                    val hasShellBgBar = shouldShowShellBackgroundTasksBar(layoutSpec, state.subScreen, state.backgroundTasks)
+                    val bottomPad = (if (layoutSpec.showPhoneBottomBar) 74 else 72) +
+                        (if (hasNowPlaying) 58 else 0) +
+                        (if (hasShellBgBar) 48 else 0)
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = if (palette.isDark) Color(0xEE2C2C2E) else Color(0xEE1C1C1C),
@@ -859,7 +1210,7 @@ fun TelegramAndroidShell(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = if (showBottomTabBar) 74.dp else 72.dp),
+                            .padding(horizontal = 16.dp, vertical = bottomPad.dp),
                     ) {
                         Text(
                             text = banner,
@@ -947,6 +1298,156 @@ private fun ApplePersistentBottomTabBar(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Persistent 76dp Adaptive Tablet Navigation Rail (`F09`, `width >= 700dp`).
+ * Mutually exclusive with `ApplePersistentBottomTabBar` so canonical `apple-tab-*` test tags remain unique.
+ */
+@Composable
+private fun AppleTabletNavigationRail(
+    activeTab: AppleShellTab,
+    unreadMessagesCount: Int,
+    activeAccount: TelegramAccount?,
+    showSplitToggle: Boolean,
+    splitRailCollapsed: Boolean,
+    reducedMotion: Boolean,
+    onOpenWorkspaceDrawer: () -> Unit,
+    onToggleSplitRail: () -> Unit,
+    onSelectTab: (AppleShellTab) -> Unit,
+    onOpenAccountSwitcher: () -> Unit,
+) {
+    val palette = LocalTelegramPalette.current
+    val strings = LocalAppleUiStrings.current
+    val items = listOf(
+        Triple(AppleShellTab.MESSAGES, TelegramGlyph.CHAT_BUBBLE, strings.tabMessages),
+        Triple(AppleShellTab.CONTACTS, TelegramGlyph.CONTACTS, strings.tabContacts),
+        Triple(AppleShellTab.AGENTS, TelegramGlyph.HERMES_SPARK, strings.tabAgents),
+        Triple(AppleShellTab.SETTINGS, TelegramGlyph.SETTINGS_GEAR, strings.tabSettings),
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(76.dp)
+            .background(palette.topBarBackground)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(vertical = 12.dp, horizontal = 6.dp)
+            .testTag("tablet-nav-rail"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Workspace Drawer trigger
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.inputBg)
+                .clickable(onClick = onOpenWorkspaceDrawer)
+                .testTag("tablet-rail-drawer-button"),
+            contentAlignment = Alignment.Center,
+        ) {
+            TelegramIcon(TelegramGlyph.HAMBURGER, tint = palette.topBarActionColor, size = 18.dp)
+        }
+
+        if (showSplitToggle) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(palette.inputBg)
+                    .clickable(onClick = onToggleSplitRail)
+                    .testTag("tablet-rail-split-toggle"),
+                contentAlignment = Alignment.Center,
+            ) {
+                TelegramIcon(
+                    glyph = if (splitRailCollapsed) TelegramGlyph.CHEVRON_RIGHT else TelegramGlyph.CHEVRON_LEFT,
+                    tint = palette.secondaryText,
+                    size = 16.dp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+
+        // 4 Primary Destinations (carries apple-bottom-nav-bar + apple-tab-* when bottom bar is hidden on tablet)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .testTag("apple-bottom-nav-bar"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items.forEach { (tab, glyph, label) ->
+                val selected = tab == activeTab
+                val tint = if (selected) palette.primaryAccent else palette.secondaryText
+                val tag = when (tab) {
+                    AppleShellTab.MESSAGES -> "apple-tab-messages"
+                    AppleShellTab.CONTACTS -> "apple-tab-contacts"
+                    AppleShellTab.AGENTS -> "apple-tab-agents"
+                    AppleShellTab.SETTINGS -> "apple-tab-settings"
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) palette.primaryAccent.copy(alpha = 0.14f) else Color.Transparent)
+                        .clickable { onSelectTab(tab) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp)
+                        .testTag(tag),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        TelegramIcon(glyph = glyph, tint = tint, size = 21.dp)
+                        if (tab == AppleShellTab.MESSAGES && unreadMessagesCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .clip(CircleShape)
+                                    .background(palette.unreadBadgeActive)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = if (unreadMessagesCount > 99) "99+" else "$unreadMessagesCount",
+                                    color = palette.unreadBadgeContent,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = label,
+                        color = tint,
+                        fontSize = 10.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Bottom Account Plush Switcher (`F10`)
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onOpenAccountSwitcher)
+                .testTag("tablet-rail-account-switcher"),
+            contentAlignment = Alignment.Center,
+        ) {
+            FlowerFruitPlushAvatar(
+                seed = activeAccount?.id ?: "default-account",
+                size = 36.dp,
+                ringKind = SidebarPlushRingKind.RAISED,
+                isDark = palette.isDark,
+                reducedMotion = reducedMotion,
+            )
         }
     }
 }
@@ -1181,12 +1682,22 @@ private fun ContactQuickActionRow(
 @Composable
 private fun TelegramCallsHistoryScreen(onBack: () -> Unit) {
     val palette = LocalTelegramPalette.current
+    val strings = LocalAppleUiStrings.current
     BackHandler(onBack = onBack)
     Column(modifier = Modifier.fillMaxSize().background(palette.groupedBackground)) {
-        WorkspaceTopBar("通话记录", "音视频通话服务暂不可用", TelegramGlyph.PHONE_CALL, onBack)
+        WorkspaceTopBar(
+            title = if (strings.isEnglish) "Calls" else "通话记录",
+            subtitle = if (strings.isEnglish) "VoIP transport unavailable" else "音视频通话服务暂不可用",
+            glyph = TelegramGlyph.PHONE_CALL,
+            onBack = onBack,
+        )
         Box(modifier = Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
             Text(
-                text = "当前服务端未开启原生 WebRTC 音视频通话，暂无通话记录。",
+                text = if (strings.isEnglish) {
+                    "Native WebRTC calling is not enabled on this server. No call records are available."
+                } else {
+                    "当前服务端未开启原生 WebRTC 音视频通话，暂无通话记录。"
+                },
                 color = palette.secondaryText,
                 fontSize = 14.sp,
             )
@@ -1294,6 +1805,10 @@ internal fun publishTelegramSemanticSurface(
     registerButton("telegram.nav.magpie", "Magpie AI Gateway") { vm.navigateTo(TelegramSubScreen.MAGPIE_GATEWAY) }
     registerButton("telegram.nav.computer", "远程控制中心") { vm.navigateTo(TelegramSubScreen.CLOUD_COMPUTER) }
     registerButton("telegram.nav.mika", "Mika 手机操控工作台") { vm.navigateTo(TelegramSubScreen.MIKA_WORKSPACE) }
+    registerButton("telegram.nav.community", "Bluesky 社区") { vm.navigateTo(TelegramSubScreen.COMMUNITY) }
+    registerButton("telegram.nav.billing", "订阅与计费") { vm.navigateTo(TelegramSubScreen.BILLING_SUBSCRIPTIONS) }
+    registerButton("telegram.nav.content_hub", "内容与创作中心") { vm.navigateTo(TelegramSubScreen.CONTENT_HUB) }
+    registerButton("telegram.nav.orca", "Orca 收件箱与画廊") { vm.navigateTo(TelegramSubScreen.ORCA_WORKSPACE) }
     registerButton("telegram.nav.settings", "设置") { vm.navigateTo(TelegramSubScreen.SETTINGS) }
 
     state.chats.take(15).forEach { chat ->
@@ -1325,3 +1840,167 @@ internal fun publishTelegramSemanticSurface(
         )
     }
 }
+
+private val SAFE_EXTERNAL_DEEP_LINK_SCHEMES: Set<String> = setOf("tg", "ton", "tc", "fabushi", "mailto")
+
+internal fun isAllowedExternalDeepLinkScheme(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+    val colonIdx = trimmed.indexOf(':')
+    if (colonIdx <= 0) return false
+    val scheme = trimmed.substring(0, colonIdx).lowercase(java.util.Locale.ROOT)
+    return scheme in SAFE_EXTERNAL_DEEP_LINK_SCHEMES
+}
+
+/**
+ * Pure-JVM shell docking guard: renders the shell-level `UnifiedBackgroundTasksBar` strictly ONLY
+ * when active tasks exist AND the chat pane (which already mounts `BackgroundTasksComposerBar`)
+ * is NOT visible, preventing duplicate task bars on phone CHAT or tablet split-pane views.
+ */
+internal fun shouldShowShellBackgroundTasksBar(
+    layoutSpec: AdaptiveShellLayoutSpec,
+    subScreen: TelegramSubScreen,
+    backgroundTasks: List<BackgroundTaskItem>,
+): Boolean {
+    val isChatPaneVisible = layoutSpec.showWideSplitPane || subScreen == TelegramSubScreen.CHAT
+    return !isChatPaneVisible && backgroundTasks.any { it.status.isActive }
+}
+
+/**
+ * Apple-styled conversation / secret-chat creation dialog (relocated from retired TelegramDrawer.kt).
+ */
+@Composable
+fun CreateConversationOrSecretDialog(
+    kind: ConversationKind?,
+    onDismiss: () -> Unit,
+    onCreateGroupOrChannel: (ConversationKind, String, String, Boolean) -> Unit,
+    onCreateSecretChat: (String) -> Unit,
+) {
+    if (kind == null) return
+    val palette = LocalTelegramPalette.current
+    val strings = LocalAppleUiStrings.current
+    var title by remember(kind) { mutableStateOf("") }
+    var desc by remember(kind) { mutableStateOf("") }
+    var forumTopicsEnabled by remember(kind) { mutableStateOf(false) }
+
+    val canSubmit = title.isNotBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.modalBg,
+        titleContentColor = palette.primaryText,
+        textContentColor = palette.primaryText,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val glyph = when (kind) {
+                    ConversationKind.SECRET -> TelegramGlyph.SECRET_SHIELD
+                    ConversationKind.CHANNEL -> TelegramGlyph.COMPOSE_SQUARE_PEN
+                    else -> TelegramGlyph.CONTACTS
+                }
+                TelegramIcon(glyph = glyph, tint = palette.primaryAccent, size = 20.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    when (kind) {
+                        ConversationKind.SECRET -> strings.newSecretChatAction
+                        ConversationKind.CHANNEL -> strings.newChannelAction
+                        else -> strings.newGroupAction
+                    },
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = {
+                        Text(
+                            if (kind == ConversationKind.SECRET) {
+                                if (strings.isEnglish) "Peer @username or display name" else "对方 @用户名或昵称"
+                            } else {
+                                if (strings.isEnglish) "Name" else "名称"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = palette.primaryText,
+                        unfocusedTextColor = palette.primaryText,
+                        cursorColor = palette.searchCursorColor,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (kind != ConversationKind.SECRET) {
+                    OutlinedTextField(
+                        value = desc,
+                        onValueChange = { desc = it },
+                        label = { Text(if (strings.isEnglish) "Description (optional)" else "简介说明（可选）") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = palette.primaryText,
+                            unfocusedTextColor = palette.primaryText,
+                            cursorColor = palette.searchCursorColor,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Text(
+                        text = if (strings.isEnglish) {
+                            "Requires a server with E2EE prekey support. Uses X3DH (X25519 + Ed25519) key agreement and Double Ratchet encryption."
+                        } else {
+                            "需连接支持 E2EE 预密钥的服务器，采用 X3DH (X25519 + Ed25519) 密钥协商与 Double Ratchet 双棘轮加密。"
+                        },
+                        fontSize = 13.sp,
+                        color = palette.secondaryText,
+                    )
+                }
+                if (kind == ConversationKind.GROUP) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { forumTopicsEnabled = !forumTopicsEnabled }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TelegramIcon(
+                            glyph = if (forumTopicsEnabled) TelegramGlyph.CHECK_CIRCLE else TelegramGlyph.CIRCLE_OUTLINE,
+                            tint = if (forumTopicsEnabled) palette.primaryAccent else palette.secondaryText,
+                            size = 20.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (strings.isEnglish) "Enable Forum Topics" else "启用超级群组多话题模式",
+                            fontSize = 14.sp,
+                            color = palette.primaryText,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = canSubmit,
+                onClick = {
+                    val cleanTitle = title.trim()
+                    if (kind == ConversationKind.SECRET) {
+                        onCreateSecretChat(cleanTitle)
+                    } else {
+                        onCreateGroupOrChannel(kind, cleanTitle, desc.trim(), forumTopicsEnabled)
+                    }
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.primaryAccent,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text(if (strings.isEnglish) "Create" else "创建")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancel, color = palette.topBarActionColor)
+            }
+        },
+    )
+}
+

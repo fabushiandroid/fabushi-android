@@ -11,8 +11,8 @@ android {
         applicationId 'com.ombhrum.fabushi'
         minSdk 29
         targetSdk 37
-        versionCode = (project.findProperty('versionCode') ?: '20500').toString().toInteger()
-        versionName = (project.findProperty('versionName') ?: '2.5.0').toString()
+        versionCode = (project.findProperty('versionCode') ?: '20600').toString().toInteger()
+        versionName = (project.findProperty('versionName') ?: '2.6.0').toString()
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         vectorDrawables { useSupportLibrary true }
         buildConfigField 'boolean', 'GITHUB_UPDATES_ENABLED', 'false'
@@ -116,6 +116,9 @@ dependencies {
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
     implementation 'com.squareup.okhttp3:okhttp:5.4.0'
     implementation 'com.android.billingclient:billing-ktx:9.1.0'
+    implementation 'org.commonmark:commonmark:0.30.1'
+    implementation 'org.commonmark:commonmark-ext-gfm-tables:0.30.1'
+    implementation 'org.commonmark:commonmark-ext-gfm-strikethrough:0.30.1'
 
     debugImplementation 'androidx.compose.ui:ui-tooling'
     debugImplementation 'androidx.compose.ui:ui-test-manifest'

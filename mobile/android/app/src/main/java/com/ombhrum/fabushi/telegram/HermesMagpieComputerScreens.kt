@@ -71,6 +71,12 @@ fun BotFatherWorkspaceScreen(
     onOpenMarketplace: () -> Unit = {},
     onOpenUsage: () -> Unit = {},
     onOpenRoutines: () -> Unit = {},
+    orcaInboxState: OrcaInboxUiState = OrcaInboxUiState(),
+    onOpenOrca: () -> Unit = {},
+    onOpenCommunity: () -> Unit = {},
+    onOpenContentHub: () -> Unit = {},
+    onOpenBilling: () -> Unit = {},
+    onApproveOrcaItem: (OrcaInboxItem, Boolean) -> Unit = { _, _ -> },
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -137,37 +143,141 @@ fun BotFatherWorkspaceScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // 0. OpenBot Workspace Quick Access Strip (Marketplace / Usage / Routines)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(
-                        (if (strings.isEnglish) "Marketplace" else "应用市场") to onOpenMarketplace,
-                        (if (strings.isEnglish) "Usage" else "用量报表") to onOpenUsage,
-                        (if (strings.isEnglish) "Routines" else "定时与审批") to onOpenRoutines,
-                    ).forEach { (label, action) ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.cardBg,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable(onClick = action),
+            // 0a. Compact Pinned Orca "Needs You" Strip (NEVER hidden when approvals/confirmations exist!)
+            if (orcaInboxState.needsYouItems.isNotEmpty()) {
+                item {
+                    val topNeeds = orcaInboxState.needsYouItems.first()
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.warningSoftBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(0.75.dp, palette.warningColor.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                            .testTag("bots-orca-needs-you-strip"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier.padding(vertical = 11.dp, horizontal = 6.dp),
-                                contentAlignment = Alignment.Center,
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = label,
-                                    color = palette.primaryText,
+                                    text = if (strings.isEnglish) {
+                                        "Needs You (${orcaInboxState.needsYouItems.size}) · ${topNeeds.title}"
+                                    } else {
+                                        "待你处理 (${orcaInboxState.needsYouItems.size}) · ${topNeeds.title}"
+                                    },
+                                    color = palette.warningTextColor,
+                                    fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                TextButton(onClick = onOpenOrca) {
+                                    Text(if (strings.isEnglish) "All" else "全部", fontSize = 12.sp)
+                                }
+                            }
+                            if (topNeeds.summary.isNotBlank()) {
+                                Text(
+                                    text = topNeeds.summary,
+                                    color = palette.primaryText,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onApproveOrcaItem(topNeeds, true) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.approveActionBg, contentColor = Color.White),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (strings.isEnglish) "Approve" else "批准", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onApproveOrcaItem(topNeeds, false) },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (strings.isEnglish) "Decline" else "拒绝", color = palette.destructiveRed, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0b. Flagship Super-App Quick Access Strip (Orca / Community / Content Hub / Billing + Marketplace / Usage / Routines)
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val orcaBadge = if (orcaInboxState.needsYouItems.isNotEmpty()) " (${orcaInboxState.needsYouItems.size})" else ""
+                        listOf(
+                            ((if (strings.isEnglish) "Orca" else "Orca") + orcaBadge) to onOpenOrca,
+                            (if (strings.isEnglish) "Community" else "社区") to onOpenCommunity,
+                            (if (strings.isEnglish) "Content" else "内容中心") to onOpenContentHub,
+                            (if (strings.isEnglish) "Billing" else "订阅计费") to onOpenBilling,
+                        ).forEach { (label, action) ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.cardBg,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(onClick = action),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = palette.primaryText,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            (if (strings.isEnglish) "Marketplace" else "应用市场") to onOpenMarketplace,
+                            (if (strings.isEnglish) "Usage" else "用量报表") to onOpenUsage,
+                            (if (strings.isEnglish) "Routines" else "定时与审批") to onOpenRoutines,
+                        ).forEach { (label, action) ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.cardBg,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(onClick = action),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = palette.primaryText,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }

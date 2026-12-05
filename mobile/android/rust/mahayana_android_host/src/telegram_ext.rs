@@ -16,7 +16,9 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::Mutex;
 
 pub const DEFAULT_DESKTOP_SERVER_URL: &str = "http://34.46.77.133:8080";
@@ -312,7 +314,7 @@ pub(crate) fn clear_server_session_and_caches_if_token_matches(
 // Parameter & URL Helpers (Dual camelCase + snake_case)
 // ============================================================================
 
-fn param_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn param_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| {
         params
             .get(*k)
@@ -322,12 +324,12 @@ fn param_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn param_str_raw<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn param_str_raw<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|k| params.get(*k).and_then(Value::as_str))
 }
 
-fn param_id_string(params: &Value, keys: &[&str]) -> Option<String> {
+pub(crate) fn param_id_string(params: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| {
         params.get(*k).and_then(|v| {
             v.as_i64()
@@ -343,7 +345,7 @@ fn param_id_string(params: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn param_i64(params: &Value, keys: &[&str]) -> Option<i64> {
+pub(crate) fn param_i64(params: &Value, keys: &[&str]) -> Option<i64> {
     keys.iter().find_map(|k| {
         params.get(*k).and_then(|v| {
             v.as_i64()
@@ -353,7 +355,7 @@ fn param_i64(params: &Value, keys: &[&str]) -> Option<i64> {
     })
 }
 
-fn param_u64(params: &Value, keys: &[&str]) -> Option<u64> {
+pub(crate) fn param_u64(params: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| {
         params.get(*k).and_then(|v| {
             v.as_u64()
@@ -363,41 +365,66 @@ fn param_u64(params: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
-fn param_bool(params: &Value, keys: &[&str]) -> Option<bool> {
+pub(crate) fn param_bool(params: &Value, keys: &[&str]) -> Option<bool> {
     keys.iter()
         .find_map(|k| params.get(*k).and_then(Value::as_bool))
 }
 
-fn param_val<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+pub(crate) fn param_val<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter()
         .find_map(|k| params.get(*k).filter(|v| !v.is_null()))
 }
 
-fn insert_opt_str(map: &mut Map<String, Value>, target: &str, params: &Value, keys: &[&str]) {
+pub(crate) fn insert_opt_str(
+    map: &mut Map<String, Value>,
+    target: &str,
+    params: &Value,
+    keys: &[&str],
+) {
     if let Some(s) = param_str(params, keys) {
         map.insert(target.to_string(), Value::String(s.to_string()));
     }
 }
 
-fn insert_opt_i64(map: &mut Map<String, Value>, target: &str, params: &Value, keys: &[&str]) {
+pub(crate) fn insert_opt_i64(
+    map: &mut Map<String, Value>,
+    target: &str,
+    params: &Value,
+    keys: &[&str],
+) {
     if let Some(n) = param_i64(params, keys) {
         map.insert(target.to_string(), json!(n));
     }
 }
 
-fn insert_opt_u64(map: &mut Map<String, Value>, target: &str, params: &Value, keys: &[&str]) {
+pub(crate) fn insert_opt_u64(
+    map: &mut Map<String, Value>,
+    target: &str,
+    params: &Value,
+    keys: &[&str],
+) {
     if let Some(n) = param_u64(params, keys) {
         map.insert(target.to_string(), json!(n));
     }
 }
 
-fn insert_opt_bool(map: &mut Map<String, Value>, target: &str, params: &Value, keys: &[&str]) {
+pub(crate) fn insert_opt_bool(
+    map: &mut Map<String, Value>,
+    target: &str,
+    params: &Value,
+    keys: &[&str],
+) {
     if let Some(b) = param_bool(params, keys) {
         map.insert(target.to_string(), Value::Bool(b));
     }
 }
 
-fn insert_opt_val(map: &mut Map<String, Value>, target: &str, params: &Value, keys: &[&str]) {
+pub(crate) fn insert_opt_val(
+    map: &mut Map<String, Value>,
+    target: &str,
+    params: &Value,
+    keys: &[&str],
+) {
     if let Some(v) = param_val(params, keys) {
         map.insert(target.to_string(), v.clone());
     }
@@ -1233,6 +1260,37 @@ pub fn handle_calls_rpc(
 
 pub fn handle_server_rpc(
     db: &Mutex<Connection>,
+    submethod: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    handle_server_rpc_inner(db, None, submethod, params)
+}
+
+pub fn handle_server_rpc_with_data_dir(
+    db: &Mutex<Connection>,
+    app_data_dir: &Path,
+    submethod: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    handle_server_rpc_inner(db, Some(app_data_dir), submethod, params)
+}
+
+/// Top-level `marketplace.*` Tier-1 lock-free RPC handler (`F23`, `E15`).
+pub fn handle_marketplace_rpc(
+    db: &Mutex<Connection>,
+    submethod: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    match submethod {
+        "diagnoseConnection" => handle_marketplace_diagnose(db, params),
+        "reconnectConnection" => handle_marketplace_reconnect(db, params),
+        other => Err(format!("Unsupported marketplace method: {other}")),
+    }
+}
+
+fn handle_server_rpc_inner(
+    db: &Mutex<Connection>,
+    app_data_dir: Option<&Path>,
     submethod: &str,
     params: &Value,
 ) -> Result<Value, String> {
@@ -4243,8 +4301,871 @@ pub fn handle_server_rpc(
             )
         }
 
+        // ====================================================================
+        // Desktop v2.2.6+ Parity: Media Disk Cache, Connector Diagnostics,
+        // IM Parity (Translate / Instant View / Scheduled / Topics / Stories)
+        // & Honest Server-Backed E2EE Hooks
+        // ====================================================================
+        "downloadMediaCached" => {
+            let data_dir = app_data_dir.ok_or_else(|| {
+                "downloadMediaCached requires host app_data_dir context".to_string()
+            })?;
+            handle_download_media_cached(db, data_dir, params)
+        }
+
+        "marketplaceDiagnoseConnection" => handle_marketplace_diagnose(db, params),
+        "marketplaceReconnectConnection" => handle_marketplace_reconnect(db, params),
+
+        "translateMessage" => {
+            let to_lang = param_str(
+                params,
+                &["targetLang", "target_lang", "toLang", "to_lang", "targetLanguage"],
+            )
+            .ok_or_else(|| "translateMessage requires 'targetLang' or 'to_lang'".to_string())?;
+            let mut body = Map::new();
+            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
+            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            insert_opt_str(&mut body, "text", params, &["text"]);
+            body.insert("to_lang".into(), Value::String(to_lang.to_string()));
+            body.insert("target_lang".into(), Value::String(to_lang.to_string()));
+            if let Some(from) = param_str(params, &["sourceLang", "source_lang", "fromLang", "from_lang"]) {
+                body.insert("from_lang".into(), Value::String(from.to_string()));
+                body.insert("source_lang".into(), Value::String(from.to_string()));
+            }
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                "/api/v1/messages/translate",
+                Some(Value::Object(body)),
+                None,
+                25,
+            )
+        }
+
+        "fetchInstantView" => {
+            let url = param_str(params, &["url"])
+                .ok_or_else(|| "fetchInstantView requires 'url'".to_string())?;
+            validate_http_url_with_host(url)?;
+            let get_path = format!("/api/v1/iv/fetch?url={}", url_encode_query(url));
+            let primary = authed_http_status_no_wipe(db, params, "GET", &get_path, None, &[], 20)?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb = authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    "/api/v1/iv/fetch",
+                    Some(json!({ "url": url })),
+                    &[],
+                    20,
+                )?;
+                fb.into_result("/api/v1/iv/fetch")
+            } else {
+                primary.into_result(&get_path)
+            }
+        }
+
+        "listScheduled" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listScheduled requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            authed_http_json(
+                db,
+                params,
+                "GET",
+                &format!("/api/v1/chats/{enc}/scheduled"),
+                None,
+                None,
+                15,
+            )
+        }
+
+        "sendScheduled" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "sendScheduled requires 'chatId'".to_string())?;
+            let text = param_str(params, &["text"])
+                .ok_or_else(|| "sendScheduled requires non-empty 'text'".to_string())?;
+            let raw_sched = param_i64(
+                params,
+                &["scheduledAtMs", "scheduled_at_ms", "scheduleDate", "schedule_date"],
+            )
+            .ok_or_else(|| "sendScheduled requires 'scheduleDate' or 'scheduledAtMs'".to_string())?;
+            if raw_sched <= 0 {
+                return Err("INVALID_SCHEDULE_DATE: schedule timestamp must be positive".into());
+            }
+            let scheduled_at_ms = if raw_sched < 10_000_000_000 {
+                raw_sched.saturating_mul(1000)
+            } else {
+                raw_sched
+            };
+
+            let mut body = Map::new();
+            body.insert("text".into(), Value::String(text.to_string()));
+            body.insert("scheduled_at_ms".into(), json!(scheduled_at_ms));
+            body.insert("schedule_date".into(), json!(scheduled_at_ms / 1000));
+            insert_opt_bool(&mut body, "send_when_online", params, &["sendWhenOnline", "send_when_online"]);
+            insert_opt_i64(
+                &mut body,
+                "schedule_repeat_period",
+                params,
+                &["scheduleRepeatPeriod", "schedule_repeat_period"],
+            );
+            insert_opt_bool(&mut body, "silent", params, &["silent"]);
+            insert_opt_i64(&mut body, "topic_id", params, &["topicId", "topic_id"]);
+
+            let enc = url_encode_path_segment(&chat_id);
+            let primary_path = format!("/api/v1/chats/{enc}/scheduled");
+            let primary = authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                &primary_path,
+                Some(Value::Object(body.clone())),
+                &[],
+                20,
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/chats/{enc}/messages");
+                let fb = authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    &fb_path,
+                    Some(Value::Object(body)),
+                    &[],
+                    20,
+                )?;
+                fb.into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
+        }
+
+        "sendScheduledNow" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "sendScheduledNow requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id"])
+                .ok_or_else(|| "sendScheduledNow requires 'messageId'".to_string())?;
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/chats/{enc_chat}/scheduled/{enc_msg}/send-now"),
+                Some(json!({})),
+                None,
+                20,
+            )
+        }
+
+        "listTopics" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listTopics requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            authed_http_json(
+                db,
+                params,
+                "GET",
+                &format!("/api/v1/chats/{enc}/topics"),
+                None,
+                None,
+                15,
+            )
+        }
+
+        "createTopic" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "createTopic requires 'chatId'".to_string())?;
+            let title = param_str(params, &["title", "name"])
+                .ok_or_else(|| "createTopic requires non-empty 'title'".to_string())?;
+            let mut body = Map::new();
+            body.insert("title".into(), Value::String(title.to_string()));
+            insert_opt_u64(&mut body, "icon_color", params, &["iconColor", "icon_color"]);
+            insert_opt_u64(&mut body, "icon_emoji_id", params, &["iconEmojiId", "icon_emoji_id"]);
+            insert_opt_str(&mut body, "icon_emoji", params, &["iconEmoji", "icon_emoji"]);
+            let enc = url_encode_path_segment(&chat_id);
+            authed_http_json(
+                db,
+                params,
+                "POST",
+                &format!("/api/v1/chats/{enc}/topics"),
+                Some(Value::Object(body)),
+                None,
+                20,
+            )
+        }
+
+        "listStories" => {
+            authed_http_json(db, params, "GET", "/api/v1/stories", None, None, 15)
+        }
+
+        "e2eeStatus" => handle_server_e2ee_status(db, params),
+        "publishPrekeys" => handle_server_publish_prekeys(db, params),
+        "initSecretChat" => handle_server_init_secret_chat(db, params),
+
         other => Err(format!("Unsupported telegram.server method: {other}")),
     }
+}
+
+// ============================================================================
+// Desktop v2.2.6+ Helpers: Marketplace Diagnostics, Media Disk Cache & Server E2EE
+// ============================================================================
+
+fn validate_http_url_with_host(url: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "INVALID_URL_SCHEME: fetchInstantView only allows valid http:// or https:// URLs"
+                .into(),
+        );
+    }
+    let after_scheme = if url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else {
+        return Err(
+            "INVALID_URL_SCHEME: fetchInstantView only allows valid http:// or https:// URLs"
+                .into(),
+        );
+    };
+
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() {
+        return Err("INVALID_URL: fetchInstantView URL missing host".into());
+    }
+    if authority.contains('\\') {
+        return Err("INVALID_URL: fetchInstantView URL contains backslash in authority".into());
+    }
+
+    let hostport = match authority.split_once('@') {
+        Some((_, rest)) => {
+            if rest.contains('@') {
+                return Err(
+                    "INVALID_URL: fetchInstantView URL contains multiple '@' in authority".into(),
+                );
+            }
+            rest
+        }
+        None => authority,
+    };
+    if hostport.is_empty() {
+        return Err("INVALID_URL: fetchInstantView URL missing host".into());
+    }
+
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        let Some(close_bracket) = rest.find(']') else {
+            return Err("INVALID_URL: fetchInstantView URL has malformed IPv6 host".into());
+        };
+        let ipv6 = &rest[..close_bracket];
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("INVALID_URL: fetchInstantView URL has invalid IPv6 host".into());
+        }
+        let after_bracket = &rest[close_bracket + 1..];
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return Err("INVALID_URL: fetchInstantView URL has malformed host authority".into());
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("INVALID_URL: fetchInstantView URL has invalid port".into());
+            }
+            match port_str.parse::<u16>() {
+                Ok(port) if port != 0 => {}
+                _ => return Err("INVALID_URL: fetchInstantView URL has invalid port".into()),
+            }
+        }
+        ipv6
+    } else {
+        let h = match hostport.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("INVALID_URL: fetchInstantView URL has invalid port".into());
+                }
+                match port_str.parse::<u16>() {
+                    Ok(port) if port != 0 => {}
+                    _ => return Err("INVALID_URL: fetchInstantView URL has invalid port".into()),
+                }
+                h
+            }
+            None => hostport,
+        };
+        if h.contains([':', '\\', '[', ']', '@']) {
+            return Err("INVALID_URL: fetchInstantView URL has malformed host".into());
+        }
+        h
+    };
+
+    if host.is_empty() || host == "." || host == ".." {
+        return Err("INVALID_URL: fetchInstantView URL missing valid host".into());
+    }
+    Ok(())
+}
+
+fn normalize_marketplace_diag_outcome(
+    connection_id: &str,
+    outcome: HttpStatusOutcome,
+) -> Result<Value, String> {
+    let detail_raw = parse_http_error_detail(&outcome.raw_text);
+    let lower_detail = detail_raw.to_ascii_lowercase();
+    let lower_raw = outcome.raw_text.to_ascii_lowercase();
+    let json_code = outcome
+        .json
+        .as_ref()
+        .and_then(|v| {
+            v.get("code")
+                .or_else(|| v.get("error_code"))
+                .or_else(|| v.get("errorCode"))
+                .or_else(|| v.get("status"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let matches_reauth_marker = |s: &str| {
+        s.contains("needs_reauth")
+            || s.contains("http_401")
+            || s.contains("http_403")
+            || s.contains("unauthorized")
+            || s.contains("bad_credentials")
+            || s.contains("probe_failed")
+    };
+    let is_reauth_422 = outcome.status == 422
+        && (matches_reauth_marker(&lower_detail)
+            || matches_reauth_marker(&json_code)
+            || matches_reauth_marker(&lower_raw));
+
+    if outcome.status == 401 || outcome.status == 403 || is_reauth_422 {
+        let sanitized_err = crate::resilience::sanitize_error_default(detail_raw.trim());
+        return Ok(json!({
+            "ok": false,
+            "connectionId": connection_id,
+            "healthy": false,
+            "status": "needs_reauth",
+            "needsReauth": true,
+            "refreshTokenPreserved": true,
+            "httpStatus": outcome.status,
+            "error": sanitized_err,
+        }));
+    }
+
+    if !(200..300).contains(&outcome.status) {
+        return Err(format!("HTTP {}: {}", outcome.status, detail_raw.trim()));
+    }
+
+    let mut val = outcome.json.unwrap_or_else(|| json!({ "ok": true }));
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("connectionId".to_string())
+            .or_insert_with(|| Value::String(connection_id.to_string()));
+        let status_str = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                obj.get("connection")
+                    .and_then(|c| c.get("status"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("connected")
+            .to_string();
+        let needs_reauth = obj
+            .get("needsReauth")
+            .or_else(|| obj.get("needs_reauth"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| status_str.eq_ignore_ascii_case("needs_reauth"));
+        let healthy = obj
+            .get("healthy")
+            .and_then(Value::as_bool)
+            .unwrap_or(!needs_reauth && !status_str.eq_ignore_ascii_case("error"));
+        obj.entry("healthy".to_string())
+            .or_insert_with(|| Value::Bool(healthy));
+        obj.entry("status".to_string())
+            .or_insert_with(|| Value::String(status_str));
+        obj.entry("needsReauth".to_string())
+            .or_insert_with(|| Value::Bool(needs_reauth));
+        obj.entry("refreshTokenPreserved".to_string())
+            .or_insert_with(|| Value::Bool(true));
+        obj.entry("httpStatus".to_string())
+            .or_insert_with(|| json!(outcome.status));
+    }
+    Ok(val)
+}
+
+fn handle_marketplace_diagnose(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let conn_id = param_str(params, &["connectionId", "connection_id", "appId", "app_id", "id"])
+        .ok_or_else(|| "marketplace.diagnoseConnection requires 'connectionId'".to_string())?;
+    let enc = url_encode_path_segment(conn_id);
+    let diag_path = format!("/api/v1/marketplace/connections/{enc}/diagnose");
+    let primary =
+        authed_http_status_no_wipe(db, params, "POST", &diag_path, Some(json!({})), &[], 20)?;
+    let outcome = if primary.is_not_found_or_not_allowed() {
+        let probe_path = format!("/api/v1/marketplace/connections/{enc}/probe");
+        authed_http_status_no_wipe(db, params, "POST", &probe_path, Some(json!({})), &[], 20)?
+    } else {
+        primary
+    };
+    normalize_marketplace_diag_outcome(conn_id, outcome)
+}
+
+fn handle_marketplace_reconnect(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let conn_id = param_str(params, &["connectionId", "connection_id", "appId", "app_id", "id"])
+        .ok_or_else(|| "marketplace.reconnectConnection requires 'connectionId'".to_string())?;
+    let enc = url_encode_path_segment(conn_id);
+    let mut body = Map::new();
+    body.insert("connection_id".into(), Value::String(conn_id.to_string()));
+    body.insert("appId".into(), Value::String(conn_id.to_string()));
+    insert_opt_str(&mut body, "connector", params, &["connector"]);
+    insert_opt_str(&mut body, "auth_code", params, &["authCode", "auth_code"]);
+    insert_opt_str(&mut body, "credential", params, &["credential", "apiKey"]);
+    insert_opt_str(&mut body, "refresh_token", params, &["refreshToken", "refresh_token"]);
+    insert_opt_str(&mut body, "endpoint", params, &["connectorEndpoint", "url"]);
+
+    let primary_path = format!("/api/v1/marketplace/connections/{enc}/reconnect");
+    let primary = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        &primary_path,
+        Some(Value::Object(body.clone())),
+        &[],
+        25,
+    )?;
+    let outcome = if primary.is_not_found_or_not_allowed() {
+        let has_direct_cred = param_str(params, &["credential", "apiKey", "connectorEndpoint"]).is_some();
+        if has_direct_cred {
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/marketplace/connections/connect",
+                Some(Value::Object(body)),
+                &[],
+                25,
+            )?
+        } else {
+            let connector_raw = param_str(params, &["connector"]).unwrap_or(conn_id);
+            let clean = connector_raw
+                .trim()
+                .strip_prefix("connector:")
+                .unwrap_or(connector_raw.trim());
+            let enc_conn = url_encode_path_segment(clean);
+            let oauth_path = format!("/api/v1/marketplace/oauth/{enc_conn}/start");
+            let oauth_res = authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                &oauth_path,
+                Some(json!({})),
+                &[],
+                25,
+            )?;
+            if oauth_res.is_not_found_or_not_allowed() {
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    "/api/v1/marketplace/connections/connect",
+                    Some(Value::Object(body)),
+                    &[],
+                    25,
+                )?
+            } else {
+                oauth_res
+            }
+        }
+    } else {
+        primary
+    };
+    normalize_marketplace_diag_outcome(conn_id, outcome)
+}
+
+fn validate_safe_media_id(media_id: &str) -> Result<(), String> {
+    if media_id.is_empty() || media_id.len() > 512 {
+        return Err("INVALID_MEDIA_ID: mediaId must be 1..=512 characters".into());
+    }
+    if media_id.contains("..")
+        || media_id.contains('/')
+        || media_id.contains('\\')
+        || media_id.contains('\0')
+        || media_id.chars().any(char::is_control)
+    {
+        return Err(
+            "INVALID_MEDIA_ID: mediaId contains forbidden path-traversal or control characters"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn handle_download_media_cached(
+    db: &Mutex<Connection>,
+    app_data_dir: &Path,
+    params: &Value,
+) -> Result<Value, String> {
+    let media_id = param_str_raw(params, &["mediaId", "media_id", "fileId", "file_id"])
+        .ok_or_else(|| "downloadMediaCached requires 'mediaId'".to_string())?;
+    let trimmed = media_id.trim();
+    if trimmed != media_id {
+        // Check both raw and trimmed to catch trailing NUL/control chars
+        validate_safe_media_id(media_id)?;
+    }
+    validate_safe_media_id(trimmed)?;
+
+    let force_refresh = param_bool(params, &["forceRefresh", "force_refresh"]).unwrap_or(false);
+    let requested_mime = param_str(params, &["mimeType", "mime_type"]);
+    let max_bytes = param_u64(params, &["maxBytes", "max_bytes"])
+        .map(|n| n.clamp(1, MAX_MEDIA_DOWNLOAD_BYTES))
+        .unwrap_or(MAX_MEDIA_DOWNLOAD_BYTES);
+
+    let sha256_hex = hex_encode(&Sha256::digest(trimmed.as_bytes()));
+    let cache_dir = app_data_dir.join("media_cache");
+    let final_path = cache_dir.join(&sha256_hex);
+    let meta_path = cache_dir.join(format!("{sha256_hex}.meta.json"));
+
+    // Fast path: cache hit without touching DB lock or network!
+    if !force_refresh {
+        if let Ok(meta) = fs::metadata(&final_path) {
+            if meta.is_file() && meta.len() > 0 {
+                let stored_mime = fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("mimeType").and_then(Value::as_str).map(ToString::to_string));
+                let mime_type = stored_mime
+                    .or_else(|| requested_mime.map(ToString::to_string))
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                return Ok(json!({
+                    "localPath": final_path.to_string_lossy(),
+                    "byteSize": meta.len(),
+                    "mimeType": mime_type,
+                    "cached": true,
+                    "mediaId": trimmed,
+                    "sha256": sha256_hex,
+                }));
+            }
+        }
+    }
+
+    // Phase 1: brief DB lock to resolve (endpoint, optional/required token), then DROP lock!
+    let (ep, tok) = crate::with_db(db, |conn| {
+        init_schema(conn)?;
+        require_server_auth(conn, params)
+    })?;
+
+    // Phase 2: unlocked HTTP download with 404/405 fallback across stream -> download -> media
+    let encoded = url_encode_path_segment(trimmed);
+    let candidate_urls = [
+        format!("{ep}/api/v1/media/stream/{encoded}"),
+        format!("{ep}/api/v1/media/download/{encoded}"),
+        format!("{ep}/api/v1/media/{encoded}"),
+    ];
+
+    let mut downloaded: Option<(Vec<u8>, String)> = None;
+    let mut last_err = String::new();
+    for (idx, url) in candidate_urls.iter().enumerate() {
+        match desktop_http_bytes_status_capped(url, Some(&tok), max_bytes, 30)? {
+            MediaBytesOutcome::Ok { bytes, mime_type } => {
+                downloaded = Some((bytes, mime_type));
+                break;
+            }
+            MediaBytesOutcome::HttpError { status, detail } => {
+                last_err = format!("HTTP {status}: {}", detail.trim());
+                if (status == 404 || status == 405) && idx + 1 < candidate_urls.len() {
+                    continue;
+                }
+                if status == 401 {
+                    let _ = crate::with_db(db, |conn| {
+                        clear_server_session_and_caches_if_token_matches(conn, &tok)
+                    });
+                }
+                return Err(last_err);
+            }
+        }
+    }
+
+    let (bytes, http_mime) = downloaded.ok_or_else(|| {
+        if last_err.is_empty() {
+            format!("Failed downloading media '{trimmed}'")
+        } else {
+            last_err
+        }
+    })?;
+
+    let resolved_mime = if http_mime.trim().is_empty()
+        || http_mime.eq_ignore_ascii_case("application/octet-stream")
+    {
+        requested_mime
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "application/octet-stream".to_string())
+    } else {
+        http_mime
+    };
+
+    // Phase 3: atomic write `.tmp_<sha256>_<uuid>` + `sync_all()` + `fs::rename()`
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed creating media_cache directory: {e}"))?;
+    let tmp_path = cache_dir.join(format!(
+        ".tmp_{sha256_hex}_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating temp media file: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("Failed writing media cache bytes: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing media cache file: {e}"))?;
+        drop(f);
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|e| format!("Failed atomically renaming media cache file: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let meta_json = json!({
+        "mediaId": trimmed,
+        "sha256": sha256_hex,
+        "mimeType": resolved_mime,
+        "byteSize": bytes.len(),
+        "cachedAtMs": chrono::Utc::now().timestamp_millis(),
+    })
+    .to_string();
+    let meta_tmp = cache_dir.join(format!(
+        ".tmp_meta_{sha256_hex}_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if fs::write(&meta_tmp, meta_json.as_bytes()).is_ok() {
+        let _ = fs::rename(&meta_tmp, &meta_path);
+    } else {
+        let _ = fs::remove_file(&meta_tmp);
+    }
+
+    Ok(json!({
+        "localPath": final_path.to_string_lossy(),
+        "byteSize": bytes.len(),
+        "mimeType": resolved_mime,
+        "cached": false,
+        "mediaId": trimmed,
+        "sha256": sha256_hex,
+    }))
+}
+
+fn handle_server_e2ee_status(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let device_id = param_str(params, &["deviceId", "device_id"]).unwrap_or("local-android-device");
+    let local_device_initialized = crate::with_db(db, |conn| {
+        crate::e2ee::init_schema(conn)?;
+        Ok(crate::e2ee::has_local_device(conn, device_id))
+    })?;
+
+    let primary =
+        authed_http_status_no_wipe(db, params, "GET", "/api/v1/e2ee/status", None, &[], 15)?;
+    let outcome = if primary.is_not_found_or_not_allowed() {
+        let count_path = format!(
+            "/api/v1/e2ee/prekeys/count?device_id={}",
+            url_encode_query(device_id)
+        );
+        authed_http_status_no_wipe(db, params, "GET", &count_path, None, &[], 15)?
+    } else {
+        primary
+    };
+
+    if outcome.status == 404 || outcome.status == 501 {
+        let detail = parse_http_error_detail(&outcome.raw_text);
+        return Ok(json!({
+            "supported": false,
+            "available": false,
+            "status": "unsupported_by_server",
+            "localSimulation": false,
+            "serverBacked": false,
+            "localDeviceInitialized": local_device_initialized,
+            "httpStatus": outcome.status,
+            "reason": detail.trim(),
+        }));
+    }
+
+    let mut val = outcome.into_result("/api/v1/e2ee/status")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("supported".to_string()).or_insert(Value::Bool(true));
+        obj.entry("available".to_string()).or_insert(Value::Bool(true));
+        obj.insert("localSimulation".into(), Value::Bool(false));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+        obj.insert(
+            "localDeviceInitialized".into(),
+            Value::Bool(local_device_initialized),
+        );
+    }
+    Ok(val)
+}
+
+fn handle_server_publish_prekeys(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let device_id = param_str(params, &["deviceId", "device_id"]).unwrap_or("local-android-device");
+    let device_name = param_str(params, &["deviceName", "device_name"]);
+
+    let bundle_payload = if let Some(b) = params.get("bundle").filter(|v| v.is_object()) {
+        b.clone()
+    } else {
+        crate::with_db(db, |conn| {
+            crate::e2ee::export_public_prekey_bundle_for_server(conn, device_id, device_name)
+        })?
+    };
+
+    let outcome = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        "/api/v1/e2ee/prekeys",
+        Some(bundle_payload),
+        &[],
+        20,
+    )?;
+
+    if outcome.status == 404 || outcome.status == 501 {
+        return Err(
+            "E2EE_UNSUPPORTED_BY_SERVER: Server does not expose /api/v1/e2ee/prekeys".into(),
+        );
+    }
+
+    let mut val = outcome.into_result("/api/v1/e2ee/prekeys")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("localSimulation".into(), Value::Bool(false));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+    }
+    Ok(val)
+}
+
+fn handle_server_init_secret_chat(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let peer_id = param_id_string(
+        params,
+        &["peerUserId", "peer_user_id", "recipientUserId", "peerId", "userId"],
+    )
+    .ok_or_else(|| "telegram.server.initSecretChat requires 'peerUserId'".to_string())?;
+    let device_id = param_str(params, &["deviceId", "device_id"]).unwrap_or("local-android-device");
+
+    // Phase 1: brief DB lock to obtain real local initiator key material
+    let local_mat = crate::with_db(db, |conn| crate::e2ee::load_or_create_device(conn, device_id))?;
+    let pub_key_b64 = param_str(params, &["publicKeyB64", "public_key_b64"])
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            base64::engine::general_purpose::STANDARD.encode(local_mat.identity_dh_pub)
+        });
+
+    let mut parsed_peer_bundle = match params.get("peerBundle").or_else(|| params.get("peer_bundle")) {
+        Some(b) => Some(crate::e2ee::parse_peer_prekey_bundle(b)?),
+        None => None,
+    };
+
+    // Optional server peer prekey lookup if requested
+    if parsed_peer_bundle.is_none()
+        && param_bool(params, &["fetchPeerPrekeys", "fetch_peer_prekeys"]).unwrap_or(false)
+    {
+        let enc_peer = url_encode_path_segment(&peer_id);
+        let prekey_res = authed_http_status_no_wipe(
+            db,
+            params,
+            "GET",
+            &format!("/api/v1/e2ee/prekeys/{enc_peer}"),
+            None,
+            &[],
+            15,
+        )?;
+        if prekey_res.status == 404 || prekey_res.status == 501 {
+            return Err(
+                "E2EE_UNSUPPORTED_BY_SERVER: Server does not expose peer prekeys for secret chat"
+                    .into(),
+            );
+        }
+        let body = prekey_res.into_result("/api/v1/e2ee/prekeys")?;
+        let candidate = body
+            .get("devices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .unwrap_or(&body);
+        parsed_peer_bundle = Some(crate::e2ee::parse_peer_prekey_bundle(candidate)?);
+    }
+
+    let mut req_body = Map::new();
+    if let Ok(peer_num) = peer_id.parse::<i64>() {
+        req_body.insert("peer_user_id".into(), json!(peer_num));
+    } else {
+        req_body.insert("peer_user_id".into(), Value::String(peer_id.clone()));
+    }
+    req_body.insert("public_key_b64".into(), Value::String(pub_key_b64));
+    req_body.insert("device_id".into(), Value::String(device_id.to_string()));
+    insert_opt_u64(&mut req_body, "ttl_seconds", params, &["ttlSeconds", "ttl_seconds"]);
+
+    // If we already have a verified peer prekey bundle, compute initiator-only X3DH header ONCE
+    // and retain the exact derived `sk_alice` inside `Zeroizing` so RAII guarantees zeroization
+    // on ALL exit paths (HTTP errors, 404/501, mutex poisoning, schema errors, and normal exit).
+    let mut x3dh_precomputed: Option<(
+        crate::e2ee::PrekeyBundlePublic,
+        zeroize::Zeroizing<[u8; 32]>,
+        crate::e2ee::X3dhInitHeader,
+    )> = None;
+    if let Some(bundle) = parsed_peer_bundle {
+        let (sk_alice, hdr) = crate::e2ee::x3dh_initiator(&local_mat.identity_dh_secret, &bundle)?;
+        let sk_alice = zeroize::Zeroizing::new(sk_alice);
+        req_body.insert("x3dh_header".into(), serde_json::to_value(&hdr).unwrap_or(Value::Null));
+        x3dh_precomputed = Some((bundle, sk_alice, hdr));
+    }
+
+    // Phase 2: unlocked HTTP POST /api/v1/secret-chats/init (ZERO local Alice+Bob fallback!)
+    let outcome = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        "/api/v1/secret-chats/init",
+        Some(Value::Object(req_body)),
+        &[],
+        20,
+    )?;
+
+    if outcome.status == 404 || outcome.status == 501 {
+        return Err(
+            "E2EE_UNSUPPORTED_BY_SERVER: Server does not support /api/v1/secret-chats/init".into(),
+        );
+    }
+
+    let mut val = outcome.into_result("/api/v1/secret-chats/init")?;
+
+    // Phase 3: If peer bundle was verified, store initiator-only session (`responder_session_json = NULL`)
+    // seeded with the EXACT precomputed `sk_alice` matching the transmitted `x3dh_header`.
+    if let Some((bundle, mut sk_alice, hdr)) = x3dh_precomputed {
+        let chat_id = val
+            .get("chat_id")
+            .or_else(|| val.get("chatId"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| format!("server_secret_{}", uuid::Uuid::new_v4().simple()));
+        let fp = crate::with_db(db, |conn| {
+            crate::e2ee::store_precomputed_initiator_secret_chat(
+                conn,
+                &chat_id,
+                &peer_id,
+                &local_mat,
+                &bundle,
+                &mut *sk_alice,
+            )
+        })?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("safetyFingerprint".to_string())
+                .or_insert_with(|| serde_json::to_value(fp).unwrap_or(Value::Null));
+            obj.entry("x3dhHeader".to_string())
+                .or_insert_with(|| serde_json::to_value(hdr).unwrap_or(Value::Null));
+        }
+    }
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("localSimulation".into(), Value::Bool(false));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+        obj.insert("responderSessionStored".into(), Value::Bool(false));
+    }
+    Ok(val)
 }
 
 // ============================================================================
@@ -4775,7 +5696,7 @@ fn upsert_server_computer_cache(conn: &Connection, node: &Value, now: i64) -> Re
 // Endpoint / Auth Resolution & Upgraded HTTP Transport
 // ============================================================================
 
-fn resolve_server_endpoint(conn: &Connection, params: &Value) -> String {
+pub(crate) fn resolve_server_endpoint(conn: &Connection, params: &Value) -> String {
     if let Some(ep) = param_str(params, &["endpoint", "serverUrl"]) {
         let clean = ep.trim_end_matches('/').to_string();
         let _ = conn.execute(
@@ -4794,22 +5715,54 @@ fn resolve_server_endpoint(conn: &Connection, params: &Value) -> String {
     .to_string()
 }
 
-fn require_server_auth(conn: &Connection, params: &Value) -> Result<(String, String), String> {
+pub(crate) fn require_server_auth(
+    conn: &Connection,
+    params: &Value,
+) -> Result<(String, String), String> {
     let ep = resolve_server_endpoint(conn, params);
-    let token = param_str(params, &["token", "authToken"])
-        .map(ToString::to_string)
-        .or_else(|| {
-            conn.query_row(
-                "SELECT auth_token FROM tg_fence WHERE singleton_id = 1",
-                [],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-        })
-        .ok_or_else(|| "AUTH_REQUIRED: Not logged in to gpui_telegram_server".to_string())?;
+    let explicit_scoped_key = param_str(params, &["apiKey", "api_key"])
+        .filter(|s| s.starts_with("fb_sk_"));
+    let token = param_str(
+        params,
+        &["token", "authToken", "scopedApiKey", "scoped_api_key", "authApiKey"],
+    )
+    .or(explicit_scoped_key)
+    .map(ToString::to_string)
+    .or_else(|| {
+        conn.query_row(
+            "SELECT auth_token FROM tg_fence WHERE singleton_id = 1",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    })
+    .ok_or_else(|| "AUTH_REQUIRED: Not logged in to gpui_telegram_server".to_string())?;
     Ok((ep, token))
+}
+
+pub(crate) fn optional_server_auth(conn: &Connection, params: &Value) -> (String, Option<String>) {
+    let ep = resolve_server_endpoint(conn, params);
+    let explicit_scoped_key = param_str(params, &["apiKey", "api_key"])
+        .filter(|s| s.starts_with("fb_sk_"));
+    let token = param_str(
+        params,
+        &["token", "authToken", "scopedApiKey", "scoped_api_key", "authApiKey"],
+    )
+    .or(explicit_scoped_key)
+    .map(ToString::to_string)
+    .or_else(|| {
+        conn.query_row(
+            "SELECT auth_token FROM tg_fence WHERE singleton_id = 1",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    });
+    (ep, token)
 }
 
 fn persist_server_session(conn: &Connection, ep: &str, val: &Value) -> Result<(), String> {
@@ -4868,7 +5821,33 @@ impl Default for HttpOptions<'_> {
     }
 }
 
-fn authed_http_json(
+pub(crate) struct HttpStatusOutcome {
+    pub status: u16,
+    pub json: Option<Value>,
+    pub raw_text: String,
+}
+
+impl HttpStatusOutcome {
+    pub(crate) fn is_not_found_or_not_allowed(&self) -> bool {
+        self.status == 404 || self.status == 405
+    }
+
+    pub(crate) fn into_result(self, url_label: &str) -> Result<Value, String> {
+        if (200..300).contains(&self.status) {
+            if let Some(v) = self.json {
+                return Ok(v);
+            }
+            if self.raw_text.trim().is_empty() {
+                return Ok(json!({ "ok": true }));
+            }
+            return Err(format!("Invalid JSON from {url_label}"));
+        }
+        let detail = parse_http_error_detail(&self.raw_text);
+        Err(format!("HTTP {}: {}", self.status, detail.trim()))
+    }
+}
+
+pub(crate) fn authed_http_json(
     db: &Mutex<Connection>,
     params: &Value,
     method: &str,
@@ -4899,6 +5878,239 @@ fn authed_http_json(
         }
     }
     res
+}
+
+/// Tier-1 lock-free HTTP JSON call with OPTIONAL bearer auth (for public/PWI routes).
+pub(crate) fn optional_auth_http_json(
+    db: &Mutex<Connection>,
+    params: &Value,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    read_timeout_secs: u64,
+) -> Result<Value, String> {
+    let (outcome, _) =
+        optional_auth_http_status_no_wipe(db, params, method, path, body, &[], read_timeout_secs)?;
+    outcome.into_result(path)
+}
+
+/// Tier-1 lock-free HTTP JSON call returning status + body WITHOUT wiping `tg_fence` on 401/403/422.
+pub(crate) fn authed_http_status_no_wipe(
+    db: &Mutex<Connection>,
+    params: &Value,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    extra_headers: &[(&str, &str)],
+    read_timeout_secs: u64,
+) -> Result<HttpStatusOutcome, String> {
+    let (ep, tok) = crate::with_db(db, |conn| {
+        init_schema(conn)?;
+        require_server_auth(conn, params)
+    })?;
+    let mut hdrs: Vec<(&str, &str)> = extra_headers.to_vec();
+    if tok.starts_with("fb_sk_") {
+        hdrs.push(("x-api-key", &tok));
+    }
+    let opts = HttpOptions {
+        bearer_token: Some(&tok),
+        device_id: None,
+        extra_headers: &hdrs,
+        read_timeout_secs,
+    };
+    desktop_http_json_status(method, &format!("{ep}{path}"), &opts, body)
+}
+
+/// Tier-1 lock-free HTTP JSON call with optional auth, returning `(outcome, is_authenticated)`
+/// WITHOUT wiping `tg_fence`.
+pub(crate) fn optional_auth_http_status_no_wipe(
+    db: &Mutex<Connection>,
+    params: &Value,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    extra_headers: &[(&str, &str)],
+    read_timeout_secs: u64,
+) -> Result<(HttpStatusOutcome, bool), String> {
+    let (ep, tok_opt) = crate::with_db(db, |conn| {
+        init_schema(conn)?;
+        Ok(optional_server_auth(conn, params))
+    })?;
+    let is_authenticated = tok_opt.is_some();
+    let mut hdrs: Vec<(&str, &str)> = extra_headers.to_vec();
+    if let Some(ref tok) = tok_opt {
+        if tok.starts_with("fb_sk_") {
+            hdrs.push(("x-api-key", tok.as_str()));
+        }
+    }
+    let opts = HttpOptions {
+        bearer_token: tok_opt.as_deref(),
+        device_id: None,
+        extra_headers: &hdrs,
+        read_timeout_secs,
+    };
+    let outcome = desktop_http_json_status(method, &format!("{ep}{path}"), &opts, body)?;
+    Ok((outcome, is_authenticated))
+}
+
+/// Tier-1 lock-free HTTP raw text/CSV call WITHOUT wiping `tg_fence`.
+/// Returns `(status, raw_text, filename_from_content_disposition, content_type)`.
+pub(crate) fn authed_http_text(
+    db: &Mutex<Connection>,
+    params: &Value,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    read_timeout_secs: u64,
+) -> Result<(u16, String, Option<String>, String), String> {
+    let (ep, tok) = crate::with_db(db, |conn| {
+        init_schema(conn)?;
+        require_server_auth(conn, params)
+    })?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .timeout_read(std::time::Duration::from_secs(read_timeout_secs))
+        .build();
+    let url = format!("{ep}{path}");
+    let mut req = agent.request(method, &url);
+    if !tok.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+        if tok.starts_with("fb_sk_") {
+            req = req.set("x-api-key", &tok);
+        }
+    }
+    for &(k, v) in extra_headers {
+        req = req.set(k, v);
+    }
+    match req.call() {
+        Ok(resp) => {
+            let status = resp.status();
+            let content_type = resp
+                .header("Content-Type")
+                .unwrap_or("text/plain; charset=utf-8")
+                .to_string();
+            let filename = resp
+                .header("Content-Disposition")
+                .and_then(parse_content_disposition_filename);
+            let text = resp.into_string().unwrap_or_default();
+            Ok((status, text, filename, content_type))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let content_type = resp
+                .header("Content-Type")
+                .unwrap_or("text/plain")
+                .to_string();
+            let text = resp.into_string().unwrap_or_default();
+            Ok((code, text, None, content_type))
+        }
+        Err(ureq::Error::Transport(tr)) => Err(format!("SERVER_UNREACHABLE: {tr}")),
+    }
+}
+
+fn desktop_http_json_status(
+    method: &str,
+    url: &str,
+    opts: &HttpOptions<'_>,
+    body: Option<Value>,
+) -> Result<HttpStatusOutcome, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .timeout_read(std::time::Duration::from_secs(opts.read_timeout_secs))
+        .build();
+    let mut req = agent.request(method, url);
+    if let Some(tok) = opts.bearer_token.filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    if let Some(did) = opts.device_id.filter(|s| !s.is_empty()) {
+        req = req.set("X-Device-Id", did);
+    }
+    for &(k, v) in opts.extra_headers {
+        req = req.set(k, v);
+    }
+    let result = if let Some(payload) = body {
+        req.set("Content-Type", "application/json")
+            .send_json(payload)
+    } else {
+        req.call()
+    };
+    match result {
+        Ok(resp) => {
+            let status = resp.status();
+            let raw_text = resp.into_string().unwrap_or_default();
+            let parsed = if raw_text.trim().is_empty() {
+                Some(json!({ "ok": true }))
+            } else {
+                serde_json::from_str::<Value>(&raw_text).ok()
+            };
+            Ok(HttpStatusOutcome {
+                status,
+                json: parsed,
+                raw_text,
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let raw_text = resp.into_string().unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&raw_text).ok();
+            Ok(HttpStatusOutcome {
+                status: code,
+                json: parsed,
+                raw_text,
+            })
+        }
+        Err(ureq::Error::Transport(tr)) => Err(format!("SERVER_UNREACHABLE: {tr}")),
+    }
+}
+
+enum MediaBytesOutcome {
+    Ok { bytes: Vec<u8>, mime_type: String },
+    HttpError { status: u16, detail: String },
+}
+
+fn desktop_http_bytes_status_capped(
+    url: &str,
+    bearer_token: Option<&str>,
+    max_bytes: u64,
+    read_timeout_secs: u64,
+) -> Result<MediaBytesOutcome, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .timeout_read(std::time::Duration::from_secs(read_timeout_secs))
+        .build();
+    let mut req = agent.get(url);
+    if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    match req.call() {
+        Ok(resp) => {
+            let mime = resp
+                .header("Content-Type")
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let mut buf = Vec::new();
+            resp.into_reader()
+                .take(max_bytes.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed reading media bytes from {url}: {e}"))?;
+            if buf.len() as u64 > max_bytes {
+                return Err(format!(
+                    "MEDIA_TOO_LARGE: Media response exceeded maximum allowed size ({max_bytes} bytes)"
+                ));
+            }
+            Ok(MediaBytesOutcome::Ok {
+                bytes: buf,
+                mime_type: mime,
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let raw = resp.into_string().unwrap_or_default();
+            let detail = parse_http_error_detail(&raw);
+            Ok(MediaBytesOutcome::HttpError {
+                status: code,
+                detail,
+            })
+        }
+        Err(ureq::Error::Transport(tr)) => Err(format!("SERVER_UNREACHABLE: {tr}")),
+    }
 }
 
 fn desktop_http_json_ext(
@@ -4984,7 +6196,7 @@ fn desktop_http_bytes(
     }
 }
 
-fn parse_http_error_detail(raw: &str) -> String {
+pub(crate) fn parse_http_error_detail(raw: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         let err_s = v.get("error").and_then(Value::as_str).map(str::trim);
         let msg_s = v.get("message").and_then(Value::as_str).map(str::trim);
@@ -5013,7 +6225,7 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
     None
 }
 
-fn url_encode_query(raw: &str) -> String {
+pub(crate) fn url_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         match b {

@@ -16,8 +16,8 @@ fn new_test_host(tag: &str) -> (MahayanaAndroidHost, PathBuf) {
 fn test_feature_info_reports_desktop_v162_parity() {
     let (host, dir) = new_test_host("feature_info");
     let info = host.dispatch("feature.info", &json!({})).unwrap();
-    assert_eq!(info["desktopParityVersion"], "1.6.6");
-    assert_eq!(info["desktopParityCommit"], "6ca754c");
+    assert_eq!(info["desktopParityVersion"], "2.2.6");
+    assert_eq!(info["desktopParityCommit"], "25fd2165");
     assert_eq!(info["platform"], "android");
     let _ = std::fs::remove_dir_all(dir);
 }

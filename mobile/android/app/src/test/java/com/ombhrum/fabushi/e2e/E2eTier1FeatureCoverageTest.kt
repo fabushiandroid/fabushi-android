@@ -1421,8 +1421,8 @@ class E2eTier1FeatureCoverageTest {
             fix.vm.configurePasscode("2468")
             awaitState(fix.vm) { it.passcodeConfigured }
 
-            assertTrue(fix.vm.verifyPasscode("2468"))
-            assertFalse(fix.vm.verifyPasscode("0000"))
+            assertTrue(kotlinx.coroutines.runBlocking { fix.vm.verifyPasscode("2468") })
+            assertFalse(kotlinx.coroutines.runBlocking { fix.vm.verifyPasscode("0000") })
 
             // Audit EVERY SharedPreferences value -> zero plaintext "2468" or legacy "passcode_pin" key
             val allPrefs = fix.app.telegramPrefs().all

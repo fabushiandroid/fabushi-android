@@ -348,6 +348,41 @@ class MockGpuiTelegramServer : AutoCloseable {
     private val localCommandsQueue = mutableListOf<JSONObject>()
     private val userSettingsByUser = LinkedHashMap<Long, JSONObject>()
     private val marketplaceConnections = LinkedHashMap<String, JSONObject>()
+    // M3 / Desktop v2.2.6+ additive mock state
+    @Volatile var extraRouteHandler: ((RecordedRequest, MockSession?) -> HttpResult?)? = null
+    @Volatile var e2eeSupported: Boolean = true
+    @Volatile var e2eeInitSafetyFingerprint: JSONObject? = null
+    @Volatile var serverTranslateEnabled: Boolean = false
+    val compactResultByChat = LinkedHashMap<Long, JSONObject>()
+    val connectorDiagnoseStatusById = LinkedHashMap<String, Int>()
+    private val e2eePrekeysByUser = LinkedHashMap<Long, JSONObject>()
+    private val scheduledMessagesByChat = LinkedHashMap<Long, MutableList<JSONObject>>()
+    private val topicsByChat = LinkedHashMap<Long, MutableList<JSONObject>>()
+    private val storiesList = mutableListOf<JSONObject>()
+    private val billingBudgets = LinkedHashMap<String, JSONObject>()
+    private val billingApiKeys = LinkedHashMap<String, JSONObject>()
+    private val billingByokProviders = LinkedHashMap<String, JSONObject>()
+    private var billingActivePlanId: String = "free"
+    private var billingCreditBalanceCents: Long = 1500L
+    private val communityPosts = mutableListOf<JSONObject>()
+    private val catalogItems = mutableListOf<JSONObject>()
+    private val creationsById = LinkedHashMap<String, JSONObject>()
+
+    fun seedMedia(fileId: String, filename: String, mimeType: String, bytes: ByteArray) = synchronized(stateLock) {
+        mediaStore[fileId] = MockMedia(fileId, filename, mimeType, bytes)
+    }
+
+    fun seedScheduledMessage(chatId: Long, item: JSONObject) = synchronized(stateLock) {
+        scheduledMessagesByChat.computeIfAbsent(chatId) { mutableListOf() }.add(item)
+    }
+
+    fun seedCommunityPost(post: JSONObject) = synchronized(stateLock) {
+        communityPosts.add(0, post)
+    }
+
+    fun seedCatalogItem(item: JSONObject) = synchronized(stateLock) {
+        catalogItems.add(item)
+    }
     private val marketplaceOAuthAttempts = LinkedHashMap<String, String>()
     private val installedSkillSlugs = LinkedHashSet<String>()
     private val hermesCronJobs = LinkedHashMap<String, JSONObject>()
@@ -1329,6 +1364,66 @@ class MockGpuiTelegramServer : AutoCloseable {
                         callbackUpdatedKeyboard?.let { resp.put("inline_keyboard", it) }
                         return@synchronized HttpResult.json(resp)
                     }
+                    sub == "compact" && method == "POST" -> {
+                        val custom = compactResultByChat[cid]
+                        if (custom != null) {
+                            return@synchronized HttpResult.json(custom)
+                        }
+                        val beforeTokens = body.optLong("beforeTokens", 4_000L).coerceAtLeast(100L)
+                        // Deterministic non-0.24 ratio (~45%) proving server-reported values are used verbatim
+                        val afterTokens = ((beforeTokens * 45L) / 100L).coerceAtLeast(50L).coerceAtMost(beforeTokens)
+                        val cidStr = "srv-cmp-${idGen.incrementAndGet()}"
+                        val resp = JSONObject()
+                            .put("compactionId", cidStr)
+                            .put("compaction_id", cidStr)
+                            .put("chatId", cid)
+                            .put("chat_id", cid)
+                            .put("beforeTokens", beforeTokens)
+                            .put("before_tokens", beforeTokens)
+                            .put("afterTokens", afterTokens)
+                            .put("after_tokens", afterTokens)
+                            .put("preservedToolCalls", 0)
+                            .put("preserved_tool_calls", 0)
+                            .put("reportedByServer", true)
+                            .put("reported_by_server", true)
+                            .put("summaryMessage", "Context compacted by server ($beforeTokens -> $afterTokens tokens)")
+                        return@synchronized HttpResult.json(resp)
+                    }
+                    sub == "scheduled" && method == "GET" -> {
+                        val arr = JSONArray()
+                        scheduledMessagesByChat[cid].orEmpty().forEach { arr.put(it) }
+                        return@synchronized HttpResult.json(JSONObject().put("messages", arr))
+                    }
+                    sub == "scheduled" && method == "POST" && segs.size == 2 -> {
+                        val sid = idGen.incrementAndGet()
+                        val item = JSONObject()
+                            .put("id", sid)
+                            .put("chat_id", cid)
+                            .put("text", body.optString("text"))
+                            .put("scheduledAtMs", body.optLong("scheduled_at_ms", body.optLong("schedule_date", System.currentTimeMillis() + 60_000L)))
+                            .put("status", "scheduled")
+                        scheduledMessagesByChat.computeIfAbsent(cid) { mutableListOf() }.add(item)
+                        return@synchronized HttpResult.json(JSONObject().put("message", item).put("id", sid))
+                    }
+                    sub == "scheduled" && method == "POST" && segs.getOrNull(3) == "send-now" -> {
+                        val targetId = segs.getOrNull(2).orEmpty()
+                        scheduledMessagesByChat[cid]?.removeAll { it.optString("id") == targetId || it.optLong("id").toString() == targetId }
+                        return@synchronized HttpResult.json(JSONObject().put("sent", true).put("message_id", targetId))
+                    }
+                    sub == "topics" && method == "GET" -> {
+                        val arr = JSONArray()
+                        topicsByChat[cid].orEmpty().forEach { arr.put(it) }
+                        return@synchronized HttpResult.json(JSONObject().put("topics", arr))
+                    }
+                    sub == "topics" && method == "POST" -> {
+                        val tid = idGen.incrementAndGet()
+                        val topic = JSONObject()
+                            .put("id", tid)
+                            .put("title", body.optString("title", "Topic #$tid"))
+                            .put("icon_emoji", body.optString("icon_emoji", "💡"))
+                        topicsByChat.computeIfAbsent(cid) { mutableListOf() }.add(topic)
+                        return@synchronized HttpResult.json(JSONObject().put("topic", topic).put("id", tid))
+                    }
                 }
             }
         }
@@ -1558,7 +1653,12 @@ class MockGpuiTelegramServer : AutoCloseable {
             )
         }
         if (method == "GET" && path.startsWith("/api/v1/media/")) {
-            val fid = path.removePrefix("/api/v1/media/")
+            val rawFid = when {
+                path.startsWith("/api/v1/media/stream/") -> path.removePrefix("/api/v1/media/stream/")
+                path.startsWith("/api/v1/media/download/") -> path.removePrefix("/api/v1/media/download/")
+                else -> path.removePrefix("/api/v1/media/")
+            }
+            val fid = runCatching { URLDecoder.decode(rawFid, "UTF-8") }.getOrDefault(rawFid)
             val media = mediaStore[fid] ?: return@synchronized HttpResult.error(404, "not_found", "Media $fid not found")
             return@synchronized HttpResult(status = 200, bodyBytes = media.bytes, contentType = media.mimeType)
         }
@@ -2041,6 +2141,45 @@ class MockGpuiTelegramServer : AutoCloseable {
             marketplaceConnections[appId]?.put("discovered_tools", tools)
             return@synchronized HttpResult.json(JSONObject().put("ok", true).put("tools", tools))
         }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/diagnose")) {
+            val rawId = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/diagnose")
+            val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
+            val forcedStatus = connectorDiagnoseStatusById[appId]
+            if (forcedStatus == 401 || forcedStatus == 403) {
+                return@synchronized HttpResult.error(forcedStatus, "needs_reauth", "Connector $appId token expired")
+            }
+            val conn = marketplaceConnections[appId]
+            val st = conn?.optString("status").orEmpty().ifBlank { "connected" }
+            val needsReauth = st == "needs_reauth" || st == "needs_sign_in"
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("connection_id", appId)
+                    .put("connectionId", appId)
+                    .put("status", st)
+                    .put("healthy", !needsReauth)
+                    .put("needsReauth", needsReauth)
+                    .put("has_refresh_token", true)
+                    .put("hasRefreshToken", true),
+            )
+        }
+        if (method == "POST" && path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/reconnect")) {
+            val rawId = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/reconnect")
+            val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
+            connectorDiagnoseStatusById.remove(appId)
+            val conn = marketplaceConnections.computeIfAbsent(appId) {
+                JSONObject().put("app_id", appId).put("name", appId)
+            }
+            conn.put("status", "connected")
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("connection_id", appId)
+                    .put("connectionId", appId)
+                    .put("status", "connected")
+                    .put("healthy", true)
+                    .put("needsReauth", false)
+                    .put("rotated", true),
+            )
+        }
         if (method == "DELETE" && path.startsWith("/api/v1/marketplace/connections/")) {
             val rawId = path.removePrefix("/api/v1/marketplace/connections/")
             val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
@@ -2190,6 +2329,231 @@ class MockGpuiTelegramServer : AutoCloseable {
             serverTasks[tid]?.put("status", if (approved) "running" else "cancelled")
             return@synchronized HttpResult.json(JSONObject().put("id", tid).put("approved", approved))
         }
+
+        // ---- M3 / Desktop v2.2.6+ Parity Routes (E2EE, IM, Billing, Community, Content Hub) ----
+        if (path == "/api/v1/e2ee/status" || path == "/api/v1/e2ee/prekeys/count") {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("supported", true)
+                    .put("available", true)
+                    .put("prekey_count", e2eePrekeysByUser.size + 1),
+            )
+        }
+        if (method == "POST" && path == "/api/v1/e2ee/prekeys") {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            e2eePrekeysByUser[me.userId] = body
+            return@synchronized HttpResult.json(JSONObject().put("published", true).put("user_id", me.userId))
+        }
+        if (method == "GET" && path.startsWith("/api/v1/e2ee/prekeys/")) {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            val peerRaw = path.removePrefix("/api/v1/e2ee/prekeys/")
+            val peerId = peerRaw.toLongOrNull()
+            val stored = peerId?.let { e2eePrekeysByUser[it] }
+                ?: return@synchronized HttpResult.error(404, "not_found", "No prekeys for $peerRaw")
+            return@synchronized HttpResult.json(stored)
+        }
+        if (method == "POST" && path == "/api/v1/secret-chats/init") {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            val cid = idGen.incrementAndGet()
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("chat_id", cid)
+                    .put("peer_user_id", body.opt("peer_user_id") ?: body.opt("peerUserId") ?: 0L)
+                    .put("status", "active")
+                    .apply { e2eeInitSafetyFingerprint?.let { put("safetyFingerprint", it) } },
+            )
+        }
+        if (method == "POST" && path == "/api/v1/messages/translate") {
+            if (!serverTranslateEnabled) {
+                return@synchronized HttpResult.error(501, "not_implemented", "Server translation backend not configured")
+            }
+            val txt = body.optString("text", "")
+            val lang = body.optString("to_lang", body.optString("target_lang", "en"))
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("to_lang", lang)
+                    .put("target_lang", lang)
+                    .put("translated_text", "[$lang] $txt")
+                    .put("translatedText", "[$lang] $txt"),
+            )
+        }
+        if (path == "/api/v1/iv/fetch") {
+            val targetUrl = req.queryParam("url") ?: body.optString("url")
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("url", targetUrl)
+                    .put("title", "Instant View")
+                    .put("site_name", "Fabushi")
+                    .put("blocks", JSONArray().put("Article body for $targetUrl")),
+            )
+        }
+        if (method == "GET" && path == "/api/v1/stories") {
+            val arr = JSONArray()
+            storiesList.forEach { arr.put(it) }
+            return@synchronized HttpResult.json(JSONObject().put("stories", arr))
+        }
+
+        // V51 Billing Routes
+        if (method == "GET" && path == "/api/v1/billing/plans") {
+            val plans = JSONArray()
+                .put(JSONObject().put("id", "free").put("name", "Free").put("priceMonthlyCents", 0))
+                .put(JSONObject().put("id", "go").put("name", "Go").put("priceMonthlyCents", 1200))
+                .put(JSONObject().put("id", "go_plus").put("name", "Go Plus").put("priceMonthlyCents", 2800))
+                .put(JSONObject().put("id", "go_team").put("name", "Go Teams").put("priceMonthlyCents", 4500))
+                .put(JSONObject().put("id", "credits").put("name", "Credits").put("priceMonthlyCents", 0))
+            return@synchronized HttpResult.json(JSONObject().put("plans", plans))
+        }
+        if (method == "GET" && path == "/api/v1/billing/summary") {
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("planId", billingActivePlanId)
+                    .put("status", if (billingActivePlanId == "free") "inactive" else "active")
+                    .put("creditBalanceCents", billingCreditBalanceCents)
+                    .put("currency", "USD"),
+            )
+        }
+        if (method == "GET" && path == "/api/v1/billing/usage/limits") {
+            val windows = JSONArray()
+                .put(JSONObject().put("window", "5h").put("usedPpm", 120_000).put("limitPpm", 1_000_000))
+                .put(JSONObject().put("window", "weekly").put("usedPpm", 240_000).put("limitPpm", 1_000_000))
+                .put(JSONObject().put("window", "monthly").put("usedPpm", 360_000).put("limitPpm", 1_000_000))
+            return@synchronized HttpResult.json(JSONObject().put("windows", windows))
+        }
+        if (method == "POST" && path == "/api/v1/billing/checkout/subscription") {
+            val planId = body.optString("plan_id", body.optString("planId", "go"))
+            val rail = body.optString("rail", "stripe")
+            return@synchronized HttpResult.json(
+                JSONObject().put("checkoutUrl", "https://pay.fabushi.example/sub/$planId?rail=$rail"),
+            )
+        }
+        if (method == "POST" && path == "/api/v1/billing/checkout/credits") {
+            val rail = body.optString("rail", "stripe")
+            return@synchronized HttpResult.json(
+                JSONObject().put("checkoutUrl", "https://pay.fabushi.example/credits?rail=$rail"),
+            )
+        }
+        if (method == "POST" && path == "/api/v1/billing/iap/verify") {
+            val token = body.optString("purchase_token", body.optString("purchaseToken", ""))
+            if (token.isBlank()) return@synchronized HttpResult.error(400, "invalid_iap", "purchaseToken required")
+            billingActivePlanId = "go"
+            return@synchronized HttpResult.json(JSONObject().put("verified", true).put("planId", billingActivePlanId))
+        }
+        if (method == "POST" && path == "/api/v1/billing/redeem") {
+            val code = body.optString("code", "")
+            if (code.startsWith("BAD")) return@synchronized HttpResult.error(400, "invalid_code", "Invalid redeem code")
+            billingCreditBalanceCents += 500L
+            return@synchronized HttpResult.json(JSONObject().put("redeemed", true).put("creditBalanceCents", billingCreditBalanceCents))
+        }
+        if (method == "POST" && (path == "/api/v1/billing/extra-usage" || path == "/api/v1/billing/auto-recharge" || path == "/api/v1/billing/subscription/cancel" || path == "/api/v1/billing/subscription/pay-with-credit") || (method == "PUT" && path == "/api/v1/billing/auto-recharge")) {
+            return@synchronized HttpResult.json(JSONObject().put("ok", true))
+        }
+        if (method == "GET" && path == "/api/v1/billing/budgets") {
+            return@synchronized HttpResult.json(JSONObject().put("budgets", JSONArray(billingBudgets.values.toList())))
+        }
+        if (method == "POST" && path == "/api/v1/billing/budgets") {
+            val id = "bud-${idGen.incrementAndGet()}"
+            val obj = JSONObject(body.toString()).put("id", id)
+            billingBudgets[id] = obj
+            return@synchronized HttpResult.json(JSONObject().put("budget", obj).put("id", id))
+        }
+        if (method == "DELETE" && path.startsWith("/api/v1/billing/budgets/")) {
+            val id = path.removePrefix("/api/v1/billing/budgets/")
+            billingBudgets.remove(id)
+            return@synchronized HttpResult.json(JSONObject().put("deleted", true))
+        }
+        if (method == "GET" && path == "/api/v1/billing/api-keys") {
+            return@synchronized HttpResult.json(JSONObject().put("apiKeys", JSONArray(billingApiKeys.values.toList())))
+        }
+        if (method == "POST" && path == "/api/v1/billing/api-keys") {
+            val id = "key-${idGen.incrementAndGet()}"
+            val secret = "fb_sk_live_${idGen.incrementAndGet()}"
+            val obj = JSONObject().put("id", id).put("name", body.optString("name", "Key")).put("prefix", "fb_sk_live_").put("scopes", body.optJSONArray("scopes") ?: JSONArray())
+            billingApiKeys[id] = obj
+            return@synchronized HttpResult.json(JSONObject().put("id", id).put("key", secret).put("apiKey", obj))
+        }
+        if (method == "DELETE" && path.startsWith("/api/v1/billing/api-keys/")) {
+            val id = path.removePrefix("/api/v1/billing/api-keys/")
+            billingApiKeys.remove(id)
+            return@synchronized HttpResult.json(JSONObject().put("revoked", true))
+        }
+        if (method == "GET" && path == "/api/v1/billing/byok-providers") {
+            return@synchronized HttpResult.json(JSONObject().put("providers", JSONArray(billingByokProviders.values.toList())))
+        }
+        if (method == "POST" && path == "/api/v1/billing/byok-providers") {
+            val slug = body.optString("slug", "custom-${idGen.incrementAndGet()}")
+            val obj = JSONObject(body.toString()).put("slug", slug)
+            billingByokProviders[slug] = obj
+            return@synchronized HttpResult.json(JSONObject().put("provider", obj))
+        }
+        if (method == "DELETE" && path.startsWith("/api/v1/billing/byok-providers/")) {
+            val slug = path.removePrefix("/api/v1/billing/byok-providers/")
+            billingByokProviders.remove(slug)
+            return@synchronized HttpResult.json(JSONObject().put("deleted", true))
+        }
+        if (method == "GET" && path == "/api/v1/billing/usage/export") {
+            val csv = "date,model,tokens,cost_usd\n2026-12-04,gpt-5,1200,0.012\n"
+            return@synchronized HttpResult(status = 200, bodyBytes = csv.toByteArray(Charsets.UTF_8), contentType = "text/csv; charset=utf-8")
+        }
+
+        // Bluesky / ATProto Community Routes
+        if (method == "GET" && path == "/api/v1/community/feed") {
+            return@synchronized HttpResult.json(JSONObject().put("posts", JSONArray(communityPosts)))
+        }
+        if (method == "GET" && (path == "/api/v1/community/communities" || path == "/api/v1/community/feeds")) {
+            val feeds = JSONArray().put(JSONObject().put("id", "discover").put("uri", "at://did:plc:fabushi/app.bsky.feed.generator/discover").put("displayName", "Discover"))
+            return@synchronized HttpResult.json(JSONObject().put("feeds", feeds))
+        }
+        if (method == "POST" && path == "/api/v1/community/posts") {
+            val pid = "post-${idGen.incrementAndGet()}"
+            val post = JSONObject()
+                .put("id", pid)
+                .put("uri", "at://did:plc:fabushi/app.bsky.feed.post/$pid")
+                .put("author", JSONObject().put("handle", "${me.username}.bsky.social").put("displayName", me.firstName))
+                .put("text", body.optString("text", body.optString("body", "")))
+                .put("likeCount", 0)
+            communityPosts.add(0, post)
+            return@synchronized HttpResult.json(JSONObject().put("post", post))
+        }
+        if (method == "GET" && (path == "/api/v1/community/notifications" || path == "/api/v1/community/search" || path == "/api/v1/community/bookmarks" || path == "/api/v1/community/identities" || path == "/api/v1/community/bots")) {
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("notifications", JSONArray())
+                    .put("posts", JSONArray(communityPosts))
+                    .put("bookmarks", JSONArray())
+                    .put("bots", JSONArray()),
+            )
+        }
+
+        // Apple Content Hub & Creations Routes
+        if (method == "GET" && (path == "/api/v1/catalog" || path.startsWith("/api/v1/catalog/"))) {
+            return@synchronized HttpResult.json(JSONObject().put("items", JSONArray(catalogItems)))
+        }
+        if ((method == "PUT" || method == "POST") && path.startsWith("/api/v1/catalog/") && path.endsWith("/state")) {
+            return@synchronized HttpResult.json(JSONObject().put("ok", true))
+        }
+        if (method == "GET" && (path == "/api/v1/creations/my" || path == "/api/v1/creations")) {
+            return@synchronized HttpResult.json(JSONObject().put("creations", JSONArray(creationsById.values.toList())))
+        }
+        if (method == "POST" && path == "/api/v1/creations") {
+            val id = "cr-${idGen.incrementAndGet()}"
+            val obj = JSONObject()
+                .put("id", id)
+                .put("kind", body.optString("kind", "book"))
+                .put("title", body.optString("title", "Untitled"))
+                .put("summary", body.optString("summary", ""))
+                .put("status", "draft")
+                .put("revision", 1)
+            creationsById[id] = obj
+            return@synchronized HttpResult.json(JSONObject().put("creation", obj).put("id", id))
+        }
+        if (method == "POST" && path.startsWith("/api/v1/creations/") && path.endsWith("/submit-review")) {
+            val id = path.removePrefix("/api/v1/creations/").removeSuffix("/submit-review")
+            creationsById[id]?.put("status", "pending_review")
+            return@synchronized HttpResult.json(JSONObject().put("submitted", true).put("id", id))
+        }
+
+        extraRouteHandler?.invoke(req, session)?.let { return@synchronized it }
 
         HttpResult.error(404, "not_found", "Unhandled route $method $path")
     }

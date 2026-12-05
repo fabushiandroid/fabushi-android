@@ -14,6 +14,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -129,16 +130,37 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else {
+                    var mikaPhoneSetupNonce by remember { mutableIntStateOf(0) }
+                    var consumedPhoneSetupNonce by remember { mutableIntStateOf(0) }
+                    DisposableEffect(mikaBridge, telegramModel) {
+                        val handler: () -> Unit = {
+                            mikaPhoneSetupNonce += 1
+                            telegramModel.navigateTo(TelegramSubScreen.MIKA_WORKSPACE)
+                        }
+                        mikaBridge?.onOpenInAppPhoneSetup = handler
+                        onDispose {
+                            if (mikaBridge?.onOpenInAppPhoneSetup === handler) {
+                                mikaBridge.onOpenInAppPhoneSetup = null
+                            }
+                        }
+                    }
                     TelegramAndroidShell(
                         telegramViewModel = telegramModel,
                         mikaBridgeCallbacks = mikaBridge,
                         mikaWorkspaceContent = { onBackToTelegram ->
+                            val pendingNonce = if (mikaPhoneSetupNonce > consumedPhoneSetupNonce) mikaPhoneSetupNonce else 0
                             EmbeddedMikaWorkspace(
                                 showBackToTelegramChip = true,
+                                openPhoneSetupInitially = pendingNonce > 0,
+                                phoneSetupRequestNonce = pendingNonce,
+                                onPhoneSetupOpened = {
+                                    if (pendingNonce > consumedPhoneSetupNonce) {
+                                        consumedPhoneSetupNonce = pendingNonce
+                                    }
+                                },
                                 onBackToTelegram = onBackToTelegram,
                             )
                         },
-                        externalMessagingState = null,
                         updateState = updateState,
                         appAgentSurface = appAgentSurface,
                         onCheckForUpdates = { updateModel.checkForUpdates(force = true) },

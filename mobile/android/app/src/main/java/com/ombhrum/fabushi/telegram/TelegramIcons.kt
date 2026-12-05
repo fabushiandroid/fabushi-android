@@ -1,16 +1,24 @@
 package com.ombhrum.fabushi.telegram
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -23,13 +31,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.ombhrum.fabushi.ClothGhostAvatarAndroid
 import com.ombhrum.fabushi.ConversationKind
 import kotlin.math.PI
+import kotlin.math.absoluteValue
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -945,10 +954,20 @@ fun resolveBotAvatarColor(raw: String?, idSeed: String): Color {
         DesktopV166BotAvatarPalettes.firstOrNull { it.first == key }?.let { return it.second }
         if (key.startsWith("#")) {
             val hex = key.removePrefix("#")
-            val parsed = when (hex.length) {
-                6 -> hex.toLongOrNull(16)?.let { Color((0xFF000000L or it).toInt()) }
-                8 -> hex.toLongOrNull(16)?.let { Color(it.toInt()) }
-                else -> null
+            val parsed = if (hex.isNotEmpty() && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                when (hex.length) {
+                    6 -> hex.toLongOrNull(16)?.let { Color((0xFF000000L or it).toInt()) }
+                    8 -> {
+                        val r = hex.substring(0, 2).toInt(16)
+                        val g = hex.substring(2, 4).toInt(16)
+                        val b = hex.substring(4, 6).toInt(16)
+                        val a = hex.substring(6, 8).toInt(16)
+                        Color(red = r / 255f, green = g / 255f, blue = b / 255f, alpha = a / 255f)
+                    }
+                    else -> null
+                }
+            } else {
+                null
             }
             if (parsed != null) return parsed
         }
@@ -964,113 +983,25 @@ fun BotCustomAvatar(
     size: Dp = 52.dp,
     active: Boolean = false,
     modifier: Modifier = Modifier,
+    plushState: PlushState = PlushState.IDLE,
+    avatarExpression: String? = null,
+    ringKind: SidebarPlushRingKind? = null,
+    reducedMotion: Boolean = LocalTelegramPalette.current.settings.chatDetails.reducedMotion,
 ) {
     val palette = LocalTelegramPalette.current
-    val baseColor = resolveBotAvatarColor(colorName, idSeed)
-    val lighter = Color(
-        red = (baseColor.red + (1f - baseColor.red) * 0.24f).coerceIn(0f, 1f),
-        green = (baseColor.green + (1f - baseColor.green) * 0.24f).coerceIn(0f, 1f),
-        blue = (baseColor.blue + (1f - baseColor.blue) * 0.24f).coerceIn(0f, 1f),
-        alpha = 1f,
+    FlowerFruitPlushAvatar(
+        seed = idSeed,
+        shape = shape,
+        colorName = colorName,
+        expression = avatarExpression,
+        plushState = plushState,
+        size = size,
+        ringKind = ringKind,
+        isDark = palette.isDark,
+        reducedMotion = reducedMotion,
+        showActiveDot = active,
+        modifier = modifier,
     )
-    val normalizedShape = shape?.trim()?.lowercase().orEmpty().ifBlank { "classic" }
-
-    Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = this.size.width
-            val h = this.size.height
-            val brush = Brush.linearGradient(listOf(lighter, baseColor), Offset(0f, 0f), Offset(w, h))
-            val path = Path()
-            when (normalizedShape) {
-                "blob" -> {
-                    path.moveTo(w * 0.50f, h * 0.08f)
-                    path.cubicTo(w * 0.84f, h * 0.06f, w * 0.96f, h * 0.34f, w * 0.88f, h * 0.62f)
-                    path.cubicTo(w * 0.80f, h * 0.90f, w * 0.44f, h * 0.96f, w * 0.22f, h * 0.84f)
-                    path.cubicTo(w * 0.04f, h * 0.72f, w * 0.06f, h * 0.36f, w * 0.24f, h * 0.18f)
-                    path.cubicTo(w * 0.32f, h * 0.10f, w * 0.40f, h * 0.08f, w * 0.50f, h * 0.08f)
-                    path.close()
-                    drawPath(path, brush)
-                }
-                "pebble" -> {
-                    drawOval(brush = brush, topLeft = Offset(w * 0.06f, h * 0.14f), size = Size(w * 0.88f, h * 0.72f))
-                }
-                "squircle" -> {
-                    drawRoundRect(
-                        brush = brush,
-                        topLeft = Offset(w * 0.08f, h * 0.08f),
-                        size = Size(w * 0.84f, h * 0.84f),
-                        cornerRadius = CornerRadius(w * 0.28f, h * 0.28f),
-                    )
-                }
-                "tablet" -> {
-                    drawRoundRect(
-                        brush = brush,
-                        topLeft = Offset(w * 0.16f, h * 0.06f),
-                        size = Size(w * 0.68f, h * 0.88f),
-                        cornerRadius = CornerRadius(w * 0.34f, w * 0.34f),
-                    )
-                }
-                "wedge" -> {
-                    path.moveTo(w * 0.50f, h * 0.08f)
-                    path.quadraticBezierTo(w * 0.92f, h * 0.18f, w * 0.88f, h * 0.56f)
-                    path.quadraticBezierTo(w * 0.82f, h * 0.90f, w * 0.50f, h * 0.92f)
-                    path.quadraticBezierTo(w * 0.18f, h * 0.90f, w * 0.12f, h * 0.56f)
-                    path.quadraticBezierTo(w * 0.08f, h * 0.18f, w * 0.50f, h * 0.08f)
-                    path.close()
-                    drawPath(path, brush)
-                }
-                "hex" -> {
-                    val cx = w * 0.50f
-                    val cy = h * 0.50f
-                    val r = w * 0.44f
-                    for (i in 0 until 6) {
-                        val a = (i * 60.0 - 90.0) * PI / 180.0
-                        val px = cx + (cos(a) * r).toFloat()
-                        val py = cy + (sin(a) * r).toFloat()
-                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                    }
-                    path.close()
-                    drawPath(path, brush)
-                }
-                "cloud" -> {
-                    drawCircle(brush, w * 0.26f, Offset(w * 0.34f, h * 0.54f))
-                    drawCircle(brush, w * 0.28f, Offset(w * 0.50f, h * 0.40f))
-                    drawCircle(brush, w * 0.25f, Offset(w * 0.68f, h * 0.54f))
-                    drawRoundRect(brush, Offset(w * 0.20f, h * 0.46f), Size(w * 0.60f, h * 0.34f), CornerRadius(w * 0.16f, w * 0.16f))
-                }
-                "teardrop" -> {
-                    path.moveTo(w * 0.50f, h * 0.08f)
-                    path.cubicTo(w * 0.78f, h * 0.34f, w * 0.90f, h * 0.56f, w * 0.84f, h * 0.74f)
-                    path.cubicTo(w * 0.78f, h * 0.92f, w * 0.22f, h * 0.92f, w * 0.16f, h * 0.74f)
-                    path.cubicTo(w * 0.10f, h * 0.56f, w * 0.22f, h * 0.34f, w * 0.50f, h * 0.08f)
-                    path.close()
-                    drawPath(path, brush)
-                }
-                else -> {
-                    // classic / circle
-                    drawCircle(brush, w * 0.46f, Offset(w * 0.50f, h * 0.50f))
-                }
-            }
-
-            // Expressive Muse bot eyes
-            val eyeY = h * 0.48f
-            val eyeR = (w * 0.07f).coerceAtLeast(2.2f)
-            drawCircle(Color.White, eyeR, Offset(w * 0.38f, eyeY))
-            drawCircle(Color.White, eyeR, Offset(w * 0.62f, eyeY))
-            drawCircle(Color(0xFF1D1D1F), eyeR * 0.45f, Offset(w * 0.39f, eyeY))
-            drawCircle(Color(0xFF1D1D1F), eyeR * 0.45f, Offset(w * 0.63f, eyeY))
-        }
-        if (active) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .size(size * 0.27f)
-                    .clip(CircleShape)
-                    .background(palette.secretGreen)
-                    .border(2.dp, palette.surfaceColor, CircleShape),
-            )
-        }
-    }
 }
 
 @Composable
@@ -1087,9 +1018,17 @@ fun TelegramAvatar(
     isBot: Boolean = false,
     botActivityActive: Boolean = false,
     modifier: Modifier = Modifier,
+    plushState: PlushState? = null,
+    avatarExpression: String? = null,
+    ringKind: SidebarPlushRingKind? = null,
+    reducedMotion: Boolean = LocalTelegramPalette.current.settings.chatDetails.reducedMotion,
+    botExecutionState: String? = null,
 ) {
     val palette = LocalTelegramPalette.current
     val hasCustomBotStyle = !avatarShape.isNullOrBlank() || !avatarColor.isNullOrBlank()
+    val resolvedPlushState = plushState
+        ?: botExecutionState?.takeIf { it.isNotBlank() }?.let { PlushState.fromBotExecutionState(it) }
+        ?: if (botActivityActive) PlushState.WORKING else PlushState.IDLE
     if (hasCustomBotStyle || (isBot && !isCompanionGhost)) {
         BotCustomAvatar(
             idSeed = idSeed,
@@ -1098,15 +1037,25 @@ fun TelegramAvatar(
             size = size,
             active = botActivityActive || online,
             modifier = modifier,
+            plushState = resolvedPlushState,
+            avatarExpression = avatarExpression,
+            ringKind = ringKind,
+            reducedMotion = reducedMotion,
         )
         return
     }
     if (isCompanionGhost) {
-        ClothGhostAvatarAndroid(
-            botId = idSeed,
+        FlowerFruitPlushAvatar(
+            seed = idSeed,
+            shape = avatarShape,
+            colorName = avatarColor,
+            expression = avatarExpression,
+            plushState = resolvedPlushState,
             size = size,
-            active = botActivityActive || online,
-            badge = if (botActivityActive || online) palette.secretGreen else null,
+            ringKind = ringKind,
+            isDark = palette.isDark,
+            reducedMotion = reducedMotion,
+            showActiveDot = botActivityActive || online,
             modifier = modifier,
         )
         return
@@ -1140,7 +1089,8 @@ fun TelegramAvatar(
             }
         }
 
-    Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
+    val photoSleepAlpha = plushStateAlpha(resolvedPlushState, isCustomPhoto = true)
+    Box(modifier = modifier.size(size).alpha(photoSleepAlpha), contentAlignment = Alignment.Center) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1270,4 +1220,101 @@ fun CompositeGroupAvatar(
         }
     }
 }
+
+private fun ghostColor(identity: String): Color {
+    val palette = listOf(
+        Color(0xFF00C978), Color(0xFF1685F7), Color(0xFF8A4CFF),
+        Color(0xFFFF681D), Color(0xFFEE2546), Color(0xFFF9A516),
+    )
+    return palette[(identity.hashCode() and 0x7FFFFFFF) % palette.size]
+}
+
+@Composable
+fun ClothGhostAvatarAndroid(
+    botId: String,
+    size: Dp = 46.dp,
+    active: Boolean = false,
+    badge: Color? = null,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "cloth-ghost")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = (Math.PI * 2).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (active) 1200 else 2600),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "cloth-phase",
+    )
+    val base = ghostColor(botId)
+    Box(modifier.size(size), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize().testTag("cloth-ghost-avatar")) {
+            val w = this.size.width
+            val h = this.size.height
+            val lift = sin(phase) * h * 0.018f
+            val drift = sin(phase * 0.7f) * w * 0.018f
+            val top = h * 0.08f + lift
+            val shoulder = h * 0.27f + lift
+            val hem = h * 0.79f + lift
+            val wave = h * 0.055f
+            val left = w * 0.16f + drift
+            val right = w * 0.84f + drift
+
+            val path = Path().apply {
+                moveTo(left, hem)
+                lineTo(w * 0.16f, shoulder)
+                cubicTo(w * 0.17f, h * 0.13f + lift, w * 0.34f, top, w * 0.50f, top)
+                cubicTo(w * 0.66f, top, w * 0.83f, h * 0.13f + lift, w * 0.84f, shoulder)
+                lineTo(right, hem)
+                val segment = (right - left) / 3f
+                for (index in 3 downTo 1) {
+                    val xRight = left + segment * index
+                    val xLeft = xRight - segment
+                    val local = phase + index * 0.9f
+                    quadraticBezierTo(
+                        (xLeft + xRight) / 2f,
+                        hem + h * 0.12f + sin(local) * wave,
+                        xLeft,
+                        hem + sin(local + 0.7f) * wave,
+                    )
+                }
+                close()
+            }
+            drawPath(
+                path = path,
+                brush = Brush.linearGradient(
+                    colors = listOf(base.copy(alpha = 0.98f), base.copy(alpha = 0.84f), base),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h),
+                ),
+            )
+            drawPath(path, Color.White.copy(alpha = 0.22f), style = Stroke(width = (w * 0.012f).coerceAtLeast(0.7f)))
+
+            val eyeY = h * 0.38f + lift + sin(phase * 0.39f) * h * 0.012f
+            val gaze = sin(phase * 0.48f) * w * 0.025f
+            val eyeWidth = w * 0.10f
+            val eyeHeight = h * 0.23f
+            drawRoundRect(
+                Color.White,
+                topLeft = Offset(w * 0.37f + gaze, eyeY - eyeHeight / 2f),
+                size = Size(eyeWidth, eyeHeight),
+                cornerRadius = CornerRadius(eyeWidth / 2f),
+            )
+            drawRoundRect(
+                Color.White,
+                topLeft = Offset(w * 0.54f + gaze, eyeY - eyeHeight / 2f),
+                size = Size(eyeWidth, eyeHeight),
+                cornerRadius = CornerRadius(eyeWidth / 2f),
+            )
+        }
+        if (badge != null) {
+            Box(
+                Modifier.align(Alignment.TopEnd).size(size * 0.23f)
+                    .background(Color.White, CircleShape).padding(2.dp).background(badge, CircleShape),
+            )
+        }
+    }
+}
+
 

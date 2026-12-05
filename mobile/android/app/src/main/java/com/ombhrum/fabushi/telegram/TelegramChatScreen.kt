@@ -12,6 +12,12 @@ import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -20,15 +26,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -41,21 +52,26 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,8 +86,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -86,6 +106,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -93,17 +114,29 @@ import androidx.core.content.FileProvider
 import com.ombhrum.fabushi.ConversationKind
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.roundToInt
+
+private val DEFAULT_MEDIA_CARD_WIDTH = 264.dp
+private val DEFAULT_ALBUM_CARD_WIDTH = 280.dp
+
+private val QUICK_TAPBACK_EMOJIS = listOf("❤️", "👍", "👎", "😂", "‼️", "❓")
+private val EXPANDED_REACTION_EMOJIS = listOf(
+    "❤️", "👍", "👎", "😂", "😮", "😢", "🔥", "🎉",
+    "🙏", "✨", "👏", "🤔", "🥳", "🚀", "💡", "👌",
+    "🤝", "💯", "🙌", "😍", "🤯", "😎", "🤩", "🫶",
+    "📌", "⭐", "🌿", "☀️", "🌙", "☕", "🎯", "✅",
+)
 
 /**
- * Apple iOS Messages Chat Stage (`F14`, Master Spec §8.8):
- * - Root `Box` hosts ALL overlays (hoisted Attachment Sheet, Muse 4-Tab Inspector, Message Context Menu,
- *   Forward Picker, Channel Stats, Discussion Sheet, Poll & Contact dialogs) — NEVER inside `Column`!
- * - Centered `76dp` frosted glass contact header (`Title ›` opens `MuseInspectorSheet` for ALL chats;
- *   zero fake call buttons; Export JSON launches Android `Intent.ACTION_SEND` share sheet)
- * - Fixed `46dp` Pinned Message Banner jumping accurately to `timelineItems` index
- * - `buildTimelineItems` calendar-day dividers + `18dp` gradient pill bubbles with ALL 12 outgoing contrast
- *   defects fixed, deduplicated code cards via `parseMessageCodeSegments`, real Base64 thumbnail decoding,
- *   floating `26dp` Tapbacks, Mika inline Approve/Decline buttons, failed-message retry, and smart auto-scroll.
+ * Apple iOS Messages + Desktop v2.2.6 Flagship Chat Stage (`F14`, `F16`–`F22`, `R11`–`R15`):
+ * - Root `Box` hosts ALL overlays (Attachment Sheet, Muse Inspector, SideChatSwitcherSheet,
+ *   Message Action Sheet + 32-Emoji Picker, SelectTextSheet, InstantViewReaderSheet,
+ *   ScheduledMessagesSheet, Forward Picker, Channel Stats, Discussion Sheet, Poll & Contact dialogs)
+ * - Centered `76dp` glass header with live Flower & Fruit plush avatar (or overlapping multi-bot cluster)
+ * - `RichMarkdownContent` (CommonMark 0.30.1 + GFM Tables/Strikethrough + `@file` chips + `E04` auto-collapse)
+ * - Conflict-free gestures: swipe-to-reply, double-tap quick react, long-press frosted reaction pill
+ * - Definite-width media/album cards (`E05`), waveform tap-to-seek + speed chip, `Working3BallsChatPill`,
+ *   Scroll-to-Bottom FAB, and all 7 `LocalBotAssistCard` kinds.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -168,6 +201,7 @@ fun TelegramChatScreen(
         avatarColor: String?,
         preferredModel: String?,
         approvalMode: String?,
+        avatarExpression: String?,
     ) -> Unit,
     onBindBotComputer: (botId: String, nodeId: String?, clear: Boolean) -> Unit,
     onRefreshBotComputer: (botId: String) -> Unit = {},
@@ -188,26 +222,60 @@ fun TelegramChatScreen(
     onOpenBackgroundTaskChat: (String) -> Unit = {},
     onResolveAskUiBlock: (String, AskUiOption) -> Unit = { _, _ -> },
     onOpenUrl: ((String) -> Unit)? = null,
+    onInChatSearchNext: () -> Unit = {},
+    onInChatSearchPrev: () -> Unit = {},
+    onConsumeJumpToMessage: () -> Unit = {},
+    onRequestMediaCache: (mediaId: String, mimeType: String?) -> Unit = { _, _ -> },
+    onSelectReasoningEffort: (ReasoningEffortLevel) -> Unit = {},
+    onSubmitAskUiForm: (messageId: String, values: Map<String, String>) -> Unit = { _, _ -> },
+    onReconnectConnector: (connectionId: String) -> Unit = {},
+    onUpdateLocalCardStatus: (cardId: String, status: String) -> Unit = { _, _ -> },
+    onDeleteLocalCard: (cardId: String) -> Unit = {},
+    onCreateTopic: (title: String) -> Unit = {},
+    onDeleteTopic: (topicId: String) -> Unit = {},
+    onBranchSideThread: (TelegramMessageItem) -> Unit = {},
+    onToggleQueuePaused: () -> Unit = {},
+    onStopMultiBotLoop: () -> Unit = {},
+    onResumeMultiBotLoop: () -> Unit = {},
+    onFetchInstantView: (String) -> Unit = {},
+    onCloseInstantView: () -> Unit = {},
+    onSendScheduledMessage: (text: String, scheduledAtMs: Long, sendWhenOnline: Boolean) -> Unit = { _, _, _ -> },
+    onSendScheduledNow: (messageId: String) -> Unit = {},
+    onRefreshScheduledMessages: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val hapticsEnabled = state.themeSettings.chatDetails.hapticsEnabled
+    val reducedMotion = state.themeSettings.chatDetails.reducedMotion
 
     var showMuseInspector by remember { mutableStateOf(false) }
+    var showSideChatSwitcher by remember { mutableStateOf(false) }
+    var showScheduledSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var contextMenuMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
+    var reactionPickerExpanded by remember { mutableStateOf(false) }
+    var selectTextMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var forwardMessageTarget by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var showPollCreator by remember { mutableStateOf(false) }
     var showContactDialog by remember { mutableStateOf(false) }
 
     BackHandler {
         when {
+            state.activeInstantView != null -> onCloseInstantView()
+            selectTextMessage != null -> selectTextMessage = null
+            showSideChatSwitcher -> showSideChatSwitcher = false
+            showScheduledSheet -> showScheduledSheet = false
             showMuseInspector -> showMuseInspector = false
             state.composerAttachmentSheetOpen -> onSetAttachmentSheetOpen(false)
-            contextMenuMessage != null -> contextMenuMessage = null
+            contextMenuMessage != null -> {
+                contextMenuMessage = null
+                reactionPickerExpanded = false
+            }
             forwardMessageTarget != null -> forwardMessageTarget = null
             state.inChatSearchActive -> onSetInChatSearch(false, "")
             else -> onBack()
@@ -257,13 +325,10 @@ fun TelegramChatScreen(
         }
     }
 
-    val filteredMessages = remember(messages, state.activeTopicId, state.inChatSearchActive, state.inChatSearchQuery) {
+    // Non-destructive timeline: keep full message history intact during in-chat search (STATIC-INCHAT-SEARCH-01)
+    val filteredMessages = remember(messages, state.activeTopicId) {
         messages.filter { msg ->
-            val topicOk = state.activeTopicId == null || msg.topicId == null || msg.topicId == state.activeTopicId
-            val searchOk = !state.inChatSearchActive || state.inChatSearchQuery.isBlank() ||
-                msg.text.contains(state.inChatSearchQuery, ignoreCase = true) ||
-                msg.senderName.contains(state.inChatSearchQuery, ignoreCase = true)
-            topicOk && searchOk
+            state.activeTopicId == null || msg.topicId == null || msg.topicId == state.activeTopicId
         }
     }
 
@@ -272,6 +337,21 @@ fun TelegramChatScreen(
     }
     val showLoadOlderHeader = chat.hasMoreHistory && state.isAuthenticated && filteredMessages.isNotEmpty()
     val headerOffset = if (showLoadOlderHeader) 1 else 0
+
+    // Scroll jump for Global Search jumpToMessageId or In-Chat Search ▲/▼ active match
+    val activeJumpId = state.pendingJumpToMessageId ?: state.inChatSearchState.activeMatchMessageId
+    LaunchedEffect(activeJumpId, timelineItems.size) {
+        val targetMsgId = activeJumpId ?: return@LaunchedEffect
+        val idx = timelineItems.indexOfFirst { entry ->
+            entry is ChatTimelineItem.MessageEntry && entry.message.id == targetMsgId
+        }
+        if (idx >= 0) {
+            listState.animateScrollToItem((idx + headerOffset).coerceAtLeast(0))
+            if (state.pendingJumpToMessageId == targetMsgId) {
+                onConsumeJumpToMessage()
+            }
+        }
+    }
 
     // Smart auto-scroll: initial open or when newest message appends while near bottom
     val newestMessageId = filteredMessages.lastOrNull()?.id
@@ -285,7 +365,7 @@ fun TelegramChatScreen(
         val appendedNew = prevNewestId != null && newestMessageId != prevNewestId
         val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
         val nearBottom = (totalItems - 1 - lastVisible) <= 3
-        if (switchedChat) {
+        if (switchedChat && state.pendingJumpToMessageId == null) {
             listState.scrollToItem((totalItems - 1).coerceAtLeast(0))
         } else if (appendedNew && (nearBottom || newestOutgoing) && !state.inChatSearchActive) {
             listState.animateScrollToItem((totalItems - 1).coerceAtLeast(0))
@@ -389,31 +469,81 @@ fun TelegramChatScreen(
                         }
                     }
 
-                    // Center 40dp Avatar + overlapping -4dp frosted `Title ›` pill -> Muse Inspector
-                    // Symmetric 104dp horizontal clearance guarantees zero overlap with left/right pills on 360dp screens
+                    // Center live Flower & Fruit plush avatar (or max 3 overlapping cluster for multi-bot groups)
+                    // + overlapping `name` / `name / topic` title pill opening SideChatSwitcherSheet or MuseInspectorSheet
+                    val activeTopic = remember(topics, state.activeTopicId) {
+                        state.activeTopicId?.let { tid -> topics.firstOrNull { it.id == tid } }
+                    }
+                    val headerDisplayTitle = if (activeTopic != null) "${chat.title} / ${activeTopic.title}" else chat.title
+                    val groupBotCluster = remember(chat, state.multiBotFloorByChat[chat.id], state.fabushiBots) {
+                        if (chat.kind != ConversationKind.GROUP) emptyList()
+                        else {
+                            val awaiting = state.multiBotFloorByChat[chat.id]?.awaitingReplies.orEmpty()
+                            if (awaiting.size >= 2) {
+                                awaiting.take(3).map { a ->
+                                    PlushClusterMember(
+                                        idSeed = a.botId,
+                                        shape = a.avatarShape,
+                                        colorName = a.avatarColor,
+                                        plushState = when (a.status) {
+                                            AwaitingBotReplyStatus.WORKING -> PlushState.WORKING
+                                            AwaitingBotReplyStatus.FAILED -> PlushState.FAILED
+                                            AwaitingBotReplyStatus.ASKED -> PlushState.WAITING
+                                            else -> PlushState.IDLE
+                                        },
+                                    )
+                                }
+                            } else emptyList()
+                        }
+                    }
+                    val headerPlushState = remember(chat.botExecutionState, matchingFabushiBot?.executionState) {
+                        PlushState.fromBotExecutionState(
+                            chat.botExecutionState.ifBlank { matchingFabushiBot?.executionState.orEmpty() },
+                        )
+                    }
+                    val supportsSideThreads = chat.isBot || chat.isForum || topics.isNotEmpty()
+
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
                             .padding(horizontal = 104.dp)
                             .widthIn(max = 200.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .clickable { showMuseInspector = true }
+                            .clickable {
+                                if (supportsSideThreads) showSideChatSwitcher = true
+                                else showMuseInspector = true
+                            }
                             .testTag("chat-header-title-pill"),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        TelegramAvatar(
-                            idSeed = chat.id,
-                            title = chat.title,
-                            size = 40.dp,
-                            kind = chat.kind,
-                            online = chat.online,
-                            isSecret = chat.isSecretChat,
-                            isCompanionGhost = chat.isCompanionGhost && !chat.isBot,
-                            avatarShape = chat.avatarShape ?: matchingFabushiBot?.avatarShape,
-                            avatarColor = chat.avatarColor ?: matchingFabushiBot?.avatarColor,
-                            isBot = chat.isBot || matchingFabushiBot != null,
-                            botActivityActive = liveBotStatus != null,
-                        )
+                        if (groupBotCluster.size >= 2) {
+                            MultiBotPlushHeaderCluster(
+                                members = groupBotCluster,
+                                avatarSize = 36.dp,
+                                overlapDp = 16.dp,
+                                ringKind = SidebarPlushRingKind.RAISED,
+                                isDark = palette.isDark,
+                                reducedMotion = reducedMotion,
+                            )
+                        } else {
+                            TelegramAvatar(
+                                idSeed = chat.id,
+                                title = chat.title,
+                                size = 40.dp,
+                                kind = chat.kind,
+                                online = chat.online,
+                                isSecret = chat.isSecretChat,
+                                isCompanionGhost = chat.isCompanionGhost && !chat.isBot,
+                                avatarShape = chat.avatarShape ?: matchingFabushiBot?.avatarShape,
+                                avatarColor = chat.avatarColor ?: matchingFabushiBot?.avatarColor,
+                                avatarExpression = chat.avatarExpression ?: matchingFabushiBot?.avatarExpression,
+                                isBot = chat.isBot || matchingFabushiBot != null,
+                                botActivityActive = liveBotStatus != null,
+                                plushState = headerPlushState,
+                                ringKind = SidebarPlushRingKind.RAISED,
+                                reducedMotion = reducedMotion,
+                            )
+                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = palette.cardBg.copy(alpha = 0.94f),
@@ -427,7 +557,7 @@ fun TelegramChatScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = chat.title,
+                                    text = headerDisplayTitle,
                                     color = palette.topBarContent,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -436,7 +566,11 @@ fun TelegramChatScreen(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Spacer(Modifier.width(2.dp))
-                                TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.secondaryText, size = 10.dp)
+                                TelegramIcon(
+                                    glyph = if (supportsSideThreads) TelegramGlyph.CHEVRON_DOWN else TelegramGlyph.CHEVRON_RIGHT,
+                                    tint = palette.secondaryText,
+                                    size = 10.dp,
+                                )
                             }
                         }
                         if (!headerSubtitle.isNullOrBlank()) {
@@ -542,6 +676,30 @@ fun TelegramChatScreen(
                                 )
                             }
                             DropdownMenuItem(
+                                text = { Text(if (strings.isEnglish) "Side Chats / Topics" else "支线话题切换") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showSideChatSwitcher = true
+                                },
+                            )
+                            val schedCount = state.scheduledMessagesByChat[chat.id].orEmpty().size
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (strings.isEnglish) {
+                                            "Scheduled Messages" + if (schedCount > 0) " ($schedCount)" else ""
+                                        } else {
+                                            "定时发送消息" + if (schedCount > 0) " ($schedCount)" else ""
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onRefreshScheduledMessages()
+                                    showScheduledSheet = true
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(if (strings.isEnglish) "Clear History" else "清空聊天记录", color = palette.destructiveRed) },
                                 onClick = {
                                     showOverflowMenu = false
@@ -554,14 +712,21 @@ fun TelegramChatScreen(
             }
             TelegramHairlineDivider()
 
-            // Optional In-Chat Search Bar
+            // Non-Destructive In-Chat Search Bar with ▲/▼ match counter
             if (state.inChatSearchActive) {
+                val searchSt = state.inChatSearchState
+                val counterText = if (searchSt.matchCount > 0) {
+                    "${searchSt.activeMatchIndex + 1} / ${searchSt.matchCount}"
+                } else if (state.inChatSearchQuery.isNotBlank()) {
+                    "0 / 0"
+                } else ""
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.topBarBackground)
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Row(
                         modifier = Modifier
@@ -587,6 +752,34 @@ fun TelegramChatScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                        if (counterText.isNotEmpty()) {
+                            Text(
+                                text = counterText,
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                        }
+                    }
+                    if (searchSt.matchCount > 0) {
+                        Text(
+                            text = "▲",
+                            color = palette.topBarActionColor,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onInChatSearchPrev)
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                        )
+                        Text(
+                            text = "▼",
+                            color = palette.topBarActionColor,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onInChatSearchNext)
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                        )
                     }
                     TextButton(onClick = { onSetInChatSearch(false, "") }) {
                         Text(strings.cancel, color = palette.topBarActionColor, fontSize = 13.sp)
@@ -752,37 +945,79 @@ fun TelegramChatScreen(
                 !state.inChatSearchActive &&
                 chat.id !in state.startedBotChatIds
 
-            // Optional Multi-Bot Group Orchestration Floor Banner (Desktop v2.0.24)
+            // Optional Multi-Bot Group Orchestration Floor Banner (Desktop v2.0.24 / F20 8-hop recovery)
             MultiBotFloorBanner(
                 floor = state.multiBotFloorByChat[chat.id],
                 palette = palette,
                 isZh = !strings.isEnglish,
+                onStopLoop = onStopMultiBotLoop,
+                onResumeLoop = onResumeMultiBotLoop,
             )
 
-            // Optional Collapsible Live Task Checklist (`ChatPlanCard`, Desktop v2.1.9)
-            state.planCardByChat[chat.id]?.let { activePlan ->
+            // Optional Collapsible Live Task Checklist (`ChatPlanCard`, Desktop v2.1.26 `>= 3` milestones)
+            val resolvedActivePlan = state.planCardByChat[chat.id] ?: chat.id.toLongOrNull()?.let { state.chatPlansByChat[it] }
+            resolvedActivePlan?.let { activePlan ->
                 ChatPlanCard(
                     plan = activePlan,
                     palette = palette,
                     isZh = !strings.isEnglish,
                     onToggleCollapse = onToggleChatPlanCollapsed,
+                    reducedMotion = reducedMotion,
                 )
             }
 
-            // 3. Monochrome Apple iOS + OpenBot Ambient Backdrop Message Stage (weight(1f))
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (state.themeSettings.hasActiveBackdrop) {
-                    OpenBotBackdropLayer(
-                        scene = state.themeSettings.backdropScene,
-                        isDark = palette.isDark,
-                        strength = state.themeSettings.boundedBackdropStrength,
-                        animated = state.themeSettings.animationsEnabled && !state.themeSettings.chatDetails.reducedMotion,
-                    )
+            val isGenerating = chat.isBot && chat.botExecutionState.trim().lowercase()
+                .let { it.isNotEmpty() && it !in setOf("idle", "sleeping", "active_sleep", "waiting", "watching") }
+            val localCards = remember(chat.id, state.localCardsByChat) {
+                chat.id.toLongOrNull()?.let { state.localCardsByChat[it] }.orEmpty()
+            }
+            val albumMembersByFirstId = remember(timelineItems) {
+                val map = LinkedHashMap<String, List<TelegramMessageItem>>()
+                val skipIds = HashSet<String>()
+                var i = 0
+                while (i < timelineItems.size) {
+                    val entry = timelineItems[i]
+                    if (entry is ChatTimelineItem.MessageEntry) {
+                        val gid = entry.message.mediaGroupId?.takeIf { it.isNotBlank() }
+                        if (gid != null) {
+                            val group = mutableListOf(entry.message)
+                            var j = i + 1
+                            while (j < timelineItems.size) {
+                                val next = timelineItems[j]
+                                if (next is ChatTimelineItem.MessageEntry && next.message.mediaGroupId == gid) {
+                                    group += next.message
+                                    skipIds += next.message.id
+                                    j++
+                                } else break
+                            }
+                            if (group.size >= 2) {
+                                map[entry.message.id] = group
+                            }
+                            i = j
+                            continue
+                        }
+                    }
+                    i++
                 }
+                map to skipIds
+            }
+            val showScrollToBottomFab by remember(listState, timelineItems.size) {
+                derivedStateOf {
+                    val total = listState.layoutInfo.totalItemsCount
+                    if (total <= 1) false
+                    else {
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                        (total - 1 - lastVisible) > 2
+                    }
+                }
+            }
+
+            // 3. Monochrome Apple iOS + Ambient Stage (single wallpaper background render)
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 TelegramChatWallpaperBackground(
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                if (timelineItems.isEmpty()) {
+                if (timelineItems.isEmpty() && localCards.isEmpty()) {
                     if (isUnstartedBot) {
                         val botDescription = matchingFabushiBot?.description?.takeIf { it.isNotBlank() }
                             ?: chat.peerBio?.takeIf { it.isNotBlank() }
@@ -817,6 +1052,8 @@ fun TelegramChatScreen(
                                         isBot = true,
                                         avatarShape = matchingFabushiBot?.avatarShape ?: chat.avatarShape,
                                         avatarColor = matchingFabushiBot?.avatarColor ?: chat.avatarColor,
+                                        avatarExpression = matchingFabushiBot?.avatarExpression ?: chat.avatarExpression,
+                                        reducedMotion = reducedMotion,
                                     )
                                     Text(
                                         text = strings.botWhatCanIDo,
@@ -929,7 +1166,9 @@ fun TelegramChatScreen(
 
                                 is ChatTimelineItem.MessageEntry -> {
                                     val msg = entry.message
-                                    if (msg.contentType == "context_compaction" && msg.contextCompaction != null) {
+                                    if (msg.id in albumMembersByFirstId.second) {
+                                        // Grouped into preceding AppleAlbumCard
+                                    } else if (msg.contentType == "context_compaction" && msg.contextCompaction != null) {
                                         ContextCompactionMarkerPill(
                                             marker = msg.contextCompaction,
                                             palette = palette,
@@ -956,17 +1195,38 @@ fun TelegramChatScreen(
                                         }
                                     } else {
                                         Column(modifier = Modifier.fillMaxWidth()) {
+                                            val resolvedTrace = msg.turnTrace ?: state.turnTracesByMessage[msg.id]
+                                            val resolvedAskUi = state.askUiBlocksByMessage[msg.id] ?: msg.askUiBlock
+                                            val isHighlightedSearchHit = state.inChatSearchState.active &&
+                                                msg.id == state.inChatSearchState.activeMatchMessageId
+                                            val activeSearchQuery = if (state.inChatSearchActive) state.inChatSearchQuery else ""
+                                            val albumGroup = albumMembersByFirstId.first[msg.id]
                                             AppleMessageRow(
                                                 chat = chat,
                                                 message = msg,
                                                 groupedPrev = entry.isGroupedWithPrev,
                                                 groupedNext = entry.isGroupedWithNext,
                                                 audioPlayback = state.audioPlayback,
-                                                onLongClick = { contextMenuMessage = msg },
+                                                cachedMedia = msg.mediaBlobId?.let { state.mediaCacheById[it] },
+                                                highlightedMatch = isHighlightedSearchHit,
+                                                searchQuery = activeSearchQuery,
+                                                albumMessages = albumGroup,
+                                                mediaCacheMap = state.mediaCacheById,
+                                                hapticsEnabled = hapticsEnabled,
+                                                onEnsureMediaCached = onRequestMediaCache,
+                                                onSwipeReply = { onSetReplyTarget(msg) },
+                                                onDoubleTapReact = { onToggleReaction(msg.id, "❤️") },
+                                                onLongClick = {
+                                                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    reactionPickerExpanded = false
+                                                    contextMenuMessage = msg
+                                                },
                                                 onOpenMedia = { onOpenMediaViewer(msg) },
+                                                onOpenAlbumItem = onOpenMediaViewer,
                                                 onToggleReaction = { emoji -> onToggleReaction(msg.id, emoji) },
                                                 onVotePoll = { optId -> onVotePoll(msg.id, optId) },
                                                 onPlayAudio = { frac -> onPlayOrToggleAudio(msg, frac) },
+                                                onCycleAudioSpeed = onCycleAudioSpeed,
                                                 onClickInlineButton = { btn -> onClickInlineButton(msg.id, btn) },
                                                 onResolveMikaConfirmation = { approved ->
                                                     onResolveMikaConfirmation(approved, msg.mikaTaskId ?: chat.id, msg.mikaAskId)
@@ -980,31 +1240,121 @@ fun TelegramChatScreen(
                                                 },
                                                 onOpenUrl = onOpenUrl,
                                             )
-                                            if (state.themeSettings.chatDetails.showThinkingSteps && msg.turnTrace != null) {
+                                            if (state.themeSettings.chatDetails.showThinkingSteps && resolvedTrace != null) {
                                                 ChatTurnStepsRow(
-                                                    trace = msg.turnTrace,
+                                                    trace = resolvedTrace,
                                                     palette = palette,
                                                     isZh = !strings.isEnglish,
                                                     onClick = { onOpenTurnTrace(msg) },
                                                     modifier = Modifier.padding(start = 6.dp, top = 2.dp, bottom = 4.dp),
                                                 )
                                             }
-                                            msg.askUiBlock?.let { askBlock ->
-                                                AskUiInteractiveCard(
-                                                    block = askBlock,
-                                                    palette = palette,
-                                                    isZh = !strings.isEnglish,
-                                                    onSelectOption = { opt -> onResolveAskUiBlock(msg.id, opt) },
-                                                    modifier = Modifier.padding(vertical = 4.dp),
-                                                )
+                                            val suppressDuplicateMikaAskUi =
+                                                (msg.mikaRequiresConfirmation && (msg.inlineKeyboard.isNotEmpty() || resolvedAskUi?.kind == AskUiBlockKind.CONFIRM)) ||
+                                                    (msg.mikaTaskId != null && msg.inlineKeyboard.isNotEmpty() && resolvedAskUi?.kind == AskUiBlockKind.CHOICE)
+                                            if (!suppressDuplicateMikaAskUi) {
+                                                resolvedAskUi?.let { askBlock ->
+                                                    AskUiInteractiveCard(
+                                                        block = askBlock,
+                                                        palette = palette,
+                                                        isZh = !strings.isEnglish,
+                                                        onSelectOption = { opt -> onResolveAskUiBlock(msg.id, opt) },
+                                                        onSubmitForm = { vals -> onSubmitAskUiForm(msg.id, vals) },
+                                                        hapticsEnabled = hapticsEnabled,
+                                                        modifier = Modifier.padding(vertical = 4.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+
+                        // Account-scoped SQLite local bot assist & reconnect cards (`F19` / v2.1.25)
+                        if (localCards.isNotEmpty()) {
+                            items(localCards, key = { "local-card-${it.cardId}" }) { card ->
+                                LocalBotAssistCard(
+                                    card = card,
+                                    palette = palette,
+                                    isZh = !strings.isEnglish,
+                                    onReconnectConnector = onReconnectConnector,
+                                    onOpenBrowserUrl = { u -> onOpenUrl?.invoke(u) },
+                                    onUpdateStatus = onUpdateLocalCardStatus,
+                                    onDismissCard = onDeleteLocalCard,
+                                )
+                            }
+                        }
+
+                        // Inline trailing Working3BallsChatPill while bot is working (ZERO duplicate bottom avatar!)
+                        if (isGenerating) {
+                            item(key = "bot-working-3balls-pill") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp, bottom = 4.dp, start = 4.dp),
+                                    horizontalArrangement = Arrangement.Start,
+                                ) {
+                                    Working3BallsChatPill(
+                                        isDark = palette.isDark,
+                                        reducedMotion = reducedMotion,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
+                }
+
+                // Scroll-to-Bottom FAB with unread badge overlay
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showScrollToBottomFab,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 14.dp),
+                ) {
+                    Box {
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.cardBg.copy(alpha = 0.94f),
+                            shadowElevation = 4.dp,
+                            border = BorderStroke(0.75.dp, palette.groupedBorder),
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    scope.launch {
+                                        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                        if (reducedMotion) listState.scrollToItem(lastIdx)
+                                        else listState.animateScrollToItem(lastIdx)
+                                    }
+                                }
+                                .testTag("chat-scroll-to-bottom-fab"),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                TelegramIcon(TelegramGlyph.CHEVRON_DOWN, tint = palette.primaryText, size = 18.dp)
+                            }
+                        }
+                        if (chat.unreadCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 4.dp, y = (-4).dp)
+                                    .clip(CircleShape)
+                                    .background(palette.unreadBadgeActive)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = if (chat.unreadCount > 99) "99+" else "${chat.unreadCount}",
+                                    color = palette.unreadBadgeContent,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1026,6 +1376,8 @@ fun TelegramChatScreen(
                 onMove = onMoveQueuedMessage,
                 onEdit = onEditQueuedMessage,
                 onDelete = onDeleteQueuedMessage,
+                paused = chat.id in state.pausedQueueChats,
+                onTogglePause = onToggleQueuePaused,
             )
             contextUsage?.let { usage ->
                 ComposerCompactionNotice(
@@ -1121,6 +1473,9 @@ fun TelegramChatScreen(
                     onStopGeneration = onStopBotGeneration,
                     mentionCandidates = mentionCandidates,
                     skillSuggestions = skillSuggestions,
+                    onSendMedia = onSendMedia,
+                    onToast = onToast,
+                    hapticsEnabled = hapticsEnabled,
                 )
             }
         }
@@ -1184,57 +1539,153 @@ fun TelegramChatScreen(
             onOpenUsageReport = onOpenUsageReport,
         )
 
-        // 2b. Model Picker Sheet for Bot chats
+        // 2b. Model Picker Sheet for Bot chats (live models + reasoning effort)
         if (showModelPicker && matchingFabushiBot != null) {
             ComposerModelPickerSheet(
                 currentModel = matchingFabushiBot.preferredModel,
                 palette = palette,
                 isZh = !strings.isEnglish,
                 onSelectModel = { model ->
-                    onPatchFabushiBot(botIdKey, null, null, null, null, model, null)
+                    onPatchFabushiBot(botIdKey, null, null, null, null, model, null, null)
                 },
                 onDismiss = { showModelPicker = false },
+                liveModels = state.availableModels,
+                reasoningEffort = state.selectedReasoningEffort,
+                onSelectReasoningEffort = onSelectReasoningEffort,
             )
         }
 
-        // 3. Message Long-Press Context Menu + Quick Tapback Strip
+        // 3. Message Long-Press Frosted Quick Reaction Pill (6 + 32-Emoji Expand) + Full Action Sheet
         contextMenuMessage?.let { msg ->
-            TelegramBottomSheet(visible = true, onDismiss = { contextMenuMessage = null }) {
+            val firstSafeUrl = remember(msg.id, msg.text, msg.entities) {
+                extractFirstSafeHttpUrl(msg.text, msg.entities)
+            }
+            TelegramBottomSheet(
+                visible = true,
+                onDismiss = {
+                    contextMenuMessage = null
+                    reactionPickerExpanded = false
+                },
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 540.dp)
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Quick Tapbacks strip
-                    Row(
+                    // Frosted Quick Reaction Pill (6 emojis + '+' toggle for full 32-emoji 8-col grid)
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = palette.groupedRowBg.copy(alpha = 0.92f),
+                        border = BorderStroke(0.6.dp, palette.groupedBorder),
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        listOf("❤️", "👍", "👎", "😂", "‼️", "❓").forEach { emoji ->
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.inputBg)
-                                    .clickable {
-                                        onToggleReaction(msg.id, emoji)
-                                        contextMenuMessage = null
-                                    },
-                                contentAlignment = Alignment.Center,
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(emoji, fontSize = 18.sp)
+                                QUICK_TAPBACK_EMOJIS.forEach { emoji ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.surfaceColor)
+                                            .clickable {
+                                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onToggleReaction(msg.id, emoji)
+                                                contextMenuMessage = null
+                                                reactionPickerExpanded = false
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(emoji, fontSize = 18.sp)
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(if (reactionPickerExpanded) palette.primaryAccent else palette.inputBg)
+                                        .clickable { reactionPickerExpanded = !reactionPickerExpanded }
+                                        .testTag("reaction-picker-expand-button"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TelegramIcon(
+                                        glyph = if (reactionPickerExpanded) TelegramGlyph.CLOSE else TelegramGlyph.PLUS,
+                                        tint = if (reactionPickerExpanded) Color.White else palette.primaryText,
+                                        size = 16.dp,
+                                    )
+                                }
+                            }
+                            if (reactionPickerExpanded) {
+                                TelegramHairlineDivider()
+                                EXPANDED_REACTION_EMOJIS.chunked(8).forEach { rowEmojis ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        rowEmojis.forEach { emoji ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        onToggleReaction(msg.id, emoji)
+                                                        contextMenuMessage = null
+                                                        reactionPickerExpanded = false
+                                                    },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(emoji, fontSize = 18.sp)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+
                     TelegramHairlineDivider()
                     ContextMenuRow(TelegramGlyph.REPLY_ARROW, if (strings.isEnglish) "Reply" else "回复") {
                         onSetReplyTarget(msg)
                         contextMenuMessage = null
                     }
-                    if (!msg.outgoing && (chat.isBot || msg.turnTrace != null || msg.mikaStepLogs.isNotEmpty())) {
+                    if (msg.text.isNotBlank()) {
+                        ContextMenuRow(TelegramGlyph.CHAT_BUBBLE, if (strings.isEnglish) "Quote in Reply" else "引用文本回复") {
+                            val snippet = msg.text.trim().take(180).replace("\n", "\n> ")
+                            onUpdateDraft("> $snippet\n\n${chat.draftText}")
+                            onSetReplyTarget(msg)
+                            contextMenuMessage = null
+                        }
+                        ContextMenuRow(TelegramGlyph.COPY, strings.copy) {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("message", msg.text))
+                            onToast(strings.copied)
+                            contextMenuMessage = null
+                        }
+                        ContextMenuRow(TelegramGlyph.DOCUMENT_FILE, if (strings.isEnglish) "Select Text" else "选择部分文本") {
+                            selectTextMessage = msg
+                            contextMenuMessage = null
+                        }
+                    }
+                    if (!msg.outgoing && (chat.isBot || msg.turnTrace != null || state.turnTracesByMessage.containsKey(msg.id) || msg.mikaStepLogs.isNotEmpty())) {
                         ContextMenuRow(TelegramGlyph.HERMES_SPARK, if (strings.isEnglish) "Thinking & Trace Waterfall" else "思考过程与执行追踪") {
                             onOpenTurnTrace(msg)
+                            contextMenuMessage = null
+                        }
+                    }
+                    ContextMenuRow(TelegramGlyph.CHAT_BUBBLE, if (strings.isEnglish) "Branch Side Thread" else "从此消息开启支线话题") {
+                        onBranchSideThread(msg)
+                        contextMenuMessage = null
+                    }
+                    if (firstSafeUrl != null) {
+                        ContextMenuRow(TelegramGlyph.LINK_CHAIN, if (strings.isEnglish) "Instant View Reader" else "即时阅读视图 (Instant View)") {
+                            onFetchInstantView(firstSafeUrl)
                             contextMenuMessage = null
                         }
                     }
@@ -1248,18 +1699,10 @@ fun TelegramChatScreen(
                         onTogglePinMessage(msg.id)
                         contextMenuMessage = null
                     }
-                    if (msg.text.isNotBlank()) {
-                        ContextMenuRow(TelegramGlyph.COPY, strings.copy) {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("message", msg.text))
-                            onToast(strings.copied)
+                    if (msg.text.isNotBlank() && state.showTranslateButton) {
+                        ContextMenuRow(TelegramGlyph.TRANSLATE, if (strings.isEnglish) "Translate" else "翻译") {
+                            onTranslateMessage(msg.id)
                             contextMenuMessage = null
-                        }
-                        if (state.showTranslateButton) {
-                            ContextMenuRow(TelegramGlyph.TRANSLATE, if (strings.isEnglish) "Translate" else "翻译") {
-                                onTranslateMessage(msg.id)
-                                contextMenuMessage = null
-                            }
                         }
                     }
                     ContextMenuRow(TelegramGlyph.FORWARD_ARROW, if (strings.isEnglish) "Forward" else "转发") {
@@ -1276,6 +1719,111 @@ fun TelegramChatScreen(
                     }
                 }
             }
+        }
+
+        // 3b. Dedicated Select-Text Sheet (conflict-free SelectionContainer outside message bubbles!)
+        selectTextMessage?.let { target ->
+            TelegramBottomSheet(visible = true, onDismiss = { selectTextMessage = null }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "Select Text" else "长按拖动选择文本",
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                        TextButton(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("message", target.text))
+                            onToast(strings.copied)
+                            selectTextMessage = null
+                        }) {
+                            Text(if (strings.isEnglish) "Copy All" else "复制全部", color = palette.primaryAccent)
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.groupedRowBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = target.text,
+                                color = palette.primaryText,
+                                fontSize = palette.settings.boundedFontSp,
+                                lineHeight = (palette.settings.messageFontSizeSp.coerceIn(12, 22) + 6).sp,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3c. Swipeable `name / topic` Side-Chat & Topic Switcher Sheet (`F16`)
+        if (showSideChatSwitcher) {
+            SideChatSwitcherSheet(
+                chat = chat,
+                topics = topics,
+                activeTopicId = state.activeTopicId,
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onSelectTopic = { tid ->
+                    onSelectTopic(tid)
+                    showSideChatSwitcher = false
+                },
+                onCreateTopic = { title ->
+                    onCreateTopic(title)
+                    showSideChatSwitcher = false
+                },
+                onDeleteTopic = onDeleteTopic,
+                onOpenInspector = {
+                    showSideChatSwitcher = false
+                    showMuseInspector = true
+                },
+                onDismiss = { showSideChatSwitcher = false },
+            )
+        }
+
+        // 3d. Instant View Reader Sheet (`F22`)
+        state.activeInstantView?.let { article ->
+            InstantViewReaderSheet(
+                article = article,
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onOpenInBrowser = { u ->
+                    onCloseInstantView()
+                    onOpenUrl?.invoke(u)
+                },
+                onDismiss = onCloseInstantView,
+            )
+        }
+
+        // 3e. Scheduled Messages Sheet (`F22`)
+        if (showScheduledSheet) {
+            ScheduledMessagesSheet(
+                scheduled = state.scheduledMessagesByChat[chat.id].orEmpty(),
+                palette = palette,
+                isZh = !strings.isEnglish,
+                onSchedule = { txt, whenMs, online ->
+                    onSendScheduledMessage(txt, whenMs, online)
+                },
+                onSendNow = onSendScheduledNow,
+                onDismiss = { showScheduledSheet = false },
+            )
         }
 
         // 4. Forward Target Picker Sheet
@@ -1429,11 +1977,22 @@ private fun AppleMessageRow(
     groupedPrev: Boolean,
     groupedNext: Boolean,
     audioPlayback: FloatingAudioPlaybackState,
+    cachedMedia: CachedMediaState? = null,
+    highlightedMatch: Boolean = false,
+    searchQuery: String = "",
+    albumMessages: List<TelegramMessageItem>? = null,
+    mediaCacheMap: Map<String, CachedMediaState> = emptyMap(),
+    hapticsEnabled: Boolean = true,
+    onEnsureMediaCached: (mediaId: String, mimeType: String?) -> Unit = { _, _ -> },
+    onSwipeReply: () -> Unit = {},
+    onDoubleTapReact: () -> Unit = {},
     onLongClick: () -> Unit,
     onOpenMedia: () -> Unit,
+    onOpenAlbumItem: (TelegramMessageItem) -> Unit = { onOpenMedia() },
     onToggleReaction: (String) -> Unit,
     onVotePoll: (String) -> Unit,
     onPlayAudio: (Float?) -> Unit,
+    onCycleAudioSpeed: () -> Unit = {},
     onClickInlineButton: (InlineKeyboardButtonModel) -> Unit,
     onResolveMikaConfirmation: (Boolean) -> Unit,
     onRetryFailed: () -> Unit,
@@ -1443,6 +2002,8 @@ private fun AppleMessageRow(
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val outgoing = message.outgoing
     val r = palette.settings.boundedCornerDp
     val innerR = 6.dp
@@ -1462,20 +2023,104 @@ private fun AppleMessageRow(
         )
     }
 
-    val textColor = if (outgoing) palette.outgoingText else palette.incomingText
-    val metaColor = if (outgoing) palette.outgoingMeta else palette.incomingMeta
-    val linkColor = if (outgoing) palette.outgoingLinkColor else palette.linkColor
-    val replyBarColor = if (outgoing) palette.outgoingReplyBarColor else palette.primaryAccent
-    val codeBg = if (outgoing) palette.outgoingCodeBg else palette.codeBackground
-    val codeFg = if (outgoing) palette.outgoingText else palette.codeForeground
+    val seeThrough = palette.settings.hasActiveBackdrop && palette.settings.chatDetails.seeThroughBubbles
+    val canvasColor = if (palette.settings.hasActiveBackdrop) {
+        resolveWashedBackdropColor(palette.settings.backdropScene, palette.isDark, palette.settings.boundedBackdropStrength)
+    } else {
+        palette.appBackground
+    }
+    val outgoingBotHue = if (outgoing && chat.isBot && chat.kind == ConversationKind.DIRECT) {
+        chat.avatarColor?.takeIf { isTintedBotHue(it) }?.let { resolveBotHueColors(it, palette.isDark) }
+    } else {
+        null
+    }
+    val (resolvedOutgoingBrush, resolvedOutgoingFg) = remember(
+        outgoing,
+        palette,
+        seeThrough,
+        canvasColor,
+        outgoingBotHue,
+    ) {
+        when {
+            palette.settings.messageColorMode == MessageColorMode.CUSTOM -> {
+                val base = Color(palette.settings.customMessageColorArgb.toInt())
+                val (fill, fg) = resolveChatBubbleColors(base, canvasColor, palette.isDark, seeThrough)
+                Brush.verticalGradient(listOf(fill, fill)) to fg
+            }
+            outgoingBotHue != null && palette.settings.messageColorMode == MessageColorMode.AGENT -> {
+                val (fill, fg) = resolveChatBubbleColors(outgoingBotHue.bubbleFill, canvasColor, palette.isDark, seeThrough)
+                val top = if (seeThrough) {
+                    fill
+                } else {
+                    ensureContrastOn(outgoingBotHue.bubbleTop, fg, minRatio = 4.5, fallback = fill)
+                }
+                Brush.verticalGradient(listOf(top, fill)) to fg
+            }
+            seeThrough -> {
+                val (fill, fg) = resolveChatBubbleColors(palette.outgoingBubbleBottom, canvasColor, palette.isDark, seeThrough = true)
+                Brush.verticalGradient(listOf(fill, fill)) to fg
+            }
+            else -> palette.outgoingBubbleBrush to palette.outgoingText
+        }
+    }
+
+    val textColor = if (outgoing) resolvedOutgoingFg else palette.incomingText
+    val metaColor = if (outgoing) resolvedOutgoingFg.copy(alpha = 0.78f) else palette.incomingMeta
+    val linkColor = if (outgoing) resolvedOutgoingFg else palette.linkColor
+    val replyBarColor = if (outgoing) resolvedOutgoingFg else palette.primaryAccent
+    val codeBg = if (outgoing) {
+        if (resolvedOutgoingFg == Color.White) palette.outgoingCodeBg else Color.Black.copy(alpha = 0.08f)
+    } else {
+        palette.codeBackground
+    }
+    val codeFg = if (outgoing) resolvedOutgoingFg else palette.codeForeground
 
     val topPadding = if (groupedPrev) 2.dp else 7.dp
     val showGroupAvatar = !outgoing && (chat.kind == ConversationKind.GROUP || chat.kind == ConversationKind.CHANNEL)
 
+    // Swipe-to-Reply spring state (`44.dp` threshold + haptic)
+    val swipeThresholdPx = with(density) { 44.dp.toPx() }
+    val swipeMaxPx = with(density) { 64.dp.toPx() }
+    var rawSwipeX by remember(message.id) { mutableFloatStateOf(0f) }
+    var swipeTriggered by remember(message.id) { mutableStateOf(false) }
+    val settledSwipeX by animateFloatAsState(
+        targetValue = rawSwipeX,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioNoBouncy),
+        label = "msgSwipeReply",
+    )
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = topPadding, bottom = if (groupedNext) 1.dp else 4.dp),
+            .padding(top = topPadding, bottom = if (groupedNext) 1.dp else 4.dp)
+            .pointerInput(message.id, outgoing, hapticsEnabled) {
+                detectHorizontalDragGestures(
+                    onDragStart = { swipeTriggered = false },
+                    onDragEnd = {
+                        if (kotlin.math.abs(rawSwipeX) >= swipeThresholdPx) {
+                            onSwipeReply()
+                        }
+                        rawSwipeX = 0f
+                        swipeTriggered = false
+                    },
+                    onDragCancel = {
+                        rawSwipeX = 0f
+                        swipeTriggered = false
+                    },
+                    onHorizontalDrag = { _, dragAmount ->
+                        val next = if (outgoing) {
+                            (rawSwipeX + dragAmount).coerceIn(-swipeMaxPx, 0f)
+                        } else {
+                            (rawSwipeX + dragAmount).coerceIn(0f, swipeMaxPx)
+                        }
+                        rawSwipeX = next
+                        if (!swipeTriggered && kotlin.math.abs(next) >= swipeThresholdPx) {
+                            swipeTriggered = true
+                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    },
+                )
+            },
         horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start,
     ) {
         // Sender name for group incoming first-in-cluster messages
@@ -1489,492 +2134,460 @@ private fun AppleMessageRow(
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            if (showGroupAvatar) {
-                if (!groupedNext) {
-                    TelegramAvatar(
-                        idSeed = message.senderId.ifBlank { message.senderName },
-                        title = message.senderName.ifBlank { chat.title },
-                        size = 28.dp,
-                    )
-                } else {
-                    Spacer(Modifier.width(28.dp))
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (kotlin.math.abs(settledSwipeX) > 10f) {
+                Box(
+                    modifier = Modifier
+                        .align(if (outgoing) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(palette.primaryAccent.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TelegramIcon(TelegramGlyph.REPLY_ARROW, tint = palette.primaryAccent, size = 15.dp)
                 }
-                Spacer(Modifier.width(6.dp))
             }
 
-            // Bubble + Floating 26dp Tapbacks wrapper
-            Box(modifier = Modifier.widthIn(min = 44.dp, max = 304.dp)) {
-                val seeThrough = palette.settings.hasActiveBackdrop && palette.settings.chatDetails.seeThroughBubbles
-                val outgoingBotHue = if (outgoing && chat.isBot && chat.kind == ConversationKind.DIRECT) {
-                    chat.avatarColor?.takeIf { isTintedBotHue(it) }?.let { resolveBotHueColors(it, palette.isDark) }
-                } else {
-                    null
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .offset { IntOffset(settledSwipeX.roundToInt(), 0) },
+                horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                if (showGroupAvatar) {
+                    if (!groupedNext) {
+                        TelegramAvatar(
+                            idSeed = message.senderId.ifBlank { message.senderName },
+                            title = message.senderName.ifBlank { chat.title },
+                            size = 28.dp,
+                        )
+                    } else {
+                        Spacer(Modifier.width(28.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
                 }
-                val resolvedOutgoingBrush = when {
-                    palette.settings.messageColorMode == MessageColorMode.CUSTOM -> {
-                        val c = Color(palette.settings.customMessageColorArgb.toInt())
-                        val alpha = if (seeThrough) 0.84f else 1f
-                        Brush.verticalGradient(listOf(c.copy(alpha = alpha), c.copy(alpha = alpha)))
-                    }
-                    outgoingBotHue != null && palette.settings.messageColorMode == MessageColorMode.AGENT -> {
-                        val alpha = if (seeThrough) 0.84f else 1f
-                        Brush.verticalGradient(listOf(outgoingBotHue.bubbleTop.copy(alpha = alpha), outgoingBotHue.bubbleFill.copy(alpha = alpha)))
-                    }
-                    seeThrough -> Brush.verticalGradient(
-                        listOf(palette.outgoingBubbleTop.copy(alpha = 0.84f), palette.outgoingBubbleBottom.copy(alpha = 0.84f)),
-                    )
-                    else -> palette.outgoingBubbleBrush
-                }
-                val resolvedIncomingBg = if (seeThrough) palette.incomingBubble.copy(alpha = 0.78f) else palette.incomingBubble
-                val bubbleModifier = Modifier
-                    .padding(top = if (message.reactions.isNotEmpty()) 10.dp else 0.dp)
-                    .clip(bubbleShape)
-                    .let { base ->
-                        if (outgoing) base.background(resolvedOutgoingBrush)
-                        else base.background(resolvedIncomingBg)
-                    }
-                    .combinedClickable(
-                        onClick = {
-                            if (message.mediaBlobId != null || message.contentType in setOf("photo", "video", "file", "document")) {
-                                onOpenMedia()
-                            } else if (message.deliveryState == "failed") {
-                                onRetryFailed()
-                            }
-                        },
-                        onLongClick = onLongClick,
-                    )
 
-                Column(
-                    modifier = bubbleModifier.padding(horizontal = 13.dp, vertical = 9.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    // Forwarded Header (contrast-safe on outgoing!)
-                    message.forwardHeader?.let { fwd ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TelegramIcon(
-                                glyph = TelegramGlyph.FORWARD_ARROW,
-                                tint = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent,
-                                size = 12.dp,
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = (if (strings.isEnglish) "Forwarded from " else "转发自 ") + fwd.originName,
-                                color = if (outgoing) palette.outgoingMeta else palette.primaryAccent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
+                // Bubble + Floating 26dp Tapbacks wrapper
+                Box(modifier = Modifier.widthIn(min = 44.dp, max = 304.dp)) {
+                    val resolvedIncomingBg = if (seeThrough) palette.incomingBubble.copy(alpha = 0.84f) else palette.incomingBubble
+                    val bubbleModifier = Modifier
+                        .padding(top = if (message.reactions.isNotEmpty()) 10.dp else 0.dp)
+                        .clip(bubbleShape)
+                        .let { base ->
+                            if (outgoing) base.background(resolvedOutgoingBrush)
+                            else base.background(resolvedIncomingBg)
                         }
-                    }
-
-                    // Reply Quote Box (contrast-safe dark-tinted sub-card on outgoing!)
-                    message.replyHeader?.let { rep ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (outgoing) palette.outgoingSubCardBg else palette.primaryAccent.copy(alpha = 0.10f))
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(2.5.dp)
-                                    .height(26.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(replyBarColor),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                Text(
-                                    text = rep.senderName,
-                                    color = if (outgoing) palette.outgoingText else palette.primaryAccent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                                Text(
-                                    text = rep.quoteText,
-                                    color = if (outgoing) palette.outgoingMeta else palette.secondaryText,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                        .let { base ->
+                            if (highlightedMatch) base.border(1.5.dp, palette.primaryAccent, bubbleShape)
+                            else base
                         }
-                    }
-
-                    // Specialized Content Bodies
-                    when {
-                        message.contentType == "sticker" && !message.stickerEmoji.isNullOrBlank() -> {
-                            Text(message.stickerEmoji, fontSize = 52.sp)
-                        }
-
-                        message.poll != null -> {
-                            ApplePollBody(
-                                poll = message.poll,
-                                outgoing = outgoing,
-                                textColor = textColor,
-                                metaColor = metaColor,
-                                onVote = onVotePoll,
-                            )
-                        }
-
-                        message.contentType == "voice" -> {
-                            AppleVoiceBody(
-                                message = message,
-                                outgoing = outgoing,
-                                isPlaying = audioPlayback.active && audioPlayback.messageId == message.id && audioPlayback.isPlaying,
-                                progress = if (audioPlayback.active && audioPlayback.messageId == message.id) audioPlayback.progressFraction else 0f,
-                                textColor = textColor,
-                                metaColor = metaColor,
-                                onTogglePlay = { onPlayAudio(null) },
-                            )
-                        }
-
-                        message.contentType == "videoNote" -> {
-                            val progress = if (audioPlayback.active && audioPlayback.messageId == message.id) audioPlayback.progressFraction else 0f
-                            Box(
-                                modifier = Modifier
-                                    .size(160.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.25f))
-                                    .clickable(onClick = onOpenMedia),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TelegramIcon(TelegramGlyph.PLAY, tint = Color.White, size = 34.dp)
-                                if (progress > 0f) {
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        drawArc(
-                                            color = Color.White,
-                                            startAngle = -90f,
-                                            sweepAngle = 360f * progress,
-                                            useCenter = false,
-                                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx()),
-                                        )
-                                    }
+                        .combinedClickable(
+                            onClick = {
+                                if (message.mediaBlobId != null || message.contentType in setOf("photo", "video", "file", "document")) {
+                                    onOpenMedia()
+                                } else if (message.deliveryState == "failed") {
+                                    onRetryFailed()
                                 }
+                            },
+                            onDoubleClick = {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onDoubleTapReact()
+                            },
+                            onLongClick = onLongClick,
+                        )
+
+                    Column(
+                        modifier = bubbleModifier.padding(horizontal = 13.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        // Forwarded Header
+                        message.forwardHeader?.let { fwd ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TelegramIcon(
+                                    glyph = TelegramGlyph.FORWARD_ARROW,
+                                    tint = if (outgoing) linkColor else palette.primaryAccent,
+                                    size = 12.dp,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = (if (strings.isEnglish) "Forwarded from " else "转发自 ") + fwd.originName,
+                                    color = if (outgoing) metaColor else palette.primaryAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
                             }
                         }
 
-                        message.contentType in setOf("photo", "video", "file", "document") || message.mediaBlobId != null || !message.mediaThumbnailDataUrl.isNullOrBlank() -> {
-                            AppleMediaCard(
-                                message = message,
-                                outgoing = outgoing,
-                                textColor = textColor,
-                                metaColor = metaColor,
-                                onOpen = onOpenMedia,
-                            )
-                        }
-
-                        message.contentType == "location" -> {
-                            val lat = message.latitude
-                            val lon = message.longitude
+                        // Reply Quote Box
+                        message.replyHeader?.let { rep ->
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
-                                    .padding(10.dp),
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (outgoing) palette.outgoingSubCardBg else palette.primaryAccent.copy(alpha = 0.10f))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                TelegramIcon(TelegramGlyph.LOCATION_PIN, tint = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent, size = 20.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .width(2.5.dp)
+                                        .height(26.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(replyBarColor),
+                                )
                                 Spacer(Modifier.width(8.dp))
                                 Column {
-                                    Text(message.venueTitle ?: "共享位置", color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                     Text(
-                                        text = if (lat != null && lon != null) "%.4f, %.4f".format(lat, lon) else "位置信息不可用",
-                                        color = metaColor,
+                                        text = rep.senderName,
+                                        color = if (outgoing) textColor else palette.primaryAccent,
                                         fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = rep.quoteText,
+                                        color = if (outgoing) metaColor else palette.secondaryText,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                         }
 
-                        message.contentType == "contact" -> {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
-                                    .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                TelegramIcon(TelegramGlyph.CONTACTS, tint = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent, size = 20.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text(message.contactName ?: "联系人", color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    if (!message.contactPhone.isNullOrBlank()) {
-                                        Text(message.contactPhone, color = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent, fontSize = 12.sp)
-                                    }
-                                }
+                        // Specialized Content Bodies
+                        when {
+                            !albumMessages.isNullOrEmpty() && albumMessages.size >= 2 -> {
+                                AppleAlbumCard(
+                                    messages = albumMessages,
+                                    outgoing = outgoing,
+                                    mediaCacheMap = mediaCacheMap,
+                                    onEnsureMediaCached = onEnsureMediaCached,
+                                    onOpenItem = onOpenAlbumItem,
+                                )
                             }
-                        }
-                    }
 
-                    // Deduplicated Text + Rich UTF-16 Entities + Copyable Fenced Code Blocks
-                    if (message.text.isNotBlank()) {
-                        val uriHandler = LocalUriHandler.current
-                        val hasSpoiler = remember(message.entities) {
-                            message.entities.any { it.type == MessageEntityType.SPOILER }
-                        }
-                        var spoilersRevealed by remember(message.id) { mutableStateOf(false) }
-                        val segments = remember(message.text) { parseMessageCodeSegments(message.text) }
-                        var segmentSearchCursor = 0
-                        segments.forEach { seg ->
-                            when (seg) {
-                                is MessageContentSegment.TextSegment -> {
-                                    val segStartInFull = message.text.indexOf(seg.text, segmentSearchCursor)
-                                        .takeIf { it >= 0 } ?: 0
-                                    segmentSearchCursor = (segStartInFull + seg.text.length).coerceAtMost(message.text.length)
-                                    val segmentEntities = remember(message.entities, segStartInFull, seg.text.length) {
-                                        if (message.entities.isEmpty()) {
-                                            emptyList()
-                                        } else {
-                                            val segEnd = segStartInFull + seg.text.length
-                                            message.entities.mapNotNull { entity ->
-                                                val overlapStart = maxOf(entity.offset, segStartInFull)
-                                                val overlapEnd = minOf(entity.endOffset, segEnd)
-                                                if (overlapEnd > overlapStart) {
-                                                    entity.copy(
-                                                        offset = overlapStart - segStartInFull,
-                                                        length = overlapEnd - overlapStart,
-                                                    )
-                                                } else null
-                                            }
-                                        }
-                                    }
-                                    val annotated = remember(seg.text, segmentEntities, linkColor, codeBg, textColor, metaColor, spoilersRevealed) {
-                                        buildRichMessageAnnotatedString(
-                                            text = seg.text,
-                                            entities = segmentEntities,
-                                            linkColor = linkColor,
-                                            codeBg = codeBg,
-                                            textColor = textColor,
-                                            spoilerMaskColor = metaColor.copy(alpha = 0.45f),
-                                            revealSpoilers = spoilersRevealed,
-                                            onOpenUrl = { url ->
-                                                if (onOpenUrl != null && isSafeInChatBrowserUrl(url)) {
-                                                    onOpenUrl(url)
-                                                } else {
-                                                    runCatching { uriHandler.openUri(url) }
-                                                }
-                                            },
-                                        )
-                                    }
-                                    SelectionContainer {
-                                        Text(
-                                            text = annotated,
-                                            color = textColor,
-                                            fontSize = palette.settings.boundedFontSp,
-                                            lineHeight = (palette.settings.messageFontSizeSp.coerceIn(12, 22) + 5).sp,
-                                            modifier = if (hasSpoiler && !spoilersRevealed) {
-                                                Modifier.clickable { spoilersRevealed = true }
-                                            } else {
-                                                Modifier
-                                            },
-                                        )
-                                    }
-                                }
+                            message.contentType == "sticker" && !message.stickerEmoji.isNullOrBlank() -> {
+                                Text(message.stickerEmoji, fontSize = 52.sp)
+                            }
 
-                                is MessageContentSegment.CodeBlockSegment -> {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = codeBg,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(
-                                                    text = seg.language.ifBlank { "code" },
-                                                    color = linkColor,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                                Text(
-                                                    text = strings.copyCode,
-                                                    color = linkColor,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(6.dp))
-                                                        .clickable { onCopyCode(seg.code) }
-                                                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                            Text(
-                                                text = seg.code,
-                                                color = codeFg,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 12.sp,
-                                                lineHeight = 17.sp,
+                            message.poll != null -> {
+                                ApplePollBody(
+                                    poll = message.poll,
+                                    outgoing = outgoing,
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    onVote = onVotePoll,
+                                )
+                            }
+
+                            message.contentType == "voice" -> {
+                                val isActiveVoice = audioPlayback.active && audioPlayback.messageId == message.id
+                                AppleVoiceBody(
+                                    message = message,
+                                    outgoing = outgoing,
+                                    isPlaying = isActiveVoice && audioPlayback.isPlaying,
+                                    progress = if (isActiveVoice) audioPlayback.progressFraction else 0f,
+                                    speedMultiplier = if (isActiveVoice) audioPlayback.speedMultiplier else 1.0f,
+                                    cachedMedia = cachedMedia,
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    onTogglePlay = { onPlayAudio(null) },
+                                    onSeekFraction = { frac -> onPlayAudio(frac) },
+                                    onCycleSpeed = onCycleAudioSpeed,
+                                )
+                            }
+
+                            message.contentType == "videoNote" -> {
+                                val progress = if (audioPlayback.active && audioPlayback.messageId == message.id) audioPlayback.progressFraction else 0f
+                                Box(
+                                    modifier = Modifier
+                                        .size(160.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.25f))
+                                        .clickable(onClick = onOpenMedia),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.PLAY, tint = Color.White, size = 34.dp)
+                                    if (progress > 0f) {
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawArc(
+                                                color = Color.White,
+                                                startAngle = -90f,
+                                                sweepAngle = 360f * progress,
+                                                useCenter = false,
+                                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx()),
                                             )
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    // Translated Text Callout
-                    if (!message.translatedText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (outgoing) palette.outgoingSubCardBg else palette.primaryAccent.copy(alpha = 0.10f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = message.translatedText,
-                                color = textColor,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(8.dp),
+                            message.contentType in setOf("photo", "video", "file", "document") || message.mediaBlobId != null || !message.mediaThumbnailDataUrl.isNullOrBlank() -> {
+                                AppleMediaCard(
+                                    message = message,
+                                    outgoing = outgoing,
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    cachedMedia = cachedMedia,
+                                    onEnsureMediaCached = onEnsureMediaCached,
+                                    onOpen = onOpenMedia,
+                                )
+                            }
+
+                            message.contentType == "location" -> {
+                                val lat = message.latitude
+                                val lon = message.longitude
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.LOCATION_PIN, tint = if (outgoing) linkColor else palette.primaryAccent, size = 20.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Column {
+                                        Text(message.venueTitle ?: "共享位置", color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Text(
+                                            text = if (lat != null && lon != null) "%.4f, %.4f".format(lat, lon) else "位置信息不可用",
+                                            color = metaColor,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                            }
+
+                            message.contentType == "contact" -> {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.CONTACTS, tint = if (outgoing) linkColor else palette.primaryAccent, size = 20.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Column {
+                                        Text(message.contactName ?: "联系人", color = textColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        if (!message.contactPhone.isNullOrBlank()) {
+                                            Text(message.contactPhone, color = if (outgoing) linkColor else palette.primaryAccent, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Rich CommonMark+GFM Content + E04 Long-Message Auto-Collapse + In-Chat Search Highlight
+                        val (renderSourceText, hasRawMarkdownSource) = resolveMessageMarkdownSource(message)
+                        if (renderSourceText.isNotBlank()) {
+                            val collapsePreview = remember(message.id, renderSourceText) {
+                                computeCollapsedMessagePreview(renderSourceText)
+                            }
+                            var longExpanded by remember(message.id) { mutableStateOf(false) }
+                            val displayText = if (collapsePreview != null && !longExpanded) {
+                                collapsePreview.previewText
+                            } else {
+                                renderSourceText
+                            }
+                            RichMarkdownContent(
+                                text = displayText,
+                                entities = if (hasRawMarkdownSource || (collapsePreview != null && !longExpanded)) emptyList() else message.entities,
+                                searchQuery = searchQuery,
+                                textColor = textColor,
+                                metaColor = metaColor,
+                                linkColor = linkColor,
+                                codeBg = codeBg,
+                                codeFg = codeFg,
+                                spoilerMaskColor = metaColor.copy(alpha = 0.45f),
+                                baseFontSizeSp = palette.settings.messageFontSizeSp.coerceIn(12, 22),
+                                isDark = palette.isDark,
+                                hapticsEnabled = hapticsEnabled,
+                                copyCodeLabel = strings.copyCode,
+                                onCopyCode = onCopyCode,
+                                onOpenUrl = onOpenUrl,
+                                hasRawMarkdownSource = hasRawMarkdownSource,
                             )
+                            if (collapsePreview != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (outgoing) palette.outgoingSubCardBg else palette.primaryAccent.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { longExpanded = !longExpanded }
+                                        .testTag("long-message-expand-${message.id}"),
+                                ) {
+                                    Text(
+                                        text = if (longExpanded) {
+                                            if (strings.isEnglish) "Collapse long message" else "收起长消息"
+                                        } else {
+                                            if (strings.isEnglish) "Show full message (${collapsePreview.totalUtf16Length} chars)"
+                                            else "展开全文（共 ${collapsePreview.totalUtf16Length} 字）"
+                                        },
+                                        color = linkColor,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Translated Text Callout
+                        if (!message.translatedText.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (outgoing) palette.outgoingSubCardBg else palette.primaryAccent.copy(alpha = 0.10f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = message.translatedText,
+                                    color = textColor,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                        }
+
+                        // Mika Live Task Status & Inline ConfirmationGate Approve / Decline Buttons
+                        if (message.mikaTaskId != null || message.mikaRequiresConfirmation || message.mikaAskId != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (outgoing) palette.outgoingSubCardBg else palette.cardBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TelegramIcon(TelegramGlyph.MIKA_PHONE, tint = if (outgoing) linkColor else palette.primaryAccent, size = 14.dp)
+                                        Text(
+                                            text = message.mikaTaskStatus?.ifBlank { "Mika Task" } ?: "Mika",
+                                            color = textColor,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    message.mikaStepLogs.takeLast(4).forEach { step ->
+                                        Text("• $step", color = metaColor, fontSize = 11.sp)
+                                    }
+                                    if (message.mikaRequiresConfirmation) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Button(
+                                                onClick = { onResolveMikaConfirmation(true) },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = palette.approveActionBg,
+                                                    contentColor = palette.approveActionContent,
+                                                ),
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                modifier = Modifier.weight(1f).testTag("mika-confirm-approve-${message.id}"),
+                                            ) {
+                                                Text(strings.approve, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onResolveMikaConfirmation(false) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                modifier = Modifier.weight(1f).testTag("mika-confirm-decline-${message.id}"),
+                                            ) {
+                                                Text(
+                                                    strings.decline,
+                                                    color = if (outgoing) textColor else palette.destructiveRed,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Footer: Edited, Timestamp, Delivery Checkmark
+                        Row(
+                            modifier = Modifier.align(Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (message.edited) {
+                                Text(if (strings.isEnglish) "edited" else "已编辑", color = metaColor, fontSize = 10.sp)
+                            }
+                            Text(message.time, color = metaColor, fontSize = 10.sp)
+                            if (outgoing) {
+                                val checkTint = resolvedOutgoingFg
+                                when (message.deliveryState) {
+                                    "failed" -> {
+                                        TelegramIcon(
+                                            TelegramGlyph.RETRY_REFRESH,
+                                            tint = if (palette.isAppleStyle) checkTint else palette.destructiveRed,
+                                            size = 13.dp,
+                                        )
+                                    }
+                                    "sending" -> {
+                                        TelegramIcon(TelegramGlyph.CLOCK_SENDING, tint = checkTint, size = 12.dp)
+                                    }
+                                    "sent" -> {
+                                        TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = checkTint, size = 13.dp)
+                                    }
+                                    else -> {
+                                        TelegramIcon(TelegramGlyph.CHECK_DOUBLE, tint = checkTint, size = 13.dp)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Channel Comments Link
+                        if (chat.kind == ConversationKind.CHANNEL && (message.commentsCount ?: 0) > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onOpenDiscussion)
+                                    .padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${message.commentsCount} 条评论",
+                                    color = if (outgoing) linkColor else palette.primaryAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
 
-                    // Mika Live Task Status & Inline ConfirmationGate Approve / Decline Buttons
-                    if (message.mikaTaskId != null || message.mikaRequiresConfirmation || message.mikaAskId != null) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (outgoing) palette.outgoingSubCardBg else palette.cardBg,
-                            modifier = Modifier.fillMaxWidth(),
+                    // Floating 26dp Circular Tapback Pills on top bubble corner
+                    if (message.reactions.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .align(if (outgoing) Alignment.TopStart else Alignment.TopEnd)
+                                .offset(x = if (outgoing) (-6).dp else 6.dp, y = (-2).dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TelegramIcon(TelegramGlyph.MIKA_PHONE, tint = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent, size = 14.dp)
+                            message.reactions.take(3).forEach { rx ->
+                                Box(
+                                    modifier = Modifier
+                                        .height(26.dp)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .background(if (rx.chosenByMe) palette.primaryAccent else palette.modalBg)
+                                        .border(2.dp, palette.appBackground, RoundedCornerShape(13.dp))
+                                        .clickable { onToggleReaction(rx.reaction) }
+                                        .padding(horizontal = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
                                     Text(
-                                        text = message.mikaTaskStatus?.ifBlank { "Mika Task" } ?: "Mika",
-                                        color = textColor,
-                                        fontSize = 12.sp,
+                                        text = if (rx.count > 1) "${rx.reaction} ${rx.count}" else rx.reaction,
+                                        color = if (rx.chosenByMe) palette.selectedPillContent else palette.primaryText,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
-                                message.mikaStepLogs.takeLast(4).forEach { step ->
-                                    Text("• $step", color = metaColor, fontSize = 11.sp)
-                                }
-                                // Strictly gate Approve/Decline on mikaRequiresConfirmation (never ASK_INPUT / ASK_TAKEOVER)
-                                if (message.mikaRequiresConfirmation) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Button(
-                                            onClick = { onResolveMikaConfirmation(true) },
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = palette.approveActionBg,
-                                                contentColor = palette.approveActionContent,
-                                            ),
-                                            shape = RoundedCornerShape(8.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1f).testTag("mika-confirm-approve-${message.id}"),
-                                        ) {
-                                            Text(strings.approve, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                        OutlinedButton(
-                                            onClick = { onResolveMikaConfirmation(false) },
-                                            shape = RoundedCornerShape(8.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1f).testTag("mika-confirm-decline-${message.id}"),
-                                        ) {
-                                            Text(
-                                                strings.decline,
-                                                color = if (outgoing) palette.outgoingText else palette.destructiveRed,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Footer: Edited, Timestamp, Delivery Checkmark
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (message.edited) {
-                            Text(if (strings.isEnglish) "edited" else "已编辑", color = metaColor, fontSize = 10.sp)
-                        }
-                        Text(message.time, color = metaColor, fontSize = 10.sp)
-                        if (outgoing) {
-                            when (message.deliveryState) {
-                                "failed" -> {
-                                    TelegramIcon(
-                                        TelegramGlyph.RETRY_REFRESH,
-                                        tint = if (palette.isAppleStyle) palette.outgoingCheckMarkColor else palette.destructiveRed,
-                                        size = 13.dp,
-                                    )
-                                }
-                                "sending" -> {
-                                    TelegramIcon(TelegramGlyph.CLOCK_SENDING, tint = palette.outgoingCheckMarkColor, size = 12.dp)
-                                }
-                                "sent" -> {
-                                    TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = palette.outgoingCheckMarkColor, size = 13.dp)
-                                }
-                                else -> {
-                                    TelegramIcon(TelegramGlyph.CHECK_DOUBLE, tint = palette.outgoingCheckMarkColor, size = 13.dp)
-                                }
-                            }
-                        }
-                    }
-
-                    // Channel Comments Link
-                    if (chat.kind == ConversationKind.CHANNEL && (message.commentsCount ?: 0) > 0) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onOpenDiscussion)
-                                .padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "${message.commentsCount} 条评论",
-                                color = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-
-                // Floating 26dp Circular Tapback Pills on top bubble corner (2dp stage border!)
-                if (message.reactions.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .align(if (outgoing) Alignment.TopStart else Alignment.TopEnd)
-                            .offset(x = if (outgoing) (-6).dp else 6.dp, y = (-2).dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        message.reactions.take(3).forEach { rx ->
-                            Box(
-                                modifier = Modifier
-                                    .height(26.dp)
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .background(if (rx.chosenByMe) palette.primaryAccent else palette.modalBg)
-                                    .border(2.dp, palette.appBackground, RoundedCornerShape(13.dp))
-                                    .clickable { onToggleReaction(rx.reaction) }
-                                    .padding(horizontal = 7.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (rx.count > 1) "${rx.reaction} ${rx.count}" else rx.reaction,
-                                    color = if (rx.chosenByMe) palette.selectedPillContent else palette.primaryText,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
                             }
                         }
                     }
@@ -1982,7 +2595,7 @@ private fun AppleMessageRow(
             }
         }
 
-        // Inline Bot Keyboard Rows (deduplicates mika_confirm buttons when Mika confirmation card renders inline)
+        // Inline Bot Keyboard Rows
         val displayedInlineKeyboard = remember(message.inlineKeyboard, message.mikaRequiresConfirmation) {
             filterMessageInlineKeyboard(message)
         }
@@ -2053,25 +2666,100 @@ private fun AppleMessageRow(
 }
 
 @Composable
+private fun AppleAlbumCard(
+    messages: List<TelegramMessageItem>,
+    outgoing: Boolean,
+    mediaCacheMap: Map<String, CachedMediaState>,
+    onEnsureMediaCached: (mediaId: String, mimeType: String?) -> Unit,
+    onOpenItem: (TelegramMessageItem) -> Unit,
+) {
+    val palette = LocalTelegramPalette.current
+    Column(
+        modifier = Modifier.width(DEFAULT_ALBUM_CARD_WIDTH),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        messages.take(4).chunked(2).forEach { rowMsgs ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                rowMsgs.forEach { item ->
+                    val cached = item.mediaBlobId?.let { mediaCacheMap[it] }
+                    val bmp = remember(item.mediaThumbnailDataUrl, cached?.localPath) {
+                        decodeDataUrlBitmap(item.mediaThumbnailDataUrl) ?: cached?.localPath?.let { p ->
+                            if (File(p).let { it.isFile && it.length() > 0L }) runCatching { BitmapFactory.decodeFile(p) }.getOrNull() else null
+                        }
+                    }
+                    LaunchedEffect(item.mediaBlobId, bmp == null) {
+                        val bid = item.mediaBlobId
+                        if (bmp == null && !bid.isNullOrBlank() && cached == null) {
+                            onEnsureMediaCached(bid, item.mediaMimeType)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(116.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
+                            .clickable { onOpenItem(item) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = item.mediaFileName ?: "album",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            TelegramIcon(TelegramGlyph.MEDIA_PHOTO, tint = palette.secondaryText, size = 24.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AppleMediaCard(
     message: TelegramMessageItem,
     outgoing: Boolean,
     textColor: Color,
     metaColor: Color,
+    cachedMedia: CachedMediaState? = null,
+    onEnsureMediaCached: (mediaId: String, mimeType: String?) -> Unit = { _, _ -> },
     onOpen: () -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
-    val decodedBitmap = remember(message.mediaThumbnailDataUrl) {
+    val thumbBitmap = remember(message.mediaThumbnailDataUrl) {
         decodeDataUrlBitmap(message.mediaThumbnailDataUrl)
+    }
+    val diskBitmap = remember(cachedMedia?.localPath) {
+        val path = cachedMedia?.localPath
+        if (!path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }) {
+            runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+        } else null
+    }
+    val decodedBitmap = thumbBitmap ?: diskBitmap
+
+    val isPhotoLike = message.contentType == "photo" || message.mediaMimeType?.startsWith("image/") == true
+    LaunchedEffect(message.mediaBlobId, isPhotoLike, decodedBitmap == null) {
+        val blobId = message.mediaBlobId
+        if (isPhotoLike && decodedBitmap == null && !blobId.isNullOrBlank() && cachedMedia == null) {
+            onEnsureMediaCached(blobId, message.mediaMimeType)
+        }
     }
 
     if (decodedBitmap != null) {
+        // Definite width (`E05`) guarantees zero 0px media card collapse in wrap-content bubble!
         Image(
             bitmap = decodedBitmap.asImageBitmap(),
             contentDescription = message.mediaFileName ?: "media",
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .fillMaxWidth()
+                .width(DEFAULT_MEDIA_CARD_WIDTH)
                 .height(176.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onOpen),
@@ -2079,7 +2767,7 @@ private fun AppleMediaCard(
     } else {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .width(DEFAULT_MEDIA_CARD_WIDTH)
                 .clip(RoundedCornerShape(12.dp))
                 .background(if (outgoing) palette.outgoingSubCardBg else palette.inputBg)
                 .clickable(onClick = onOpen)
@@ -2090,7 +2778,7 @@ private fun AppleMediaCard(
                 modifier = Modifier
                     .size(38.dp)
                     .clip(CircleShape)
-                    .background(if (outgoing) palette.outgoingText else palette.primaryAccent),
+                    .background(if (outgoing) textColor else palette.primaryAccent),
                 contentAlignment = Alignment.Center,
             ) {
                 val glyph = when (message.contentType) {
@@ -2100,7 +2788,7 @@ private fun AppleMediaCard(
                 }
                 TelegramIcon(
                     glyph = glyph,
-                    tint = if (outgoing) palette.outgoingBubbleBottom else Color.White,
+                    tint = if (outgoing) solidBubbleTextColor(textColor) else wcagOnAccentTextColor(palette.primaryAccent),
                     size = 18.dp,
                 )
             }
@@ -2118,11 +2806,19 @@ private fun AppleMediaCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (message.mediaSizeBytes > 0) {
+                val statusSub = when {
+                    cachedMedia?.loading == true -> "正在缓存媒体…"
+                    !cachedMedia?.error.isNullOrBlank() -> "加载失败：${cachedMedia?.error}"
+                    message.mediaSizeBytes > 0 -> "${message.mediaSizeBytes / 1024} KB"
+                    else -> ""
+                }
+                if (statusSub.isNotEmpty()) {
                     Text(
-                        text = "${message.mediaSizeBytes / 1024} KB",
+                        text = statusSub,
                         color = metaColor,
                         fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -2136,64 +2832,402 @@ private fun AppleVoiceBody(
     outgoing: Boolean,
     isPlaying: Boolean,
     progress: Float,
+    speedMultiplier: Float = 1.0f,
+    cachedMedia: CachedMediaState? = null,
     textColor: Color,
     metaColor: Color,
     onTogglePlay: () -> Unit,
+    onSeekFraction: (Float) -> Unit = {},
+    onCycleSpeed: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val bars = remember(message.waveformBars) {
         if (message.waveformBars.isNotEmpty()) message.waveformBars.take(28)
         else List(24) { 10 + (it * 7) % 18 }
     }
-    Row(
-        modifier = Modifier.widthIn(min = 180.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(if (outgoing) palette.outgoingText else palette.primaryAccent)
-                .clickable(onClick = onTogglePlay),
-            contentAlignment = Alignment.Center,
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.width(220.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            TelegramIcon(
-                glyph = if (isPlaying) TelegramGlyph.PAUSE else TelegramGlyph.PLAY,
-                tint = if (outgoing) palette.outgoingBubbleBottom else Color.White,
-                size = 16.dp,
-            )
-        }
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(22.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(if (outgoing) textColor else palette.primaryAccent)
+                    .clickable(onClick = onTogglePlay),
+                contentAlignment = Alignment.Center,
             ) {
-                bars.forEachIndexed { idx, v ->
-                    val frac = idx.toFloat() / bars.size.coerceAtLeast(1)
-                    val activeBar = frac <= progress
-                    val hDp = (4 + (v.coerceIn(1, 31) / 31f) * 16f).dp
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(hDp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(
-                                if (outgoing) {
-                                    if (activeBar) palette.outgoingText else palette.outgoingText.copy(alpha = 0.42f)
-                                } else {
-                                    if (activeBar) palette.primaryAccent else palette.secondaryText.copy(alpha = 0.40f)
-                                },
-                            ),
+                TelegramIcon(
+                    glyph = if (isPlaying) TelegramGlyph.PAUSE else TelegramGlyph.PLAY,
+                    tint = if (outgoing) solidBubbleTextColor(textColor) else wcagOnAccentTextColor(palette.primaryAccent),
+                    size = 16.dp,
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(22.dp)
+                        .pointerInput(message.id) {
+                            detectTapGestures { offset ->
+                                val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                onSeekFraction(frac)
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    bars.forEachIndexed { idx, v ->
+                        val frac = idx.toFloat() / bars.size.coerceAtLeast(1)
+                        val activeBar = frac <= progress
+                        val hDp = (4 + (v.coerceIn(1, 31) / 31f) * 16f).dp
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(hDp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(
+                                    if (outgoing) {
+                                        if (activeBar) textColor else textColor.copy(alpha = 0.42f)
+                                    } else {
+                                        if (activeBar) palette.primaryAccent else palette.secondaryText.copy(alpha = 0.40f)
+                                    },
+                                ),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = when {
+                            cachedMedia?.loading == true -> "缓冲中…"
+                            !cachedMedia?.error.isNullOrBlank() -> "加载失败"
+                            else -> "%02d:%02d".format(message.durationSeconds / 60, message.durationSeconds % 60)
+                        },
+                        color = metaColor,
+                        fontSize = 11.sp,
                     )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (outgoing) palette.outgoingSubCardBg else palette.inputBg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onCycleSpeed),
+                    ) {
+                        Text(
+                            text = "${speedMultiplier}x",
+                            color = textColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SideChatSwitcherSheet(
+    chat: TelegramChatItem,
+    topics: List<TelegramForumTopic>,
+    activeTopicId: String?,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onSelectTopic: (String?) -> Unit,
+    onCreateTopic: (String) -> Unit,
+    onDeleteTopic: (String) -> Unit,
+    onOpenInspector: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var search by remember { mutableStateOf("") }
+    var newTopicTitle by remember { mutableStateOf("") }
+    val filteredTopics = remember(topics, search) {
+        val q = search.trim()
+        if (q.isEmpty()) topics else topics.filter { it.title.contains(q, ignoreCase = true) }
+    }
+    TelegramBottomSheet(visible = true, onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .testTag("side-chat-switcher-sheet"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isZh) "${chat.title} · 主对话与支线话题" else "${chat.title} · Topics & Side Chats",
+                    color = palette.primaryText,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onOpenInspector) {
+                    Text(if (isZh) "详情" else "Details", color = palette.primaryAccent, fontSize = 13.sp)
+                }
+            }
+
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text(if (isZh) "搜索支线话题…" else "Search side threads…", fontSize = 13.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Main Chat entry
+            val mainActive = activeTopicId == null
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (mainActive) palette.primaryAccent.copy(alpha = 0.14f) else palette.groupedRowBg,
+                border = BorderStroke(0.75.dp, if (mainActive) palette.primaryAccent else palette.groupedBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSelectTopic(null) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TelegramIcon(TelegramGlyph.CHAT_BUBBLE, tint = palette.primaryAccent, size = 18.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (isZh) "主对话 (${chat.title})" else "Main Chat (${chat.title})",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (mainActive) TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = palette.primaryAccent, size = 16.dp)
+                }
+            }
+
+            filteredTopics.forEach { topic ->
+                val active = activeTopicId == topic.id
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (active) palette.primaryAccent.copy(alpha = 0.14f) else palette.groupedRowBg,
+                    border = BorderStroke(0.75.dp, if (active) palette.primaryAccent else palette.groupedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectTopic(topic.id) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(topic.iconEmoji.ifBlank { "💬" }, fontSize = 16.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(topic.title, color = palette.primaryText, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                            if (topic.lastPreview.isNotBlank()) {
+                                Text(topic.lastPreview, color = palette.secondaryText, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (active) TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = palette.primaryAccent, size = 16.dp)
+                        TextButton(onClick = { onDeleteTopic(topic.id) }) {
+                            Text(if (isZh) "删除" else "Delete", color = palette.destructiveRed, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
+            // Create new side topic
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = newTopicTitle,
+                    onValueChange = { newTopicTitle = it },
+                    placeholder = { Text(if (isZh) "新建支线话题名称…" else "New side topic title…", fontSize = 13.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    enabled = newTopicTitle.isNotBlank(),
+                    onClick = {
+                        onCreateTopic(newTopicTitle.trim())
+                        newTopicTitle = ""
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                ) {
+                    Text(if (isZh) "新建" else "Create")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstantViewReaderSheet(
+    article: InstantViewArticle,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onOpenInBrowser: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    TelegramBottomSheet(visible = true, onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("instant-view-reader-sheet"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = article.siteName.ifBlank { if (isZh) "即时阅读视图" else "Instant View" },
+                    color = palette.primaryAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (isSafeHttpUrl(article.url)) {
+                    TextButton(onClick = { onOpenInBrowser(article.url) }) {
+                        Text(if (isZh) "浏览器打开" else "Open Browser", color = palette.primaryAccent, fontSize = 12.sp)
+                    }
                 }
             }
             Text(
-                text = "%02d:%02d".format(message.durationSeconds / 60, message.durationSeconds % 60),
-                color = metaColor,
-                fontSize = 11.sp,
+                text = article.title.ifBlank { article.url },
+                color = palette.primaryText,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
             )
+            if (article.author.isNotBlank()) {
+                Text(text = article.author, color = palette.secondaryText, fontSize = 12.sp)
+            }
+            if (article.summary.isNotBlank()) {
+                Surface(shape = RoundedCornerShape(10.dp), color = palette.groupedRowBg, modifier = Modifier.fillMaxWidth()) {
+                    Text(article.summary, color = palette.primaryText, fontSize = 13.sp, modifier = Modifier.padding(10.dp))
+                }
+            }
+            article.blocks.forEach { para ->
+                Text(text = para, color = palette.primaryText, fontSize = 14.sp, lineHeight = 21.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScheduledMessagesSheet(
+    scheduled: List<ScheduledMessageItem>,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onSchedule: (text: String, scheduledAtMs: Long, sendWhenOnline: Boolean) -> Unit,
+    onSendNow: (messageId: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draftText by remember { mutableStateOf("") }
+    TelegramBottomSheet(visible = true, onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("scheduled-messages-sheet"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = if (isZh) "定时发送消息 (${scheduled.size})" else "Scheduled Messages (${scheduled.size})",
+                color = palette.primaryText,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+            )
+            OutlinedTextField(
+                value = draftText,
+                onValueChange = { draftText = it },
+                placeholder = { Text(if (isZh) "输入要定时发送的消息…" else "Compose scheduled message…", fontSize = 13.sp) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(
+                    (if (isZh) "+15 分钟" else "+15m") to (15L * 60_000L to false),
+                    (if (isZh) "+1 小时" else "+1h") to (60L * 60_000L to false),
+                    (if (isZh) "上线时" else "When Online") to (60_000L to true),
+                ).forEach { (label, pair) ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (draftText.isNotBlank()) palette.primaryAccent else palette.inputBg,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = draftText.isNotBlank()) {
+                                onSchedule(draftText.trim(), System.currentTimeMillis() + pair.first, pair.second)
+                                draftText = ""
+                            },
+                    ) {
+                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = label,
+                                color = if (draftText.isNotBlank()) Color.White else palette.secondaryText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+            if (scheduled.isEmpty()) {
+                Text(
+                    text = if (isZh) "暂无待发送的定时消息" else "No scheduled messages queued",
+                    color = palette.secondaryText,
+                    fontSize = 13.sp,
+                )
+            } else {
+                scheduled.forEach { item ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.groupedRowBg,
+                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.text, color = palette.primaryText, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = if (item.sendWhenOnline) {
+                                        if (isZh) "对方上线时自动发送" else "Send when online"
+                                    } else item.status,
+                                    color = palette.secondaryText,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TextButton(onClick = { onSendNow(item.id) }) {
+                                Text(if (isZh) "立即发送" else "Send Now", color = palette.primaryAccent, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2207,7 +3241,7 @@ private fun ApplePollBody(
     onVote: (String) -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
-    val accent = if (outgoing) palette.outgoingLinkColor else palette.primaryAccent
+    val accent = if (outgoing) textColor else palette.primaryAccent
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.widthIn(min = 210.dp)) {
         Text(poll.question, color = textColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         poll.options.forEach { opt ->

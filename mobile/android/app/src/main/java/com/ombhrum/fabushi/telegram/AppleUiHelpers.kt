@@ -15,6 +15,41 @@ internal enum class AppleShellTab {
     SETTINGS,
 }
 
+const val TABLET_NAV_RAIL_BREAKPOINT_DP: Int = 700
+
+@Immutable
+data class AdaptiveShellLayoutSpec(
+    val isTablet: Boolean,
+    val showTabletNavigationRail: Boolean,
+    val showWideSplitPane: Boolean,
+    val showPhoneBottomBar: Boolean,
+)
+
+/**
+ * Pure-JVM adaptive breakpoint resolver (`F09`, `R16`):
+ * - `>= 700dp`: persistent Tablet Navigation Rail stays visible on EVERY destination (including `CHAT`)
+ *   and bottom bar is hidden so zero duplicate `apple-tab-*` tags ever coexist.
+ * - `< 700dp`: phone bottom bar renders ONLY on root tabs (`HOME`, `CONTACTS`, `BOTFATHER`, `SETTINGS/OVERVIEW`).
+ */
+fun resolveAdaptiveShellLayout(
+    widthDp: Int,
+    subScreen: TelegramSubScreen,
+    settingsPage: TelegramSettingsPage,
+): AdaptiveShellLayoutSpec {
+    val isTablet = widthDp >= TABLET_NAV_RAIL_BREAKPOINT_DP
+    val isRootTab = subScreen == TelegramSubScreen.HOME ||
+        subScreen == TelegramSubScreen.CONTACTS ||
+        subScreen == TelegramSubScreen.BOTFATHER ||
+        (subScreen == TelegramSubScreen.SETTINGS && settingsPage == TelegramSettingsPage.OVERVIEW)
+    val showWideSplit = isTablet && (subScreen == TelegramSubScreen.HOME || subScreen == TelegramSubScreen.CHAT)
+    return AdaptiveShellLayoutSpec(
+        isTablet = isTablet,
+        showTabletNavigationRail = isTablet,
+        showWideSplitPane = showWideSplit,
+        showPhoneBottomBar = !isTablet && isRootTab,
+    )
+}
+
 internal enum class ConversationPreviewTier {
     PENDING_ACTION,
     DRAFT,
@@ -562,3 +597,28 @@ internal fun resolveUiStrings(uiLanguage: String): AppleUiStrings {
 }
 
 internal val LocalAppleUiStrings = staticCompositionLocalOf { resolveUiStrings("zh-CN") }
+
+/**
+ * Reconciles `activeTopicId` after `refreshServerTopics` replaces the chat's topic list.
+ * If an optimistic local placeholder (`"topic-..."`) was active, matches it by title to the
+ * newly-returned server topic ID so `activeTopicId` never dangles.
+ */
+internal fun reconcileActiveTopicAfterRefresh(
+    previousTopics: List<TelegramForumTopic>,
+    refreshedTopics: List<TelegramForumTopic>,
+    activeTopicId: String?,
+    pendingTitle: String? = null,
+): String? {
+    if (activeTopicId == null) return null
+    if (refreshedTopics.any { it.id == activeTopicId }) return activeTopicId
+    if (activeTopicId.startsWith("topic-")) {
+        val targetTitle = previousTopics.firstOrNull { it.id == activeTopicId }?.title?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: pendingTitle?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetTitle != null) {
+            refreshedTopics.lastOrNull { it.title.trim().equals(targetTitle, ignoreCase = true) }?.id?.let { return it }
+        }
+    }
+    return null
+}
+

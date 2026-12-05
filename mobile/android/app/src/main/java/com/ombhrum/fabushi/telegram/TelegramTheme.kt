@@ -1,25 +1,26 @@
 package com.ombhrum.fabushi.telegram
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -34,14 +35,22 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.cbrt
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 enum class TelegramThemePreset(val wire: String, val label: String, val isDark: Boolean) {
@@ -188,6 +197,575 @@ fun resolveBotHueColors(hueName: String?, isDark: Boolean): BotHueColors {
     return BotHueColors(bubbleFill = fill, bubbleTop = top, pillBg = pillBg, pillText = pillText)
 }
 
+// ============================================================================
+// Desktop v2.2.6 58-Token OpenBot Palette, 12-Slot Custom JSON Derivation & OKLab Math
+// (`theme/openbot_palette/tokens.rs:210-1293`)
+// ============================================================================
+
+const val SAFE_FALLBACK_CANVAS_HEX: String = "#1a1a1a"
+
+val REQUIRED_CUSTOM_THEME_SLOTS: List<String> = listOf(
+    "canvas", "frame", "sidebar", "surface", "text", "textMuted",
+    "border", "accent", "accentForeground", "success", "warning", "danger",
+)
+
+val OPENBOT_58_TOKEN_NAMES: List<String> = listOf(
+    "--openbot-bg-canvas",
+    "--openbot-bg-canvas-clear",
+    "--openbot-bg-frame",
+    "--openbot-bg-sidebar",
+    "--openbot-bg-native-sidebar",
+    "--openbot-bg-sheet",
+    "--openbot-bg-sheet-inset",
+    "--openbot-bg-grouped",
+    "--openbot-bg-surface",
+    "--openbot-bg-surface-raised",
+    "--openbot-bg-control",
+    "--openbot-bg-control-hover",
+    "--openbot-bg-control-active",
+    "--openbot-tabs-bar-bg",
+    "--openbot-tabs-pill-bg",
+    "--openbot-marketplace-detail-bg",
+    "--openbot-bg-overlay",
+    "--openbot-bg-glass",
+    "--openbot-scroll-edge-overlay",
+    "--openbot-border",
+    "--openbot-border-strong",
+    "--openbot-border-grouped",
+    "--openbot-dialog-ring",
+    "--openbot-image-outline",
+    "--openbot-hover",
+    "--openbot-text-primary",
+    "--openbot-text-secondary",
+    "--openbot-text-muted",
+    "--openbot-text-dim",
+    "--openbot-text-placeholder",
+    "--openbot-text-readable",
+    "--openbot-text-grouped-secondary",
+    "--openbot-settings-text-muted",
+    "--openbot-surface-light",
+    "--openbot-text-on-light",
+    "--openbot-text-muted-on-light",
+    "--openbot-text-dim-on-light",
+    "--openbot-border-on-light",
+    "--openbot-accent",
+    "--openbot-accent-hover",
+    "--openbot-accent-text",
+    "--openbot-accent-soft",
+    "--openbot-accent-strong",
+    "--openbot-text-on-accent",
+    "--openbot-success",
+    "--openbot-success-text",
+    "--openbot-success-soft",
+    "--openbot-success-wash",
+    "--openbot-warning",
+    "--openbot-warning-text",
+    "--openbot-warning-soft",
+    "--openbot-danger",
+    "--openbot-danger-hover",
+    "--openbot-danger-text",
+    "--openbot-danger-soft",
+    "--openbot-danger-soft-hover",
+    "--openbot-danger-focus",
+    "--openbot-danger-border",
+)
+
+@Immutable
+data class OpenBotTokenSet(
+    val isDark: Boolean,
+    val isCustom: Boolean = false,
+    val tokens: Map<String, String>,
+    val colors: Map<String, Color>,
+) {
+    val bgCanvas: Color get() = colors["--openbot-bg-canvas"] ?: Color(0xFF1A1A1A)
+    val bgFrame: Color get() = colors["--openbot-bg-frame"] ?: Color(0xFF0D0D0D)
+    val bgSidebar: Color get() = colors["--openbot-bg-sidebar"] ?: bgCanvas
+    val bgSheet: Color get() = colors["--openbot-bg-sheet"] ?: bgCanvas
+    val bgSurface: Color get() = colors["--openbot-bg-surface"] ?: Color(0xFF212121)
+    val bgSurfaceRaised: Color get() = colors["--openbot-bg-surface-raised"] ?: bgSurface
+    val borderGrouped: Color get() = colors["--openbot-border-grouped"] ?: Color(0xFF333335)
+    val textPrimary: Color get() = colors["--openbot-text-primary"] ?: Color.White
+    val textSecondary: Color get() = colors["--openbot-text-secondary"] ?: Color(0xFFDCDCDC)
+    val textMuted: Color get() = colors["--openbot-text-muted"] ?: Color(0xFF979797)
+    val accent: Color get() = colors["--openbot-accent"] ?: Color(0xFF007CF7)
+    val accentText: Color get() = colors["--openbot-accent-text"] ?: accent
+    val textOnAccent: Color get() = colors["--openbot-text-on-accent"] ?: Color.White
+    val success: Color get() = colors["--openbot-success"] ?: Color(0xFF31CF76)
+    val warning: Color get() = colors["--openbot-warning"] ?: Color(0xFFFF9412)
+    val danger: Color get() = colors["--openbot-danger"] ?: Color(0xFFFD2F3B)
+}
+
+private fun formatCssHex(c: Color): String {
+    val r = (c.red * 255f).roundToInt().coerceIn(0, 255)
+    val g = (c.green * 255f).roundToInt().coerceIn(0, 255)
+    val b = (c.blue * 255f).roundToInt().coerceIn(0, 255)
+    return String.format(Locale.US, "#%02x%02x%02x", r, g, b)
+}
+
+private fun formatCssRgba(c: Color, alpha: Float): String {
+    val r = (c.red * 255f).roundToInt().coerceIn(0, 255)
+    val g = (c.green * 255f).roundToInt().coerceIn(0, 255)
+    val b = (c.blue * 255f).roundToInt().coerceIn(0, 255)
+    val a = alpha.coerceIn(0f, 1f)
+    val aStr = if (a == 0f) "0" else String.format(Locale.US, "%.3f", a).trimEnd('0').trimEnd('.')
+    return "rgba($r, $g, $b, $aStr)"
+}
+
+internal fun srgbMix(a: Color, b: Color, weightB: Float): Color {
+    val w = weightB.coerceIn(0f, 1f)
+    val inv = 1f - w
+    return Color(
+        red = (a.red * inv + b.red * w).coerceIn(0f, 1f),
+        green = (a.green * inv + b.green * w).coerceIn(0f, 1f),
+        blue = (a.blue * inv + b.blue * w).coerceIn(0f, 1f),
+        alpha = 1f,
+    )
+}
+
+internal fun parseCssColorOrNull(raw: String?): Color? {
+    val clean = raw?.trim() ?: return null
+    if (clean.startsWith("#")) {
+        val hex = clean.removePrefix("#")
+        if (hex.isEmpty() || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return null
+        }
+        return when (hex.length) {
+            6 -> hex.toLongOrNull(16)?.let { Color((0xFF000000L or it).toInt()) }
+            8 -> {
+                // CSS Color 4 `#RRGGBBAA` order (matching Rust `theme.rs:102-111`), NOT Android AARRGGBB
+                val r = hex.substring(0, 2).toInt(16)
+                val g = hex.substring(2, 4).toInt(16)
+                val b = hex.substring(4, 6).toInt(16)
+                val a = hex.substring(6, 8).toInt(16)
+                Color(red = r / 255f, green = g / 255f, blue = b / 255f, alpha = a / 255f)
+            }
+            else -> null
+        }
+    }
+    if (clean.startsWith("rgba(", ignoreCase = true) && clean.endsWith(")")) {
+        val parts = clean.substring(5, clean.length - 1).split(",").map { it.trim() }
+        if (parts.size == 4) {
+            val r = parts[0].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val g = parts[1].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val b = parts[2].toIntOrNull()?.coerceIn(0, 255) ?: return null
+            val a = parts[3].toFloatOrNull()?.coerceIn(0f, 1f) ?: return null
+            return Color(r / 255f, g / 255f, b / 255f, a)
+        }
+    }
+    return null
+}
+
+private fun buildTokenSetFromCss(isDark: Boolean, isCustom: Boolean, rawMap: Map<String, String>): OpenBotTokenSet {
+    val colorMap = rawMap.mapValues { (_, v) -> parseCssColorOrNull(v) ?: Color(0xFF1A1A1A) }
+    return OpenBotTokenSet(isDark = isDark, isCustom = isCustom, tokens = rawMap, colors = colorMap)
+}
+
+val OPENBOT_DARK_TOKEN_SET: OpenBotTokenSet = buildTokenSetFromCss(
+    isDark = true,
+    isCustom = false,
+    rawMap = linkedMapOf(
+        "--openbot-bg-canvas" to "#1a1a1a",
+        "--openbot-bg-canvas-clear" to "rgba(26, 26, 26, 0)",
+        "--openbot-bg-frame" to "#0d0d0d",
+        "--openbot-bg-sidebar" to "#1a1a1a",
+        "--openbot-bg-native-sidebar" to "#141414",
+        "--openbot-bg-sheet" to "#141414",
+        "--openbot-bg-sheet-inset" to "#101010",
+        "--openbot-bg-grouped" to "#212121",
+        "--openbot-bg-surface" to "#212121",
+        "--openbot-bg-surface-raised" to "#242424",
+        "--openbot-bg-control" to "#212121",
+        "--openbot-bg-control-hover" to "#242424",
+        "--openbot-bg-control-active" to "#2a2a2a",
+        "--openbot-tabs-bar-bg" to "#212121",
+        "--openbot-tabs-pill-bg" to "#2a2a2a",
+        "--openbot-marketplace-detail-bg" to "#111111",
+        "--openbot-bg-overlay" to "rgba(26, 26, 26, 0.92)",
+        "--openbot-bg-glass" to "rgba(33, 33, 33, 0.76)",
+        "--openbot-scroll-edge-overlay" to "rgba(0, 0, 0, 0.72)",
+        "--openbot-border" to "rgba(255, 255, 255, 0.035)",
+        "--openbot-border-strong" to "rgba(255, 255, 255, 0.045)",
+        "--openbot-border-grouped" to "#333335",
+        "--openbot-dialog-ring" to "rgba(255, 255, 255, 0.1)",
+        "--openbot-image-outline" to "rgba(255, 255, 255, 0.1)",
+        "--openbot-hover" to "rgba(255, 255, 255, 0.06)",
+        "--openbot-text-primary" to "#ffffff",
+        "--openbot-text-secondary" to "#dcdcdc",
+        "--openbot-text-muted" to "#979797",
+        "--openbot-text-dim" to "#6a6a6a",
+        "--openbot-text-placeholder" to "#bfbfbf",
+        "--openbot-text-readable" to "rgba(255, 255, 255, 0.52)",
+        "--openbot-text-grouped-secondary" to "#96969b",
+        "--openbot-settings-text-muted" to "rgba(255, 255, 255, 0.59)",
+        "--openbot-surface-light" to "#f0f0f0",
+        "--openbot-text-on-light" to "#141414",
+        "--openbot-text-muted-on-light" to "rgba(20, 20, 20, 0.52)",
+        "--openbot-text-dim-on-light" to "rgba(20, 20, 20, 0.36)",
+        "--openbot-border-on-light" to "rgba(20, 20, 20, 0.14)",
+        "--openbot-accent" to "#007cf7",
+        "--openbot-accent-hover" to "#1f8fff",
+        "--openbot-accent-text" to "#42a0ff",
+        "--openbot-accent-soft" to "rgba(0, 124, 247, 0.16)",
+        "--openbot-accent-strong" to "rgba(0, 124, 247, 0.34)",
+        "--openbot-text-on-accent" to "#ffffff",
+        "--openbot-success" to "#31cf76",
+        "--openbot-success-text" to "#31cf76",
+        "--openbot-success-soft" to "rgba(49, 207, 118, 0.12)",
+        "--openbot-success-wash" to "rgba(49, 207, 118, 0.045)",
+        "--openbot-warning" to "#ff9412",
+        "--openbot-warning-text" to "#ff9412",
+        "--openbot-warning-soft" to "rgba(255, 148, 18, 0.12)",
+        "--openbot-danger" to "#fd2f3b",
+        "--openbot-danger-hover" to "#fd5d67",
+        "--openbot-danger-text" to "#ff6069",
+        "--openbot-danger-soft" to "rgba(253, 47, 59, 0.16)",
+        "--openbot-danger-soft-hover" to "rgba(253, 47, 59, 0.28)",
+        "--openbot-danger-focus" to "rgba(253, 47, 59, 0.4)",
+        "--openbot-danger-border" to "rgba(253, 47, 59, 0.5)",
+    ),
+)
+
+val OPENBOT_LIGHT_TOKEN_SET: OpenBotTokenSet = buildTokenSetFromCss(
+    isDark = false,
+    isCustom = false,
+    rawMap = linkedMapOf(
+        "--openbot-bg-canvas" to "#f5f5f6",
+        "--openbot-bg-canvas-clear" to "rgba(245, 245, 246, 0)",
+        "--openbot-bg-frame" to "#e8e8eb",
+        "--openbot-bg-sidebar" to "#f5f5f6",
+        "--openbot-bg-native-sidebar" to "#f5f5f6",
+        "--openbot-bg-sheet" to "#ffffff",
+        "--openbot-bg-sheet-inset" to "#f0f0f2",
+        "--openbot-bg-grouped" to "#ffffff",
+        "--openbot-bg-surface" to "#ffffff",
+        "--openbot-bg-surface-raised" to "#fcfcfc",
+        "--openbot-bg-control" to "#ffffff",
+        "--openbot-bg-control-hover" to "#f0f0f2",
+        "--openbot-bg-control-active" to "#e8e8eb",
+        "--openbot-tabs-bar-bg" to "#ececee",
+        "--openbot-tabs-pill-bg" to "#ffffff",
+        "--openbot-marketplace-detail-bg" to "#ececee",
+        "--openbot-bg-overlay" to "rgba(245, 245, 246, 0.92)",
+        "--openbot-bg-glass" to "rgba(255, 255, 255, 0.76)",
+        "--openbot-scroll-edge-overlay" to "rgba(245, 245, 246, 0.72)",
+        "--openbot-border" to "rgba(20, 20, 20, 0.07)",
+        "--openbot-border-strong" to "rgba(20, 20, 20, 0.1)",
+        "--openbot-border-grouped" to "#e3e3e6",
+        "--openbot-dialog-ring" to "rgba(20, 20, 20, 0.1)",
+        "--openbot-image-outline" to "rgba(20, 20, 20, 0.1)",
+        "--openbot-hover" to "rgba(20, 20, 20, 0.05)",
+        "--openbot-text-primary" to "#141414",
+        "--openbot-text-secondary" to "#3a3a3c",
+        "--openbot-text-muted" to "#6b6b70",
+        "--openbot-text-dim" to "#8e8e93",
+        "--openbot-text-placeholder" to "#5c5c61",
+        "--openbot-text-readable" to "rgba(20, 20, 20, 0.6)",
+        "--openbot-text-grouped-secondary" to "#6b6b70",
+        "--openbot-settings-text-muted" to "rgba(20, 20, 20, 0.6)",
+        "--openbot-surface-light" to "#1c1c1e",
+        "--openbot-text-on-light" to "#ffffff",
+        "--openbot-text-muted-on-light" to "rgba(255, 255, 255, 0.64)",
+        "--openbot-text-dim-on-light" to "rgba(255, 255, 255, 0.4)",
+        "--openbot-border-on-light" to "rgba(255, 255, 255, 0.16)",
+        "--openbot-accent" to "#007cf7",
+        "--openbot-accent-hover" to "#006ad4",
+        "--openbot-accent-text" to "#0064c8",
+        "--openbot-accent-soft" to "rgba(0, 124, 247, 0.12)",
+        "--openbot-accent-strong" to "rgba(0, 124, 247, 0.26)",
+        "--openbot-text-on-accent" to "#ffffff",
+        "--openbot-success" to "#1fa85a",
+        "--openbot-success-text" to "#187a41",
+        "--openbot-success-soft" to "rgba(31, 168, 90, 0.12)",
+        "--openbot-success-wash" to "rgba(31, 168, 90, 0.06)",
+        "--openbot-warning" to "#f08a00",
+        "--openbot-warning-text" to "#9c5200",
+        "--openbot-warning-soft" to "rgba(240, 138, 0, 0.14)",
+        "--openbot-danger" to "#e8222d",
+        "--openbot-danger-hover" to "#f04a53",
+        "--openbot-danger-text" to "#c0141d",
+        "--openbot-danger-soft" to "rgba(232, 34, 45, 0.12)",
+        "--openbot-danger-soft-hover" to "rgba(232, 34, 45, 0.2)",
+        "--openbot-danger-focus" to "rgba(232, 34, 45, 0.36)",
+        "--openbot-danger-border" to "rgba(232, 34, 45, 0.45)",
+    ),
+)
+
+fun resolveOpenBotTokens(isDark: Boolean): OpenBotTokenSet =
+    if (isDark) OPENBOT_DARK_TOKEN_SET else OPENBOT_LIGHT_TOKEN_SET
+
+private val CSS_INJECTION_GUARD_REGEX = Regex(
+    "(;|\\{|\\}|url\\s*\\(|expression\\s*\\(|@import|</|<script|javascript:)",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * Derives all 58 `--openbot-*` tokens from a validated 12-slot custom JSON palette (`tokens.rs:548-736`).
+ * Falls back safely to `#1a1a1a` canvas (`OPENBOT_DARK_TOKEN_SET`, `E01`) if any required slot is
+ * missing, malformed, or contains CSS injection sequences.
+ */
+fun deriveCustomOpenBotTokens(
+    paletteSlots: Map<String, String>,
+    appearance: String? = null,
+): OpenBotTokenSet {
+    val parsed = LinkedHashMap<String, Color>(12)
+    for (slot in REQUIRED_CUSTOM_THEME_SLOTS) {
+        val raw = paletteSlots[slot]?.trim() ?: return OPENBOT_DARK_TOKEN_SET
+        if (raw.isEmpty() || CSS_INJECTION_GUARD_REGEX.containsMatchIn(raw)) {
+            return OPENBOT_DARK_TOKEN_SET
+        }
+        val color = parseCssColorOrNull(raw)?.takeIf { raw.startsWith("#") && (raw.length == 7 || raw.length == 9) }
+            ?: return OPENBOT_DARK_TOKEN_SET
+        parsed[slot] = color
+    }
+    val canvas = parsed.getValue("canvas")
+    val frame = parsed.getValue("frame")
+    val sidebar = parsed.getValue("sidebar")
+    val surface = parsed.getValue("surface")
+    val text = parsed.getValue("text")
+    val textMuted = parsed.getValue("textMuted")
+    val border = parsed.getValue("border")
+    val accent = parsed.getValue("accent")
+    val accentForeground = parsed.getValue("accentForeground")
+    val success = parsed.getValue("success")
+    val warning = parsed.getValue("warning")
+    val danger = parsed.getValue("danger")
+
+    val isLight = when (appearance?.trim()?.lowercase(Locale.ROOT)) {
+        "light" -> true
+        "dark" -> false
+        else -> canvas.luminance() >= 0.45f
+    }
+
+    val raised = if (isLight) srgbMix(canvas, Color.White, 0.70f) else surface
+    val tabsBar = if (isLight) srgbMix(canvas, surface, 0.30f) else surface
+    val tabsPill = if (isLight) raised else srgbMix(surface, text, 0.08f)
+    val surfaceRaised = srgbMix(raised, text, 0.03f)
+    val controlHover = srgbMix(raised, text, 0.04f)
+    val controlActive = srgbMix(raised, text, 0.08f)
+    val textSecondary = srgbMix(text, textMuted, 0.25f)
+    val textDim = srgbMix(textMuted, canvas, 0.30f)
+    val accentHover = srgbMix(accent, text, 0.15f)
+    val dangerHover = srgbMix(danger, text, 0.15f)
+    val sheetInset = srgbMix(frame, canvas, 0.45f)
+    val surfaceLight = if (isLight) Color(0xFF1C1C1E) else Color(0xFFF0F0F0)
+    val textOnLight = if (isLight) Color.White else Color(0xFF141414)
+
+    val raw = linkedMapOf(
+        "--openbot-bg-canvas" to formatCssHex(canvas),
+        "--openbot-bg-canvas-clear" to formatCssRgba(canvas, 0f),
+        "--openbot-bg-frame" to formatCssHex(frame),
+        "--openbot-bg-sidebar" to formatCssHex(sidebar),
+        "--openbot-bg-native-sidebar" to formatCssHex(if (isLight) sidebar else frame),
+        "--openbot-bg-sheet" to formatCssHex(if (isLight) Color.White else frame),
+        "--openbot-bg-sheet-inset" to formatCssHex(sheetInset),
+        "--openbot-bg-grouped" to formatCssHex(raised),
+        "--openbot-bg-surface" to formatCssHex(surface),
+        "--openbot-bg-surface-raised" to formatCssHex(surfaceRaised),
+        "--openbot-bg-control" to formatCssHex(raised),
+        "--openbot-bg-control-hover" to formatCssHex(controlHover),
+        "--openbot-bg-control-active" to formatCssHex(controlActive),
+        "--openbot-tabs-bar-bg" to formatCssHex(tabsBar),
+        "--openbot-tabs-pill-bg" to formatCssHex(tabsPill),
+        "--openbot-marketplace-detail-bg" to formatCssHex(frame),
+        "--openbot-bg-overlay" to formatCssRgba(canvas, 0.92f),
+        "--openbot-bg-glass" to formatCssRgba(raised, 0.76f),
+        "--openbot-scroll-edge-overlay" to formatCssRgba(frame, 0.72f),
+        "--openbot-border" to formatCssRgba(border, 0.35f),
+        "--openbot-border-strong" to formatCssRgba(border, 0.50f),
+        "--openbot-border-grouped" to formatCssHex(border),
+        "--openbot-dialog-ring" to formatCssRgba(border, 0.70f),
+        "--openbot-image-outline" to formatCssRgba(border, 0.60f),
+        "--openbot-hover" to formatCssRgba(text, 0.05f),
+        "--openbot-text-primary" to formatCssHex(text),
+        "--openbot-text-secondary" to formatCssHex(textSecondary),
+        "--openbot-text-muted" to formatCssHex(textMuted),
+        "--openbot-text-dim" to formatCssHex(textDim),
+        "--openbot-text-placeholder" to formatCssHex(textMuted),
+        "--openbot-text-readable" to formatCssRgba(text, if (isLight) 0.60f else 0.52f),
+        "--openbot-text-grouped-secondary" to formatCssHex(textMuted),
+        "--openbot-settings-text-muted" to formatCssRgba(text, 0.60f),
+        "--openbot-surface-light" to formatCssHex(surfaceLight),
+        "--openbot-text-on-light" to formatCssHex(textOnLight),
+        "--openbot-text-muted-on-light" to formatCssRgba(textOnLight, 0.58f),
+        "--openbot-text-dim-on-light" to formatCssRgba(textOnLight, 0.38f),
+        "--openbot-border-on-light" to formatCssRgba(textOnLight, 0.15f),
+        "--openbot-accent" to formatCssHex(accent),
+        "--openbot-accent-hover" to formatCssHex(accentHover),
+        "--openbot-accent-text" to formatCssHex(accent),
+        "--openbot-accent-soft" to formatCssRgba(accent, 0.16f),
+        "--openbot-accent-strong" to formatCssRgba(accent, 0.34f),
+        "--openbot-text-on-accent" to formatCssHex(accentForeground),
+        "--openbot-success" to formatCssHex(success),
+        "--openbot-success-text" to formatCssHex(success),
+        "--openbot-success-soft" to formatCssRgba(success, 0.14f),
+        "--openbot-success-wash" to formatCssRgba(success, 0.06f),
+        "--openbot-warning" to formatCssHex(warning),
+        "--openbot-warning-text" to formatCssHex(warning),
+        "--openbot-warning-soft" to formatCssRgba(warning, 0.14f),
+        "--openbot-danger" to formatCssHex(danger),
+        "--openbot-danger-hover" to formatCssHex(dangerHover),
+        "--openbot-danger-text" to formatCssHex(danger),
+        "--openbot-danger-soft" to formatCssRgba(danger, 0.14f),
+        "--openbot-danger-soft-hover" to formatCssRgba(danger, 0.22f),
+        "--openbot-danger-focus" to formatCssRgba(danger, 0.36f),
+        "--openbot-danger-border" to formatCssRgba(danger, 0.45f),
+    )
+    return buildTokenSetFromCss(isDark = !isLight, isCustom = true, rawMap = raw)
+}
+
+/**
+ * Exact Desktop OKLab forward/inverse clamping (`readable_chat_background`, `tokens.rs:1163-1245`).
+ * Reference vector: `#f75d59` -> `#fceae8` (Light) and `#442321` (Dark).
+ */
+fun readableChatBackground(color: Color, isDark: Boolean): Color {
+    fun lin(ch: Float): Double {
+        val c = ch.toDouble().coerceIn(0.0, 1.0)
+        return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+    }
+    fun gam(ch: Double): Float {
+        val c = ch.coerceIn(0.0, 1.0)
+        val out = if (c <= 0.0031308) 12.92 * c else 1.055 * c.pow(1.0 / 2.4) - 0.055
+        return out.toFloat().coerceIn(0f, 1f)
+    }
+    val r = lin(color.red)
+    val g = lin(color.green)
+    val b = lin(color.blue)
+
+    val l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    val m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    val s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+    val capL = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s
+    val a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s
+    val bLab = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s
+
+    val chroma = hypot(a, bLab)
+    val targetL = if (isDark) min(capL, 0.30) else max(capL, 0.95)
+    val maxChroma = if (isDark) 0.05 else 0.02
+    val scale = if (chroma > maxChroma && chroma > 1e-9) maxChroma / chroma else 1.0
+    val aPrime = a * scale
+    val bPrime = bLab * scale
+
+    val l2 = targetL + 0.3963377774 * aPrime + 0.2158037573 * bPrime
+    val m2 = targetL - 0.1055613458 * aPrime - 0.0638541728 * bPrime
+    val s2 = targetL - 0.0894841775 * aPrime - 1.2914855480 * bPrime
+
+    val l3 = l2 * l2 * l2
+    val m3 = m2 * m2 * m2
+    val s3 = s2 * s2 * s2
+
+    val rOut = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    val gOut = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    val bOut = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+
+    return Color(gam(rOut), gam(gOut), gam(bOut), 1f)
+}
+
+fun readableChatBackgroundHex(hex: String, isDark: Boolean): String {
+    val parsed = parseCssColorOrNull(hex) ?: return SAFE_FALLBACK_CANVAS_HEX
+    return formatCssHex(readableChatBackground(parsed, isDark))
+}
+
+internal fun wcagContrastRatio(fg: Color, bg: Color): Double {
+    val effFg = if (fg.alpha < 1f) fg.compositeOver(bg) else fg
+    val l1 = effFg.luminance().toDouble()
+    val l2 = bg.luminance().toDouble()
+    val hi = max(l1, l2)
+    val lo = min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+}
+
+/**
+ * Exact Desktop `solid_bubble_takes_dark_text` (`tokens.rs:1264-1293`):
+ * Returns `true` (`#141414` dark text) iff white-on-bg contrast `< 3.0`, else `false` (`#ffffff`).
+ */
+fun solidBubbleTakesDarkText(bg: Color): Boolean {
+    val lum = bg.luminance().toDouble()
+    return (1.05 / (lum + 0.05)) < 3.0
+}
+
+fun solidBubbleTextColor(bg: Color): Color =
+    if (solidBubbleTakesDarkText(bg)) Color(0xFF141414) else Color.White
+
+/**
+ * WCAG 2.1 AA (`>= 4.5:1`) foreground ink selector for arbitrary accent fills
+ * (e.g., all 8 `DesktopV166AccentSwatches`, pills, unread badges, and Material3 `onPrimary`).
+ */
+internal fun wcagOnAccentTextColor(bg: Color): Color {
+    val white = Color.White
+    val dark = Color(0xFF141414)
+    val whiteCr = wcagContrastRatio(white, bg)
+    if (whiteCr >= 4.5) return white
+    val darkCr = wcagContrastRatio(dark, bg)
+    if (darkCr >= 4.5) return dark
+    return if (darkCr >= whiteCr) dark else white
+}
+
+/**
+ * Gently adjusts `preferred` toward dark or light along its own hue until it meets `minRatio`
+ * against `bg` (defaulting to `fallback` if needed).
+ */
+internal fun ensureContrastOn(
+    preferred: Color,
+    bg: Color,
+    minRatio: Double = 4.5,
+    fallback: Color = wcagOnAccentTextColor(bg),
+): Color {
+    if (wcagContrastRatio(preferred, bg) >= minRatio) return preferred
+    val target = if (bg.luminance() >= 0.5f) Color(0xFF141414) else Color.White
+    for (step in 1..20) {
+        val candidate = srgbMix(preferred, target, step * 0.05f)
+        if (wcagContrastRatio(candidate, bg) >= minRatio) return candidate
+    }
+    return fallback
+}
+
+/**
+ * Resolves outgoing chat bubble fill and foreground text color guaranteeing `>= 4.5:1` WCAG 2.1
+ * contrast when composited over `canvasColor`, for both solid and see-through frosted bubbles.
+ */
+fun resolveChatBubbleColors(
+    baseColor: Color,
+    canvasColor: Color,
+    isDark: Boolean,
+    seeThrough: Boolean,
+): Pair<Color, Color> {
+    if (seeThrough) {
+        val frostedTint = readableChatBackground(baseColor, isDark).copy(alpha = 0.84f)
+        val composited = frostedTint.compositeOver(canvasColor)
+        val darkInk = Color(0xFF141414)
+        val lightInk = Color.White
+        val chosenInk = if (wcagContrastRatio(darkInk, composited) >= wcagContrastRatio(lightInk, composited)) {
+            darkInk
+        } else {
+            lightInk
+        }
+        return frostedTint to chosenInk
+    }
+    var fill = baseColor.copy(alpha = 1f)
+    val darkInk = Color(0xFF141414)
+    val lightInk = Color.White
+    val preferDark = solidBubbleTakesDarkText(fill)
+    var ink = if (preferDark) darkInk else lightInk
+    if (wcagContrastRatio(ink, fill) < 4.5) {
+        val altInk = if (preferDark) lightInk else darkInk
+        if (wcagContrastRatio(altInk, fill) >= 4.5) {
+            ink = altInk
+        } else {
+            // Gently adjust bubble luminance in the chosen polarity until WCAG AA 4.5:1 holds
+            val targetMix = if (ink == darkInk) Color.White else Color.Black
+            for (step in 1..20) {
+                val candidate = srgbMix(fill, targetMix, step * 0.04f)
+                if (wcagContrastRatio(ink, candidate) >= 4.55) {
+                    fill = candidate
+                    break
+                }
+            }
+        }
+    }
+    return fill to ink
+}
+
 @Immutable
 data class TelegramThemeSettings(
     val preset: TelegramThemePreset = TelegramThemePreset.APPLE_DAY,
@@ -205,16 +783,24 @@ data class TelegramThemeSettings(
     val messageColorMode: MessageColorMode = MessageColorMode.AGENT,
     val customMessageColorArgb: Long = 0xFF126FD4L,
     val chatDetails: ChatDetailPreferences = ChatDetailPreferences(),
+    // Custom 12-slot JSON Theme overlay (Desktop v2.2.6 `F02`/`E01`)
+    val activeCustomThemeId: String? = null,
+    val customThemePalette: Map<String, String> = emptyMap(),
+    val customThemeAppearance: String? = null,
 ) {
     val boundedCornerDp: Dp get() = bubbleCornerRadiusDp.coerceIn(4, 18).dp
     val boundedFontSp: TextUnit get() = messageFontSizeSp.coerceIn(12, 22).sp
     val boundedBackdropStrength: Float get() = backdropStrength.coerceIn(0f, 1f)
     val hasActiveBackdrop: Boolean get() = backdropScene != OpenBotBackdropScene.NONE
     val isDarkEffective: Boolean
-        get() = when (preset) {
-            TelegramThemePreset.APPLE_DAY, TelegramThemePreset.DAY_BLUE, TelegramThemePreset.CLASSIC_GREEN -> false
-            TelegramThemePreset.APPLE_NIGHT, TelegramThemePreset.APPLE_TINTED, TelegramThemePreset.NIGHT, TelegramThemePreset.NIGHT_TINTED -> true
-            TelegramThemePreset.CUSTOM_ACCENT -> customDark
+        get() = when {
+            !activeCustomThemeId.isNullOrBlank() && customThemeAppearance != null ->
+                !customThemeAppearance.equals("light", ignoreCase = true)
+            else -> when (preset) {
+                TelegramThemePreset.APPLE_DAY, TelegramThemePreset.DAY_BLUE, TelegramThemePreset.CLASSIC_GREEN -> false
+                TelegramThemePreset.APPLE_NIGHT, TelegramThemePreset.APPLE_TINTED, TelegramThemePreset.NIGHT, TelegramThemePreset.NIGHT_TINTED -> true
+                TelegramThemePreset.CUSTOM_ACCENT -> customDark
+            }
         }
 }
 
@@ -305,12 +891,93 @@ data class TelegramPalette(
     val warningSoftBg: Color = if (isDark) Color(0x1FFF9412) else Color(0x24C58A23),
     val sleepVioletColor: Color = Color(0xFF8E75B2),
     val successSoftBg: Color = if (isDark) Color(0x1F31CF76) else Color(0x1F32A85D),
+    val openBotTokens: OpenBotTokenSet = resolveOpenBotTokens(isDark = isDark),
 ) {
     val outgoingBubbleBrush: Brush
         get() = Brush.verticalGradient(listOf(outgoingBubbleTop, outgoingBubbleBottom))
 }
 
-fun resolveTelegramPalette(settings: TelegramThemeSettings): TelegramPalette {
+fun resolveTelegramPalette(
+    settings: TelegramThemeSettings,
+    customTheme: CustomJsonThemeSummary? = null,
+): TelegramPalette {
+    val activePaletteSlots = customTheme?.palette?.takeIf { it.isNotEmpty() }
+        ?: settings.customThemePalette.takeIf { !settings.activeCustomThemeId.isNullOrBlank() && it.isNotEmpty() }
+    val activeAppearance = customTheme?.appearance ?: settings.customThemeAppearance
+    if (activePaletteSlots != null) {
+        val tokens = deriveCustomOpenBotTokens(activePaletteSlots, activeAppearance)
+        val isDark = tokens.isDark
+        val accent = tokens.accent
+        val (outBubble, outText) = resolveChatBubbleColors(accent, tokens.bgCanvas, isDark, seeThrough = false)
+        val outMeta = outText.copy(alpha = 0.78f)
+        return TelegramPalette(
+            isDark = isDark,
+            topBarBackground = tokens.bgFrame,
+            topBarContent = tokens.textPrimary,
+            topBarSubtitle = tokens.textMuted,
+            drawerHeaderStart = accent,
+            drawerHeaderEnd = tokens.bgFrame,
+            appBackground = tokens.bgCanvas,
+            surfaceColor = tokens.bgSurface,
+            elevatedSurface = tokens.bgSurfaceRaised,
+            primaryAccent = accent,
+            outgoingBubble = outBubble,
+            incomingBubble = tokens.bgSurface,
+            outgoingText = outText,
+            incomingText = tokens.textPrimary,
+            outgoingMeta = outMeta,
+            incomingMeta = tokens.textMuted,
+            checkMarkColor = accent,
+            unreadBadgeActive = accent,
+            unreadBadgeMuted = tokens.borderGrouped,
+            secretGreen = tokens.success,
+            destructiveRed = tokens.danger,
+            goldMerit = tokens.warning,
+            linkColor = tokens.accentText,
+            codeBackground = tokens.bgSurfaceRaised,
+            dividerColor = tokens.borderGrouped.copy(alpha = 0.65f),
+            primaryText = tokens.textPrimary,
+            secondaryText = tokens.textSecondary,
+            hintText = tokens.textMuted,
+            wallpaperStart = tokens.bgCanvas,
+            wallpaperEnd = tokens.bgCanvas,
+            doodleTint = accent.copy(alpha = 0.14f),
+            settings = settings,
+            isAppleStyle = true,
+            outgoingBubbleTop = outBubble,
+            outgoingBubbleBottom = outBubble,
+            groupedBackground = tokens.bgFrame,
+            accentHover = tokens.colors["--openbot-accent-hover"] ?: accent,
+            inputBg = tokens.bgSurface,
+            cardBg = tokens.bgSurface,
+            modalBg = tokens.bgSheet,
+            hoverBg = tokens.bgSurfaceRaised,
+            borderColor = tokens.borderGrouped,
+            servicePillBg = tokens.bgSurface,
+            servicePillFg = tokens.textMuted,
+            codeForeground = tokens.textPrimary,
+            outgoingCheckMarkColor = outText,
+            outgoingLinkColor = outText,
+            outgoingReplyBarColor = outText,
+            outgoingReactionTextColor = outText,
+            topBarActionColor = tokens.accentText,
+            searchCursorColor = accent,
+            selectedPillBackground = accent,
+            selectedPillContent = tokens.textOnAccent,
+            unreadBadgeContent = tokens.textOnAccent,
+            unreadBadgeMutedContent = tokens.textPrimary,
+            sheetBg = tokens.bgSheet,
+            groupedRowBg = tokens.bgSurface,
+            groupedSecondaryText = tokens.textMuted,
+            groupedBorder = tokens.borderGrouped,
+            warningColor = tokens.warning,
+            warningTextColor = tokens.colors["--openbot-warning-text"] ?: tokens.warning,
+            warningSoftBg = tokens.colors["--openbot-warning-soft"] ?: tokens.warning.copy(alpha = 0.14f),
+            successSoftBg = tokens.colors["--openbot-success-soft"] ?: tokens.success.copy(alpha = 0.14f),
+            openBotTokens = tokens,
+        )
+    }
+
     return when (settings.preset) {
         TelegramThemePreset.APPLE_DAY -> TelegramPalette(
             // Desktop v1.6.9 `sand-light` 4-step elevation ladder:
@@ -553,29 +1220,35 @@ fun resolveTelegramPalette(settings: TelegramThemeSettings): TelegramPalette {
             appBackground = Color(0xFFEDF1EE),
             surfaceColor = Color(0xFFFFFFFF),
             elevatedSurface = Color(0xFFF6F9F6),
-            primaryAccent = Color(0xFF39A5DB),
+            primaryAccent = Color(0xFF196FA8),
             outgoingBubble = Color(0xFFE5F6DF),
             incomingBubble = Color(0xFFFFFFFF),
             outgoingText = Color(0xFF1B241B),
             incomingText = Color(0xFF1E2226),
-            outgoingMeta = Color(0xFF489844),
-            incomingMeta = Color(0xFF8C969E),
-            checkMarkColor = Color(0xFF43A047),
-            unreadBadgeActive = Color(0xFF47B856),
+            outgoingMeta = Color(0xFF2B6F2B),
+            incomingMeta = Color(0xFF667077),
+            checkMarkColor = Color(0xFF1F7A2E),
+            unreadBadgeActive = Color(0xFF1F7A2E),
             unreadBadgeMuted = Color(0xFFC2C8CC),
-            secretGreen = Color(0xFF2E9B47),
-            destructiveRed = Color(0xFFE53935),
-            goldMerit = Color(0xFFD99B26),
-            linkColor = Color(0xFF157FB8),
+            secretGreen = Color(0xFF1F7A2E),
+            destructiveRed = Color(0xFFC62828),
+            goldMerit = Color(0xFF9C6600),
+            linkColor = Color(0xFF1565A8),
             codeBackground = Color(0x162E5D34),
             dividerColor = Color(0xFFE2E7E3),
             primaryText = Color(0xFF202321),
-            secondaryText = Color(0xFF6B736E),
-            hintText = Color(0xFF97A09A),
+            secondaryText = Color(0xFF5D6560),
+            hintText = Color(0xFF707873),
             wallpaperStart = Color(0xFFCBD9C4),
             wallpaperEnd = Color(0xFFA3BF9E),
             doodleTint = Color(0x2A3F623E),
             settings = settings,
+            outgoingCheckMarkColor = Color(0xFF1F7A2E),
+            outgoingLinkColor = Color(0xFF1565A8),
+            outgoingReplyBarColor = Color(0xFF1565C0),
+            selectedPillBackground = Color(0xFF196FA8),
+            selectedPillContent = Color.White,
+            unreadBadgeContent = Color.White,
         )
 
         TelegramThemePreset.NIGHT -> TelegramPalette(
@@ -651,52 +1324,85 @@ fun resolveTelegramPalette(settings: TelegramThemeSettings): TelegramPalette {
         TelegramThemePreset.CUSTOM_ACCENT -> {
             val accent = Color(settings.customAccentArgb.toInt())
             val dark = settings.customDark
+            val onAccent = wcagOnAccentTextColor(accent)
             if (dark) {
+                val topBarBg = Color(0xFF121212)
+                val appBg = Color(0xFF0F141B)
+                val surfBg = Color(0xFF181E27)
+                val rawOutBubble = Color(
+                    red = (accent.red * 0.42f + 0.10f).coerceIn(0f, 1f),
+                    green = (accent.green * 0.42f + 0.12f).coerceIn(0f, 1f),
+                    blue = (accent.blue * 0.42f + 0.16f).coerceIn(0f, 1f),
+                    alpha = 1f,
+                )
+                val (outBubble, outText) = resolveChatBubbleColors(rawOutBubble, appBg, isDark = true, seeThrough = false)
+                val outAccentControl = ensureContrastOn(accent, outBubble, minRatio = 4.5, fallback = outText)
+                val surfaceAccent = ensureContrastOn(accent, surfBg, minRatio = 4.5, fallback = Color(0xFFF5F7FA))
+                val topBarAction = ensureContrastOn(accent, topBarBg, minRatio = 4.5, fallback = Color(0xFFF5F5F5))
+                val outMeta = ensureContrastOn(Color(0xFFC8D4E3), outBubble, minRatio = 4.5, fallback = outText)
                 TelegramPalette(
                     isDark = true,
-                    topBarBackground = Color(0xFF181E27),
-                    topBarContent = Color(0xFFF5F7FA),
-                    topBarSubtitle = Color(0xFF9AA5B4),
+                    topBarBackground = topBarBg,
+                    topBarContent = Color(0xFFF5F5F5),
+                    topBarSubtitle = Color(0xFFA3A3A8),
                     drawerHeaderStart = accent.copy(alpha = 0.85f),
                     drawerHeaderEnd = Color(0xFF161C24),
-                    appBackground = Color(0xFF0F141B),
-                    surfaceColor = Color(0xFF181E27),
+                    appBackground = appBg,
+                    surfaceColor = surfBg,
                     elevatedSurface = Color(0xFF222A36),
                     primaryAccent = accent,
-                    outgoingBubble = Color(
-                        red = (accent.red * 0.42f + 0.10f).coerceIn(0f, 1f),
-                        green = (accent.green * 0.42f + 0.12f).coerceIn(0f, 1f),
-                        blue = (accent.blue * 0.42f + 0.16f).coerceIn(0f, 1f),
-                        alpha = 1f,
-                    ),
+                    outgoingBubble = outBubble,
                     incomingBubble = Color(0xFF1D2430),
-                    outgoingText = Color(0xFFF8F9FB),
+                    outgoingText = outText,
                     incomingText = Color(0xFFF3F5F8),
-                    outgoingMeta = Color(0xFFC8D4E3),
-                    incomingMeta = Color(0xFF7D8A99),
-                    checkMarkColor = accent,
+                    outgoingMeta = outMeta,
+                    incomingMeta = Color(0xFF8E9BA8),
+                    checkMarkColor = surfaceAccent,
                     unreadBadgeActive = accent,
                     unreadBadgeMuted = Color(0xFF3E4957),
                     secretGreen = Color(0xFF4CD964),
-                    destructiveRed = Color(0xFFFF5C5C),
+                    destructiveRed = Color(0xFFFF6463),
                     goldMerit = Color(0xFFF5B841),
-                    linkColor = if (accent.luminance() < 0.25f) Color(0xFF7AB8FF) else accent,
+                    linkColor = surfaceAccent,
                     codeBackground = Color(0x330A0E14),
                     dividerColor = Color(0xFF141A22),
                     primaryText = Color(0xFFF5F7FA),
-                    secondaryText = Color(0xFF94A0AE),
-                    hintText = Color(0xFF667280),
+                    secondaryText = Color(0xFF9AA5B4),
+                    hintText = Color(0xFF7B8794),
                     wallpaperStart = Color(0xFF10151D),
                     wallpaperEnd = Color(0xFF1A2230),
                     doodleTint = accent.copy(alpha = 0.16f),
                     settings = settings,
+                    outgoingBubbleTop = outBubble,
+                    outgoingBubbleBottom = outBubble,
+                    outgoingCheckMarkColor = outAccentControl,
+                    outgoingLinkColor = outAccentControl,
+                    outgoingReplyBarColor = outAccentControl,
+                    outgoingReactionTextColor = outText,
+                    topBarActionColor = topBarAction,
+                    selectedPillBackground = accent,
+                    selectedPillContent = onAccent,
+                    unreadBadgeContent = onAccent,
                 )
             } else {
+                val topBarBg = Color(0xFFFCFCFC)
+                val appBg = Color(0xFFF2F4F7)
+                val surfBg = Color(0xFFFFFFFF)
+                val rawOutBubble = Color(
+                    red = (1f - (1f - accent.red) * 0.14f).coerceIn(0f, 1f),
+                    green = (1f - (1f - accent.green) * 0.14f).coerceIn(0f, 1f),
+                    blue = (1f - (1f - accent.blue) * 0.14f).coerceIn(0f, 1f),
+                    alpha = 1f,
+                )
+                val (outBubble, outText) = resolveChatBubbleColors(rawOutBubble, appBg, isDark = false, seeThrough = false)
+                val outAccentControl = ensureContrastOn(accent, outBubble, minRatio = 4.5, fallback = outText)
+                val surfaceAccent = ensureContrastOn(accent, surfBg, minRatio = 4.5, fallback = Color(0xFF1C1C1C))
+                val topBarAction = ensureContrastOn(accent, topBarBg, minRatio = 4.5, fallback = Color(0xFF1C1C1C))
                 TelegramPalette(
                     isDark = false,
-                    topBarBackground = accent,
-                    topBarContent = Color(0xFFFFFFFF),
-                    topBarSubtitle = Color(0xFFE6EEF8),
+                    topBarBackground = topBarBg,
+                    topBarContent = Color(0xFF1C1C1C),
+                    topBarSubtitle = Color(0xFF636366),
                     drawerHeaderStart = accent,
                     drawerHeaderEnd = Color(
                         red = (accent.red * 0.75f).coerceIn(0f, 1f),
@@ -704,33 +1410,28 @@ fun resolveTelegramPalette(settings: TelegramThemeSettings): TelegramPalette {
                         blue = (accent.blue * 0.75f).coerceIn(0f, 1f),
                         alpha = 1f,
                     ),
-                    appBackground = Color(0xFFF2F4F7),
-                    surfaceColor = Color(0xFFFFFFFF),
+                    appBackground = appBg,
+                    surfaceColor = surfBg,
                     elevatedSurface = Color(0xFFF8F9FC),
                     primaryAccent = accent,
-                    outgoingBubble = Color(
-                        red = (1f - (1f - accent.red) * 0.14f).coerceIn(0f, 1f),
-                        green = (1f - (1f - accent.green) * 0.14f).coerceIn(0f, 1f),
-                        blue = (1f - (1f - accent.blue) * 0.14f).coerceIn(0f, 1f),
-                        alpha = 1f,
-                    ),
+                    outgoingBubble = outBubble,
                     incomingBubble = Color(0xFFFFFFFF),
-                    outgoingText = Color(0xFF1E2228),
+                    outgoingText = outText,
                     incomingText = Color(0xFF1E2228),
-                    outgoingMeta = accent,
-                    incomingMeta = Color(0xFF8C95A0),
-                    checkMarkColor = accent,
+                    outgoingMeta = outAccentControl,
+                    incomingMeta = Color(0xFF636B75),
+                    checkMarkColor = surfaceAccent,
                     unreadBadgeActive = accent,
                     unreadBadgeMuted = Color(0xFFC4C9D0),
-                    secretGreen = Color(0xFF2FA84F),
-                    destructiveRed = Color(0xFFE53935),
-                    goldMerit = Color(0xFFD99B26),
-                    linkColor = accent,
+                    secretGreen = Color(0xFF1F7A2E),
+                    destructiveRed = Color(0xFFC62828),
+                    goldMerit = Color(0xFF9C6600),
+                    linkColor = surfaceAccent,
                     codeBackground = accent.copy(alpha = 0.10f),
                     dividerColor = Color(0xFFE5E8EE),
                     primaryText = Color(0xFF202328),
-                    secondaryText = Color(0xFF6D747E),
-                    hintText = Color(0xFF98A0AB),
+                    secondaryText = Color(0xFF5D646E),
+                    hintText = Color(0xFF707882),
                     wallpaperStart = Color(
                         red = (1f - (1f - accent.red) * 0.22f).coerceIn(0f, 1f),
                         green = (1f - (1f - accent.green) * 0.22f).coerceIn(0f, 1f),
@@ -740,6 +1441,16 @@ fun resolveTelegramPalette(settings: TelegramThemeSettings): TelegramPalette {
                     wallpaperEnd = Color(0xFFDDE4EE),
                     doodleTint = accent.copy(alpha = 0.16f),
                     settings = settings,
+                    outgoingBubbleTop = outBubble,
+                    outgoingBubbleBottom = outBubble,
+                    outgoingCheckMarkColor = outAccentControl,
+                    outgoingLinkColor = outAccentControl,
+                    outgoingReplyBarColor = outAccentControl,
+                    outgoingReactionTextColor = outText,
+                    topBarActionColor = topBarAction,
+                    selectedPillBackground = accent,
+                    selectedPillContent = onAccent,
+                    unreadBadgeContent = onAccent,
                 )
             }
         }
@@ -751,14 +1462,20 @@ val LocalTelegramPalette = staticCompositionLocalOf { resolveTelegramPalette(Tel
 @Composable
 fun ProvideTelegramTheme(
     settings: TelegramThemeSettings,
+    customThemes: List<CustomJsonThemeSummary> = emptyList(),
     content: @Composable () -> Unit,
 ) {
-    val palette = remember(settings) { resolveTelegramPalette(settings) }
+    val activeCustom = remember(settings.activeCustomThemeId, customThemes) {
+        val id = settings.activeCustomThemeId?.takeIf { it.isNotBlank() } ?: return@remember null
+        customThemes.firstOrNull { it.id == id }
+    }
+    val palette = remember(settings, activeCustom) { resolveTelegramPalette(settings, activeCustom) }
     val m3Scheme = remember(palette) {
+        val onPrimaryInk = wcagOnAccentTextColor(palette.primaryAccent)
         if (palette.isDark) {
             darkColorScheme(
                 primary = palette.primaryAccent,
-                onPrimary = Color.White,
+                onPrimary = onPrimaryInk,
                 background = palette.appBackground,
                 surface = palette.surfaceColor,
                 onSurface = palette.primaryText,
@@ -769,7 +1486,7 @@ fun ProvideTelegramTheme(
         } else {
             lightColorScheme(
                 primary = palette.primaryAccent,
-                onPrimary = Color.White,
+                onPrimary = onPrimaryInk,
                 background = palette.appBackground,
                 surface = palette.surfaceColor,
                 onSurface = palette.primaryText,
@@ -930,6 +1647,7 @@ fun TelegramChatWallpaperBackground(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TelegramBottomSheet(
     visible: Boolean,
@@ -938,48 +1656,35 @@ fun TelegramBottomSheet(
 ) {
     if (!visible) return
     val palette = LocalTelegramPalette.current
-    BackHandler(onBack = onDismiss)
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.46f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.BottomCenter,
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.sheetBg,
+        contentColor = palette.primaryText,
+        scrimColor = Color.Black.copy(alpha = 0.46f),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .width(38.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(palette.hintText.copy(alpha = 0.45f)),
+            )
+        },
     ) {
-        Surface(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-            color = palette.surfaceColor,
-            shadowElevation = 16.dp,
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(bottom = 12.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 12.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 10.dp, bottom = 6.dp)
-                        .width(38.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(palette.hintText.copy(alpha = 0.45f))
-                        .align(Alignment.CenterHorizontally),
-                )
-                content()
-                Spacer(Modifier.height(4.dp))
-            }
+            content()
+            Spacer(Modifier.height(4.dp))
         }
     }
 }

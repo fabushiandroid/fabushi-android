@@ -13,6 +13,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -50,10 +51,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,16 +68,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.Locale
 
 @Composable
@@ -220,13 +232,34 @@ fun ContextUsageSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isZh) "上下文占用" else "Context Window",
-                            color = palette.primaryText,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 18.sp,
-                        )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (isZh) "上下文占用" else "Context Window",
+                                color = palette.primaryText,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 18.sp,
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (usage.estimated) palette.warningSoftBg else palette.successSoftBg,
+                            ) {
+                                Text(
+                                    text = if (usage.estimated) {
+                                        if (isZh) "本地估算" else "Estimated"
+                                    } else {
+                                        if (isZh) "服务端上报" else "Server reported"
+                                    },
+                                    color = if (usage.estimated) palette.warningTextColor else palette.statusGreenText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                         if (usage.model.isNotBlank()) {
                             Text(
                                 text = usage.model,
@@ -239,6 +272,23 @@ fun ContextUsageSheet(
                     }
                     IconButton(onClick = onDismiss) {
                         TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 20.dp)
+                    }
+                }
+
+                if (!usage.manualError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.destructiveRed.copy(alpha = 0.14f),
+                        border = BorderStroke(0.6.dp, palette.destructiveRed.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = usage.manualError,
+                            color = palette.destructiveRed,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
                     }
                 }
 
@@ -602,17 +652,24 @@ fun ChatPlanCard(
     isZh: Boolean,
     onToggleCollapse: () -> Unit,
     modifier: Modifier = Modifier,
+    reducedMotion: Boolean = palette.settings.chatDetails.reducedMotion,
 ) {
-    if (plan.steps.isEmpty()) return
+    // Desktop v2.1.26 Single-Active-Plan invariant (`E10`): checklist renders ONLY for >= 3 milestones
+    if (plan.steps.size < 3) return
     val (doneCount, totalCount) = plan.progressCounts()
+    val allDone = totalCount > 0 && doneCount == totalCount && !plan.stopped
     val fraction = if (totalCount > 0) doneCount.toFloat() / totalCount.toFloat() else 0f
-    val spinTransition = rememberInfiniteTransition(label = "plan-step-spin")
-    val spinDeg by spinTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "plan-step-deg",
-    )
+    val spinDeg = if (reducedMotion) {
+        0f
+    } else {
+        val spinTransition = rememberInfiniteTransition(label = "plan-step-spin")
+        spinTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+            label = "plan-step-deg",
+        ).value
+    }
 
     Surface(
         modifier = modifier
@@ -632,28 +689,40 @@ fun ChatPlanCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Canvas(modifier = Modifier.size(18.dp)) {
-                    val stroke = 2.dp.toPx()
-                    val inset = stroke / 2f
-                    val arcSize = Size(size.width - stroke, size.height - stroke)
-                    drawArc(
-                        color = palette.groupedBorder,
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        topLeft = Offset(inset, inset),
-                        size = arcSize,
-                        style = Stroke(width = stroke),
-                    )
-                    drawArc(
-                        color = if (plan.stopped) palette.destructiveRed else palette.primaryAccent,
-                        startAngle = -90f,
-                        sweepAngle = (fraction * 360f).coerceAtLeast(if (doneCount > 0) 20f else 0f),
-                        useCenter = false,
-                        topLeft = Offset(inset, inset),
-                        size = arcSize,
-                        style = Stroke(width = stroke, cap = StrokeCap.Round),
-                    )
+                if (allDone) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(palette.statusGreenText),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = Color.White, size = 12.dp)
+                    }
+                } else {
+                    Canvas(modifier = Modifier.size(18.dp)) {
+                        val stroke = 2.dp.toPx()
+                        val inset = stroke / 2f
+                        val arcSize = Size(size.width - stroke, size.height - stroke)
+                        drawArc(
+                            color = palette.groupedBorder,
+                            startAngle = 0f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = stroke),
+                        )
+                        drawArc(
+                            color = if (plan.stopped) palette.destructiveRed else palette.primaryAccent,
+                            startAngle = -90f,
+                            sweepAngle = (fraction * 360f).coerceAtLeast(if (doneCount > 0) 20f else 0f),
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = stroke, cap = StrokeCap.Round),
+                        )
+                    }
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -786,9 +855,18 @@ fun ChatTurnStepsRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val durStr = formatTurnDuration(trace.totalDurationMs(), isZh)
+    val totalMs = trace.totalDurationMs()
     val stepCount = trace.steps.size.coerceAtLeast(trace.spans.size).coerceAtLeast(1)
-    val summary = if (isZh) "已思考 $durStr · $stepCount 个步骤" else "Thought for $durStr · $stepCount steps"
+    val summary = when {
+        trace.unavailable && trace.steps.isEmpty() && trace.spans.isEmpty() ->
+            if (isZh) "追踪不可用" else "Telemetry unavailable"
+        totalMs <= 0L ->
+            if (isZh) "$stepCount 个步骤" else "$stepCount steps"
+        else -> {
+            val durStr = formatTurnDuration(totalMs, isZh)
+            if (isZh) "已思考 $durStr · $stepCount 个步骤" else "Thought for $durStr · $stepCount steps"
+        }
+    }
     Surface(
         modifier = modifier
             .clip(RoundedCornerShape(999.dp))
@@ -859,14 +937,21 @@ fun TurnThinkingAndTraceSheet(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 17.sp,
                         )
-                        Text(
-                            text = buildString {
+                        val headerMeta = if (trace.unavailable && trace.spans.isEmpty()) {
+                            trace.unavailableReason ?: if (isZh) "追踪不可用" else "Telemetry unavailable"
+                        } else if (trace.totalDurationMs() <= 0L && trace.spans.isEmpty()) {
+                            if (isZh) "${trace.steps.size} 个未计时步骤" else "${trace.steps.size} untimed steps"
+                        } else {
+                            buildString {
                                 append(formatTraceDuration(trace.totalDurationMs(), isZh))
                                 append(" · ")
                                 append(ContextUsageEngine.formatCompactTokens(trace.totalTokens, isZh))
-                                append(if (isZh) " tokens · " else " tokens · ")
+                                append(" tokens · ")
                                 append(formatTraceCostUsd(trace.totalCostUsd, isZh))
-                            },
+                            }
+                        }
+                        Text(
+                            text = headerMeta,
                             color = palette.groupedSecondaryText,
                             fontSize = 12.sp,
                         )
@@ -913,7 +998,24 @@ fun TurnThinkingAndTraceSheet(
                     }
                 }
 
-                if (selectedTab == 0) {
+                if (trace.unavailable || (trace.steps.isEmpty() && trace.spans.isEmpty())) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp, horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = trace.unavailableReason ?: if (isZh) {
+                                "暂无该消息的服务端执行追踪数据"
+                            } else {
+                                "No server trace telemetry available for this message"
+                            },
+                            color = palette.groupedSecondaryText,
+                            fontSize = 13.sp,
+                        )
+                    }
+                } else if (selectedTab == 0) {
                     // Thinking & Memory timeline
                     LazyColumn(
                         modifier = Modifier
@@ -1080,6 +1182,25 @@ fun TurnThinkingAndTraceSheet(
                     val totalDur = trace.totalDurationMs().coerceAtLeast(1L)
                     val minStart = trace.spans.minOfOrNull { it.startMs } ?: 0L
                     val slowestId = trace.slowestSpanId()
+
+                    // 5-tick time axis above Gantt waterfall (`0%`, `25%`, `50%`, `75%`, `100%`)
+                    if (visibleSpans.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            listOf(0L, totalDur / 4L, totalDur / 2L, (totalDur * 3L) / 4L, totalDur).forEach { tickMs ->
+                                Text(
+                                    text = formatTraceDuration(tickMs, isZh),
+                                    color = palette.groupedSecondaryText,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        }
+                    }
 
                     LazyColumn(
                         modifier = Modifier
@@ -1338,6 +1459,13 @@ fun BackgroundTasksComposerBar(
 // 4. Steerable FIFO Message Queue Bar & Sheet (Desktop v2.0.24 / OpenBot)
 // ============================================================================
 
+/** Pure-JVM E08 steer refusal badge helper distinguishing routine-run vs provider-unsupported vs generic failure. */
+fun formatQueueSteerRefusalLabel(reason: String?, isZh: Boolean): String = when (reason?.trim()?.lowercase(Locale.ROOT)) {
+    "routine-run", "routine_run" -> if (isZh) "未插入 · 定时任务" else "Not steered · Routine run"
+    "provider-unsupported", "provider_unsupported" -> if (isZh) "未插入 · 模型不支持" else "Not steered · Provider unsupported"
+    else -> if (isZh) "未插入 · 保持排队" else "Not steered"
+}
+
 @Composable
 fun QueuedMessagesBarAndSheet(
     chatId: String,
@@ -1349,11 +1477,14 @@ fun QueuedMessagesBarAndSheet(
     onEdit: (String, String) -> Unit,
     onDelete: (String) -> Unit,
     modifier: Modifier = Modifier,
+    paused: Boolean = false,
+    onTogglePause: (() -> Unit)? = null,
 ) {
     if (queued.isEmpty()) return
     var showSheet by remember(chatId) { mutableStateOf(false) }
     var editingItem by remember(chatId) { mutableStateOf<QueuedMessageItem?>(null) }
     var editBuffer by remember(chatId) { mutableStateOf("") }
+    val hasRefused = queued.any { it.steerRefused }
 
     Surface(
         modifier = modifier
@@ -1378,12 +1509,36 @@ fun QueuedMessagesBarAndSheet(
                 size = 16.dp,
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isZh) "${queued.size} 条排队消息等待发送" else "${queued.size} queued messages",
-                    color = palette.warningTextColor,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (isZh) {
+                            "${queued.size} 条排队消息" + if (paused) "（已暂停）" else ""
+                        } else {
+                            "${queued.size} queued" + if (paused) " (Paused)" else ""
+                        },
+                        color = palette.warningTextColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                    )
+                    if (hasRefused) {
+                        val firstRefused = queued.first { it.steerRefused }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.destructiveRed.copy(alpha = 0.16f),
+                        ) {
+                            Text(
+                                text = formatQueueSteerRefusalLabel(firstRefused.steerRefusedReason, isZh),
+                                color = palette.destructiveRed,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = queued.first().text,
                     color = palette.primaryText,
@@ -1391,6 +1546,27 @@ fun QueuedMessagesBarAndSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onTogglePause != null) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.surfaceColor.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onTogglePause),
+                ) {
+                    Text(
+                        text = if (paused) {
+                            if (isZh) "继续" else "Resume"
+                        } else {
+                            if (isZh) "暂停" else "Pause"
+                        },
+                        color = palette.primaryText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
             Text(
                 text = if (isZh) "管理" else "Manage",
@@ -1428,8 +1604,23 @@ fun QueuedMessagesBarAndSheet(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 17.sp,
                         )
-                        IconButton(onClick = { showSheet = false }) {
-                            TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 20.dp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (onTogglePause != null) {
+                                TextButton(onClick = onTogglePause) {
+                                    Text(
+                                        text = if (paused) {
+                                            if (isZh) "恢复队列" else "Resume"
+                                        } else {
+                                            if (isZh) "暂停队列" else "Pause"
+                                        },
+                                        color = palette.primaryAccent,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { showSheet = false }) {
+                                TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 20.dp)
+                            }
                         }
                     }
 
@@ -1462,7 +1653,10 @@ fun QueuedMessagesBarAndSheet(
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = palette.groupedRowBg,
-                                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                                border = BorderStroke(
+                                    0.6.dp,
+                                    if (item.steerRefused) palette.warningColor else palette.groupedBorder,
+                                ),
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1475,6 +1669,22 @@ fun QueuedMessagesBarAndSheet(
                                         color = palette.primaryText,
                                         fontSize = 14.sp,
                                     )
+                                    // E08: Explicit distinction between routine-run refusal vs provider-unsupported
+                                    if (item.steerRefused) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = palette.warningSoftBg,
+                                            modifier = Modifier.testTag("queue-steer-refused-badge-${item.id}"),
+                                        ) {
+                                            Text(
+                                                text = formatQueueSteerRefusalLabel(item.steerRefusedReason, isZh),
+                                                color = palette.warningTextColor,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1517,8 +1727,8 @@ fun QueuedMessagesBarAndSheet(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .clickable {
+                                                    // Keep sheet open on refused steer so user observes E08 refusal badge
                                                     onSteerNow(item.id)
-                                                    if (queued.size <= 1) showSheet = false
                                                 },
                                         ) {
                                             Row(
@@ -1547,9 +1757,10 @@ fun QueuedMessagesBarAndSheet(
 }
 
 // ============================================================================
-// 5. Composer Model Picker Sheet (Desktop v2.0.17 / Magpie 48 Providers)
+// 5. Composer Model Picker Sheet (Desktop v2.0.17 / Live Models + 5 Reasoning Chips)
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ComposerModelPickerSheet(
     currentModel: String,
@@ -1557,18 +1768,33 @@ fun ComposerModelPickerSheet(
     isZh: Boolean,
     onSelectModel: (String) -> Unit,
     onDismiss: () -> Unit,
+    liveModels: List<LiveModelOption> = emptyList(),
+    reasoningEffort: ReasoningEffortLevel = ReasoningEffortLevel.MEDIUM,
+    onSelectReasoningEffort: ((ReasoningEffortLevel) -> Unit)? = null,
 ) {
     var search by remember { mutableStateOf("") }
     var selectedRegion by remember { mutableStateOf("ALL") } // ALL | Global | CN
-    val presets = remember(search, selectedRegion) {
+    val filteredLiveModels = remember(liveModels, search, selectedRegion) {
         val q = search.trim()
+        liveModels.filter { m ->
+            val regionOk = selectedRegion == "ALL" || m.region.equals(selectedRegion, ignoreCase = true)
+            val queryOk = q.isEmpty() ||
+                m.modelId.contains(q, ignoreCase = true) ||
+                m.providerName.contains(q, ignoreCase = true) ||
+                m.providerId.contains(q, ignoreCase = true)
+            regionOk && queryOk
+        }
+    }
+    val presets = remember(search, selectedRegion, filteredLiveModels) {
+        val q = search.trim()
+        val liveIds = filteredLiveModels.map { it.modelId.lowercase() }.toSet()
         MagpiePresetCatalog.PRESETS_48.filter { preset ->
             val regionOk = selectedRegion == "ALL" || preset.region.equals(selectedRegion, ignoreCase = true)
             val queryOk = q.isEmpty() ||
                 preset.name.contains(q, ignoreCase = true) ||
                 preset.flagshipModel.contains(q, ignoreCase = true) ||
                 preset.id.contains(q, ignoreCase = true)
-            regionOk && queryOk
+            regionOk && queryOk && preset.flagshipModel.lowercase() !in liveIds
         }
     }
 
@@ -1601,6 +1827,33 @@ fun ComposerModelPickerSheet(
                     )
                     IconButton(onClick = onDismiss) {
                         TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 20.dp)
+                    }
+                }
+
+                if (onSelectReasoningEffort != null) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ReasoningEffortLevel.entries.forEach { level ->
+                            val active = level == reasoningEffort
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (active) palette.primaryAccent else palette.groupedRowBg,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { onSelectReasoningEffort(level) },
+                            ) {
+                                Text(
+                                    text = if (isZh) level.labelZh else level.labelEn,
+                                    color = if (active) Color.White else palette.primaryText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1640,6 +1893,55 @@ fun ComposerModelPickerSheet(
                         .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (filteredLiveModels.isNotEmpty()) {
+                        items(filteredLiveModels, key = { "live-${it.providerId}-${it.modelId}" }) { live ->
+                            val isSelected = currentModel.equals(live.modelId, ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) palette.primaryAccent.copy(alpha = 0.14f) else palette.groupedRowBg,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (isSelected) palette.primaryAccent else palette.groupedBorder,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        onSelectModel(live.modelId)
+                                        onDismiss()
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = live.modelId,
+                                            color = palette.primaryText,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${live.providerName} · ${if (isZh) "已配置 Live" else "Live"}",
+                                            color = palette.primaryAccent,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = palette.primaryAccent, size = 18.dp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     items(presets, key = { it.id }) { preset ->
                         val isSelected = currentModel.equals(preset.flagshipModel, ignoreCase = true)
                         Surface(
@@ -1690,7 +1992,7 @@ fun ComposerModelPickerSheet(
 }
 
 // ============================================================================
-// 6. Multi-Bot Group Orchestration Floor Banner (Desktop v2.0.24)
+// 6. Multi-Bot Group Orchestration Floor Banner (`F20`, 8-hop Loop Guard & AwaitingReplies)
 // ============================================================================
 
 @Composable
@@ -1699,57 +2001,181 @@ fun MultiBotFloorBanner(
     palette: TelegramPalette,
     isZh: Boolean,
     modifier: Modifier = Modifier,
+    onStopLoop: (() -> Unit)? = null,
+    onResumeLoop: (() -> Unit)? = null,
 ) {
     if (floor == null || !floor.isActive) return
+    var awaitingExpanded by remember(floor.chatId) { mutableStateOf(false) }
+    val halted = floor.isLoopHalted
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(14.dp),
-        color = palette.groupedRowBg,
-        border = BorderStroke(0.75.dp, palette.groupedBorder),
+        color = if (halted) palette.warningSoftBg else palette.groupedRowBg,
+        border = BorderStroke(0.75.dp, if (halted) palette.warningColor else palette.groupedBorder),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            TelegramIcon(
-                glyph = TelegramGlyph.RETRY_REFRESH,
-                tint = palette.primaryAccent,
-                size = 15.dp,
-            )
-            val text = buildString {
-                if (!floor.lastHandoffFrom.isNullOrBlank() && !floor.lastHandoffTo.isNullOrBlank()) {
-                    append("${floor.lastHandoffFrom} → ${floor.lastHandoffTo}")
-                } else if (!floor.currentSpeaker.isNullOrBlank()) {
-                    append(if (isZh) "当前发言：${floor.currentSpeaker}" else "Speaking: ${floor.currentSpeaker}")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TelegramIcon(
+                    glyph = TelegramGlyph.RETRY_REFRESH,
+                    tint = if (halted) palette.warningTextColor else palette.primaryAccent,
+                    size = 15.dp,
+                )
+                val text = buildString {
+                    if (halted) {
+                        append(
+                            if (isZh) "多智能体交接已达 ${floor.maxHops} 跳上限并暂停"
+                            else "Assignment loop halted at ${floor.maxHops}-hop limit",
+                        )
+                    } else if (!floor.lastHandoffFrom.isNullOrBlank() && !floor.lastHandoffTo.isNullOrBlank()) {
+                        append("${floor.lastHandoffFrom} → ${floor.lastHandoffTo}")
+                    } else if (!floor.currentSpeaker.isNullOrBlank()) {
+                        append(if (isZh) "当前发言：${floor.currentSpeaker}" else "Speaking: ${floor.currentSpeaker}")
+                    }
+                    if (!halted && floor.queuedCount > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        append(if (isZh) "${floor.queuedCount} 排队" else "${floor.queuedCount} queued")
+                    }
+                    if (!halted && floor.loopHops > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        append(if (isZh) "第 ${floor.loopHops}/${floor.maxHops} 跳" else "Hop ${floor.loopHops}/${floor.maxHops}")
+                    }
                 }
-                if (floor.queuedCount > 0) {
-                    if (isNotEmpty()) append(" · ")
-                    append(if (isZh) "${floor.queuedCount} 排队" else "${floor.queuedCount} queued")
-                }
-                if (floor.loopHops > 0) {
-                    if (isNotEmpty()) append(" · ")
-                    append(if (isZh) "第 ${floor.loopHops}/${floor.maxHops} 跳" else "Hop ${floor.loopHops}/${floor.maxHops}")
+                Text(
+                    text = text,
+                    color = if (halted) palette.warningTextColor else palette.primaryText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (floor.awaitingReplies.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.surfaceColor,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { awaitingExpanded = !awaitingExpanded },
+                    ) {
+                        Text(
+                            text = if (isZh) "待回复 ${floor.awaitingReplies.size}" else "Awaiting ${floor.awaitingReplies.size}",
+                            color = palette.primaryAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
                 }
             }
-            Text(
-                text = text,
-                color = palette.primaryText,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+
+            if (halted && (onStopLoop != null || onResumeLoop != null)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    if (onStopLoop != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.destructiveRed.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onStopLoop),
+                        ) {
+                            Text(
+                                text = if (isZh) "停止" else "Stop",
+                                color = palette.destructiveRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (onResumeLoop != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.primaryAccent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onResumeLoop),
+                        ) {
+                            Text(
+                                text = if (isZh) "继续一轮" else "Resume",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = awaitingExpanded && floor.awaitingReplies.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    HorizontalDivider(color = palette.groupedBorder.copy(alpha = 0.6f), thickness = 0.5.dp)
+                    floor.awaitingReplies.forEach { item ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FlowerFruitPlushAvatar(
+                                seed = item.botId,
+                                shape = item.avatarShape,
+                                colorName = item.avatarColor,
+                                plushState = when (item.status) {
+                                    AwaitingBotReplyStatus.WORKING -> PlushState.WORKING
+                                    AwaitingBotReplyStatus.FAILED -> PlushState.FAILED
+                                    AwaitingBotReplyStatus.ASKED -> PlushState.WAITING
+                                    else -> PlushState.IDLE
+                                },
+                                size = 22.dp,
+                                reducedMotion = palette.settings.chatDetails.reducedMotion,
+                            )
+                            Text(
+                                text = item.botName,
+                                color = palette.primaryText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val badgeColor = when (item.status) {
+                                AwaitingBotReplyStatus.REPLIED -> palette.statusGreenText
+                                AwaitingBotReplyStatus.FAILED -> palette.destructiveRed
+                                AwaitingBotReplyStatus.WORKING -> palette.primaryAccent
+                                AwaitingBotReplyStatus.STOPPED -> palette.secondaryText
+                                AwaitingBotReplyStatus.ASKED -> palette.warningTextColor
+                            }
+                            Text(
+                                text = if (isZh) item.status.labelZh else item.status.labelEn,
+                                color = badgeColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 // ============================================================================
-// 7. Interactive ask_ui Card (OpenBot / Desktop OB-F15)
+// 7. Interactive ask_ui Card (All 4 Kinds: CONFIRM hold, QUICK_REPLIES, CHOICE, FORM)
 // ============================================================================
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1760,7 +2186,15 @@ fun AskUiInteractiveCard(
     isZh: Boolean,
     onSelectOption: (AskUiOption) -> Unit,
     modifier: Modifier = Modifier,
+    onSubmitForm: ((Map<String, String>) -> Unit)? = null,
+    hapticsEnabled: Boolean = palette.settings.chatDetails.hapticsEnabled,
 ) {
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val formValues = remember(block.id) { mutableStateMapOf<String, String>() }
+    val revealedSecretFields = remember(block.id) { mutableStateMapOf<String, Boolean>() }
+    val isResolved = block.resolvedSelection != null || block.status == "submitted" || block.resolvedValues.isNotEmpty()
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -1784,50 +2218,523 @@ fun AskUiInteractiveCard(
                     fontSize = 13.sp,
                 )
             }
-            if (block.resolvedSelection != null) {
+            if (isResolved) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = palette.successSoftBg,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        TelegramIcon(TelegramGlyph.CHECK_CIRCLE, tint = palette.statusGreenText, size = 14.dp)
-                        Text(
-                            text = if (isZh) "已选择：${block.resolvedSelection}" else "Selected: ${block.resolvedSelection}",
-                            color = palette.statusGreenText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            TelegramIcon(TelegramGlyph.CHECK_CIRCLE, tint = palette.statusGreenText, size = 14.dp)
+                            val label = block.resolvedSelection ?: if (isZh) "已提交表单" else "Submitted"
+                            Text(
+                                text = if (isZh) "已确认：$label" else "Confirmed: $label",
+                                color = palette.statusGreenText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        block.resolvedValues.forEach { (k, v) ->
+                            Text(
+                                text = "$k: $v",
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                            )
+                        }
                     }
                 }
             } else {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    block.options.forEach { opt ->
-                        val bg = if (opt.isDestructive) palette.destructiveRed else palette.primaryAccent
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = bg,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelectOption(opt) },
+                when (block.kind) {
+                    AskUiBlockKind.CONFIRM -> {
+                        val holdMs = block.confirmHoldMs?.coerceIn(400, 3000)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            block.options.forEach { opt ->
+                                val bg = if (opt.isDestructive) palette.destructiveRed else palette.primaryAccent
+                                if (holdMs != null && (opt.isDestructive || block.options.firstOrNull() == opt)) {
+                                    var holdProgress by remember(block.id, opt.id) { mutableFloatStateOf(0f) }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(42.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(bg.copy(alpha = 0.22f))
+                                            .border(1.dp, bg, RoundedCornerShape(12.dp))
+                                            .pointerInput(block.id, opt.id, holdMs, hapticsEnabled) {
+                                                detectTapGestures(
+                                                    onPress = {
+                                                        val start = System.currentTimeMillis()
+                                                        val holdJob = scope.launch {
+                                                            while (true) {
+                                                                val elapsed = System.currentTimeMillis() - start
+                                                                holdProgress = (elapsed.toFloat() / holdMs.toFloat()).coerceIn(0f, 1f)
+                                                                if (elapsed >= holdMs) {
+                                                                    if (hapticsEnabled) {
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    }
+                                                                    onSelectOption(opt)
+                                                                    break
+                                                                }
+                                                                delay(20L)
+                                                            }
+                                                        }
+                                                        tryAwaitRelease()
+                                                        holdJob.cancel()
+                                                        if (holdProgress < 1f) {
+                                                            holdProgress = 0f
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.CenterStart)
+                                                .fillMaxHeight()
+                                                .fillMaxWidth(holdProgress)
+                                                .background(bg),
+                                        )
+                                        Text(
+                                            text = if (isZh) "长按 ${holdMs / 1000f}s：${opt.label}" else "Hold ${holdMs}ms: ${opt.label}",
+                                            color = if (holdProgress > 0.45f) wcagOnAccentTextColor(bg) else palette.primaryText,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                } else {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = bg,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onSelectOption(opt)
+                                            },
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(opt.label, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AskUiBlockKind.CHOICE -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            block.options.forEach { opt ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.surfaceColor,
+                                    border = BorderStroke(
+                                        0.75.dp,
+                                        if (opt.isDestructive) palette.destructiveRed else palette.groupedBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onSelectOption(opt)
+                                        },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = opt.label,
+                                            color = if (opt.isDestructive) palette.destructiveRed else palette.primaryText,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 13.sp,
+                                        )
+                                        if (opt.description.isNotBlank()) {
+                                            Text(
+                                                text = opt.description,
+                                                color = palette.secondaryText,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AskUiBlockKind.FORM -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            block.fields.forEach { field ->
+                                val secret = field.isSecret ||
+                                    field.fieldType.equals("password", ignoreCase = true) ||
+                                    AgentPayloadParsers.isSecretFieldName(field.name)
+                                val revealed = revealedSecretFields[field.name] == true
+                                val currentVal = formValues[field.name].orEmpty()
+                                OutlinedTextField(
+                                    value = currentVal,
+                                    onValueChange = { formValues[field.name] = it },
+                                    label = {
+                                        Text(
+                                            text = field.label + if (field.required) " *" else "",
+                                            fontSize = 12.sp,
+                                        )
+                                    },
+                                    placeholder = if (field.placeholder.isNotBlank()) {
+                                        { Text(field.placeholder, fontSize = 12.sp) }
+                                    } else null,
+                                    singleLine = !field.fieldType.equals("textarea", ignoreCase = true),
+                                    visualTransformation = if (secret && !revealed) {
+                                        PasswordVisualTransformation()
+                                    } else {
+                                        VisualTransformation.None
+                                    },
+                                    trailingIcon = if (secret) {
+                                        {
+                                            TextButton(onClick = { revealedSecretFields[field.name] = !revealed }) {
+                                                Text(
+                                                    text = if (revealed) {
+                                                        if (isZh) "隐藏" else "Hide"
+                                                    } else {
+                                                        if (isZh) "显示" else "Show"
+                                                    },
+                                                    color = palette.primaryAccent,
+                                                    fontSize = 11.sp,
+                                                )
+                                            }
+                                        }
+                                    } else null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            val allRequiredFilled = block.fields.none { f ->
+                                f.required && formValues[f.name].isNullOrBlank()
+                            }
+                            Button(
+                                enabled = allRequiredFilled && onSubmitForm != null,
+                                onClick = {
+                                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onSubmitForm?.invoke(formValues.toMap())
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primaryAccent,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (isZh) "提交" else "Submit", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    AskUiBlockKind.QUICK_REPLIES -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = opt.label,
-                                color = Color.White,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                            )
+                            block.options.forEach { opt ->
+                                val bg = if (opt.isDestructive) palette.destructiveRed else palette.primaryAccent
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = bg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onSelectOption(opt)
+                                        },
+                                ) {
+                                    Text(
+                                        text = opt.label,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+// ============================================================================
+// 8. Account-Scoped SQLite Local Bot Assist & Reconnect Card (`F19` / v2.1.23–v2.2.6)
+//    All 7 kinds: QrLogin, VaultLogin, ReuseConfirm, ClickCaptcha,
+//    BrowserLivePreview, ConnectorAction, ErrorCard
+// ============================================================================
+
+@Composable
+fun LocalBotAssistCard(
+    card: LocalAssistCardModel,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onReconnectConnector: (connectionId: String) -> Unit = {},
+    onOpenBrowserUrl: (String) -> Unit = {},
+    onUpdateStatus: (cardId: String, nextStatus: String) -> Unit = { _, _ -> },
+    onDismissCard: (cardId: String) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val payload = remember(card.payloadJson) {
+        runCatching { JSONObject(card.payloadJson) }.getOrElse { JSONObject() }
+    }
+    var errorExpanded by remember(card.cardId) { mutableStateOf(false) }
+    val isError = card.cardKind.equals("ErrorCard", ignoreCase = true)
+    val isTerminal = card.terminal || card.status.lowercase(Locale.ROOT) in setOf("completed", "done", "resolved", "dismissed", "reconnected")
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .testTag("local-assist-card-${card.cardKind}"),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isError) palette.destructiveRed.copy(alpha = 0.09f) else palette.groupedRowBg,
+        border = BorderStroke(
+            0.75.dp,
+            if (isError) palette.destructiveRed.copy(alpha = 0.45f) else palette.groupedBorder,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val heading = when (card.cardKind) {
+                    "QrLogin" -> if (isZh) "扫码登录验证" else "QR Code Login"
+                    "VaultLogin" -> if (isZh) "凭据保险库登录" else "Vault Credential Login"
+                    "ReuseConfirm" -> if (isZh) "会话复用确认" else "Session Reuse Confirmation"
+                    "ClickCaptcha" -> if (isZh) "人机交互验证" else "Interactive Verification"
+                    "BrowserLivePreview" -> if (isZh) "浏览器实时接管" else "Browser Live Preview"
+                    "ConnectorAction" -> if (isZh) "连接器重新授权" else "Connector Reconnect"
+                    "ErrorCard" -> if (isZh) "执行诊断信息" else "Diagnostic Error"
+                    else -> card.cardKind
+                }
+                Text(
+                    text = heading,
+                    color = if (isError) palette.destructiveRed else palette.primaryText,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isTerminal) palette.successSoftBg else palette.warningSoftBg,
+                ) {
+                    Text(
+                        text = card.status,
+                        color = if (isTerminal) palette.statusGreenText else palette.warningTextColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            val accentContentColor = wcagOnAccentTextColor(palette.primaryAccent)
+            when (card.cardKind) {
+                "QrLogin" -> {
+                    val qrData = payload.optNonNullString("qrUrl")
+                        .ifBlank { payload.optNonNullString("url") }
+                        .ifBlank { payload.optNonNullString("payload") }
+                    val note = payload.optNonNullString("message").ifBlank {
+                        if (isZh) "请使用对应客户端扫描下方二维码完成授权" else "Scan this QR code to complete sign-in"
+                    }
+                    Text(text = note, color = palette.secondaryText, fontSize = 12.sp)
+                    if (qrData.isNotBlank()) {
+                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            QrCodeCanvas(payload = qrData, size = 160.dp)
+                        }
+                    }
+                    if (!isTerminal) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onUpdateStatus(card.cardId, "Completed") },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = accentContentColor),
+                            ) {
+                                Text(if (isZh) "我已扫码完成" else "I've Scanned", fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { onDismissCard(card.cardId) }) {
+                                Text(if (isZh) "关闭" else "Dismiss", color = palette.secondaryText, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                "VaultLogin" -> {
+                    val domain = payload.optNonNullString("domain")
+                        .ifBlank { payload.optNonNullString("service", "Account").ifBlank { "Account" } }
+                    Text(
+                        text = if (isZh) "需要从安全凭据库填充 $domain 登录信息（绝不以明文存入聊天记录）。" else "Fill $domain credentials from Vault (never stored in plaintext).",
+                        color = palette.secondaryText,
+                        fontSize = 12.sp,
+                    )
+                    if (!isTerminal) {
+                        Button(
+                            onClick = { onUpdateStatus(card.cardId, "Completed") },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = accentContentColor),
+                        ) {
+                            Text(if (isZh) "授权安全填充" else "Authorize Vault Fill", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                "ReuseConfirm" -> {
+                    val summary = payload.optNonNullString("summary").ifBlank {
+                        if (isZh) "检测到可复用的已登录浏览器会话，是否继续复用？" else "Reuse existing authenticated session?"
+                    }
+                    Text(text = summary, color = palette.secondaryText, fontSize = 12.sp)
+                    if (!isTerminal) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onUpdateStatus(card.cardId, "Approved") },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = accentContentColor),
+                            ) {
+                                Text(if (isZh) "复用会话" else "Reuse", fontSize = 12.sp)
+                            }
+                            OutlinedButton(onClick = { onUpdateStatus(card.cardId, "Declined") }) {
+                                Text(if (isZh) "重新登录" else "Fresh Login", color = palette.primaryText, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                "ClickCaptcha", "BrowserLivePreview" -> {
+                    val url = payload.optNonNullString("url")
+                    val desc = payload.optNonNullString("instruction").ifBlank {
+                        payload.optNonNullString("title").ifBlank {
+                            if (isZh) "需要手动完成页面交互后恢复智能体执行。" else "Complete the interactive step in browser, then resume the bot."
+                        }
+                    }
+                    Text(text = desc, color = palette.secondaryText, fontSize = 12.sp)
+                    if (url.isNotBlank()) {
+                        Text(text = url, color = palette.primaryAccent, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (!isTerminal) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isSafeHttpUrl(url)) {
+                                Button(
+                                    onClick = { onOpenBrowserUrl(url) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = accentContentColor),
+                                ) {
+                                    Text(if (isZh) "打开浏览器接管" else "Open Takeover Browser", fontSize = 12.sp)
+                                }
+                            }
+                            OutlinedButton(onClick = { onUpdateStatus(card.cardId, "Completed") }) {
+                                Text(if (isZh) "我已完成，恢复智能体" else "I'm done — Resume Bot", color = palette.primaryText, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                "ConnectorAction" -> {
+                    val connectionId = payload.optNonNullString("connectionId")
+                        .ifBlank { payload.optNonNullString("connection_id") }
+                    val reason = payload.optNonNullString("reason")
+                        .ifBlank { payload.optNonNullString("message") }
+                    val refreshPreserved = payload.optBoolean("refreshTokenPreserved", payload.optBoolean("refresh_token_preserved", false))
+                    Text(
+                        text = buildString {
+                            if (connectionId.isNotBlank()) append("$connectionId · ")
+                            append(reason.ifBlank { if (isZh) "连接凭据已过期，需要重新授权" else "Connector session expired and needs re-authorization" })
+                        },
+                        color = palette.secondaryText,
+                        fontSize = 12.sp,
+                    )
+                    if (refreshPreserved) {
+                        Text(
+                            text = if (isZh) "已保留 refresh_token，一键重连无需重新配置" else "Refresh token preserved for one-tap reconnect",
+                            color = palette.statusGreenText,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (!isTerminal && connectionId.isNotBlank()) {
+                        Button(
+                            onClick = { onReconnectConnector(connectionId) },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = accentContentColor),
+                            modifier = Modifier.testTag("local-card-reconnect-$connectionId"),
+                        ) {
+                            Text(if (isZh) "重新连接" else "Reconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                "ErrorCard" -> {
+                    val rawError = payload.optNonNullString("error")
+                        .ifBlank { payload.optNonNullString("message", card.payloadJson).ifBlank { card.payloadJson } }
+                    val sanitized = truncateUtf16SurrogateSafe(rawError, 1000)
+                    val summary = truncateUtf16SurrogateSafe(sanitized.lineSequence().firstOrNull().orEmpty(), 140)
+                    Text(text = summary, color = palette.destructiveRed, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    if (sanitized.length > summary.length || sanitized.contains('\n')) {
+                        Text(
+                            text = if (errorExpanded) {
+                                if (isZh) "收起完整诊断" else "Hide details"
+                            } else {
+                                if (isZh) "展开脱敏诊断（<=1000字）" else "Expand diagnostics (<=1000 chars)"
+                            },
+                            color = palette.primaryAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { errorExpanded = !errorExpanded }
+                                .padding(vertical = 2.dp),
+                        )
+                        if (errorExpanded) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = palette.codeBackground,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = sanitized,
+                                    color = palette.primaryText,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Text(
+                        text = payload.optNonNullString("message")
+                            .ifBlank { truncateUtf16SurrogateSafe(card.payloadJson, 240) },
+                        color = palette.secondaryText,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun truncateUtf16SurrogateSafe(text: String, maxChars: Int): String {
+    if (maxChars <= 0 || text.isEmpty()) return ""
+    if (text.length <= maxChars) return text
+    var cut = maxChars
+    if (cut > 0 && cut < text.length &&
+        Character.isHighSurrogate(text[cut - 1]) &&
+        Character.isLowSurrogate(text[cut])
+    ) {
+        cut -= 1
+    }
+    return text.substring(0, cut)
 }

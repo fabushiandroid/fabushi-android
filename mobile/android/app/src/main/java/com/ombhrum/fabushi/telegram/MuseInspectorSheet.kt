@@ -65,9 +65,9 @@ private enum class MuseMediaFilter(val labelZh: String, val labelEn: String) {
 }
 
 /**
- * Desktop v1.6.6 Muse 4-Tab Peer / Bot Context Inspector rendered as a root-level Apple sheet.
- * Supports Profile, Members / Agent & Computers, Shared Media (5 sub-tabs), and Settings,
- * including inline 9-shape x 11-color Bot Avatar customizer wired to `patchFabushiBot`.
+ * Desktop v2.2.6 Muse Peer / Bot Context Inspector rendered as a root-level Apple sheet.
+ * Supports Profile, Members (group/channel), Shared Media (5 sub-tabs), and Settings,
+ * including inline 13 Flower & Fruit shapes x 17+Auto colors x 16 eye expressions Bot Avatar customizer wired to `patchFabushiBot`.
  */
 @Composable
 internal fun MuseInspectorSheet(
@@ -95,6 +95,7 @@ internal fun MuseInspectorSheet(
         avatarColor: String?,
         preferredModel: String?,
         approvalMode: String?,
+        avatarExpression: String?,
     ) -> Unit,
     onBindBotComputer: (botId: String, nodeId: String?, clear: Boolean) -> Unit,
     onToast: (String) -> Unit,
@@ -118,18 +119,19 @@ internal fun MuseInspectorSheet(
             else it.agentId.ifBlank { it.username }
         } ?: ""
     }
-    val savedAvatarShape = (fabushiBot?.avatarShape ?: chat.avatarShape ?: "classic").ifBlank { "classic" }
-    val savedAvatarColor = (fabushiBot?.avatarColor ?: chat.avatarColor ?: "blue").ifBlank { "blue" }
-    var draftShape by remember(chat.id, savedAvatarShape) {
-        mutableStateOf(savedAvatarShape)
+    val savedAvatarShape = fabushiBot?.avatarShape ?: chat.avatarShape
+    val savedAvatarColor = fabushiBot?.avatarColor ?: chat.avatarColor
+    val savedAvatarExpression = fabushiBot?.avatarExpression ?: chat.avatarExpression
+    val savedDraft = remember(chat.id, savedAvatarShape, savedAvatarColor, savedAvatarExpression) {
+        BotAvatarEditorDraft.fromSaved(
+            seed = chat.id,
+            savedShape = savedAvatarShape,
+            savedColor = savedAvatarColor,
+            savedExpression = savedAvatarExpression,
+        )
     }
-    var draftColor by remember(chat.id, savedAvatarColor) {
-        mutableStateOf(savedAvatarColor)
-    }
-    var customHexInput by remember(chat.id, savedAvatarColor) {
-        val initial = savedAvatarColor.trim()
-        mutableStateOf(if (isValidHexColor(initial)) initial.uppercase(Locale.ROOT) else "")
-    }
+    var avatarDraft by remember(chat.id, savedDraft) { mutableStateOf(savedDraft) }
+    var shuffleStep by remember(chat.id) { mutableIntStateOf(0) }
     var draftModel by remember(chat.id, fabushiBot?.preferredModel) {
         mutableStateOf(fabushiBot?.preferredModel.orEmpty())
     }
@@ -142,9 +144,7 @@ internal fun MuseInspectorSheet(
     var participantsExpanded by remember(chat.id) { mutableStateOf(true) }
 
     fun cancelAvatarEdit() {
-        draftShape = savedAvatarShape
-        draftColor = savedAvatarColor
-        customHexInput = if (isValidHexColor(savedAvatarColor)) savedAvatarColor.uppercase(Locale.ROOT) else ""
+        avatarDraft = savedDraft
         editingAvatar = false
     }
 
@@ -200,8 +200,9 @@ internal fun MuseInspectorSheet(
 
             Spacer(Modifier.height(10.dp))
 
-            // 80dp Hero Avatar — strictly isolated from unsaved draft edits until saved (Desktop v2.1.8)
+            // 80dp Hero Avatar — strictly isolated from unsaved draft edits until saved (E18 / Desktop v2.2.5)
             Box(contentAlignment = Alignment.BottomEnd) {
+                val previewDraft = if (isBotChat && editingAvatar) avatarDraft else savedDraft
                 TelegramAvatar(
                     idSeed = chat.id,
                     title = chat.title,
@@ -210,10 +211,13 @@ internal fun MuseInspectorSheet(
                     online = chat.online,
                     isSecret = chat.isSecretChat,
                     isCompanionGhost = chat.isCompanionGhost && !isBotChat,
-                    avatarShape = if (isBotChat && editingAvatar) draftShape else savedAvatarShape,
-                    avatarColor = if (isBotChat && editingAvatar) draftColor else savedAvatarColor,
+                    avatarShape = if (isBotChat) previewDraft.shape.wireId else savedAvatarShape,
+                    avatarColor = if (isBotChat) previewDraft.resolvedWireColor() else savedAvatarColor,
+                    avatarExpression = if (isBotChat) previewDraft.expression.wireId else savedAvatarExpression,
                     isBot = isBotChat,
-                    botActivityActive = liveBotStatus != null,
+                    botActivityActive = liveBotStatus != null && !editingAvatar,
+                    plushState = if (editingAvatar) PlushState.IDLE else PlushState.fromBotExecutionState(chat.botExecutionState),
+                    ringKind = SidebarPlushRingKind.RAISED,
                 )
                 if (fabushiBot != null && botIdKey.isNotBlank()) {
                     Box(
@@ -226,15 +230,18 @@ internal fun MuseInspectorSheet(
                                 if (editingAvatar) {
                                     cancelAvatarEdit()
                                 } else {
-                                    draftShape = savedAvatarShape
-                                    draftColor = savedAvatarColor
+                                    avatarDraft = savedDraft
                                     editingAvatar = true
                                 }
                             }
                             .testTag("muse-bot-avatar-edit-button"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        TelegramIcon(TelegramGlyph.PENCIL, tint = Color.White, size = 14.dp)
+                        TelegramIcon(
+                            TelegramGlyph.PENCIL,
+                            tint = wcagOnAccentTextColor(palette.primaryAccent),
+                            size = 14.dp,
+                        )
                     }
                 }
             }
@@ -322,7 +329,7 @@ internal fun MuseInspectorSheet(
                 }
             }
 
-            // Inline 9-shape x 11-color Bot Avatar Picker (Desktop v1.6.6 + v2.1.8 isolated draft)
+            // Inline Desktop v2.2.5 Flower & Fruit Plush Avatar Customizer (strictly isolated BotAvatarEditorDraft `E18`)
             if (editingAvatar && fabushiBot != null && botIdKey.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
                 Surface(
@@ -334,109 +341,158 @@ internal fun MuseInspectorSheet(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = if (strings.isEnglish) "Bot Avatar Shape (9)" else "智能体头像形态 (9 种)",
-                            color = palette.secondaryText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        DesktopV166BotAvatarShapes.chunked(3).forEach { rowShapes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (strings.isEnglish) "Flower & Fruit Plush (13)" else "花果安哥拉毛绒形态 (13 种)",
+                                color = palette.secondaryText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = palette.inputBg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            shuffleStep += 1
+                                            avatarDraft = avatarDraft.shuffle(chat.id, shuffleStep)
+                                        }
+                                        .testTag("muse-bot-avatar-shuffle"),
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) "Shuffle" else "随机",
+                                        color = palette.primaryAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = palette.inputBg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { avatarDraft = avatarDraft.resetToSeed(chat.id) }
+                                        .testTag("muse-bot-avatar-reset"),
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) "Reset" else "重置",
+                                        color = palette.secondaryText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // 13 selectable Flower & Fruit silhouettes (6 Flowers + 7 Fruits; internal `goutte` excluded)
+                        PlushShape.SELECTABLE.chunked(3).forEach { rowShapes ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                rowShapes.forEach { (key, label) ->
-                                    val selected = draftShape.equals(key, ignoreCase = true)
+                                rowShapes.forEach { shape ->
+                                    val selected = avatarDraft.shape == shape
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = if (selected) palette.selectedPillBackground else palette.inputBg,
                                         modifier = Modifier
                                             .weight(1f)
                                             .clip(RoundedCornerShape(10.dp))
-                                            .clickable { draftShape = key },
+                                            .clickable { avatarDraft = avatarDraft.withShape(shape) },
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.Center,
                                         ) {
-                                            BotCustomAvatar(
-                                                idSeed = chat.id,
-                                                shape = key,
-                                                colorName = draftColor,
-                                                size = 18.dp,
+                                            FlowerFruitPlushAvatar(
+                                                seed = chat.id,
+                                                shape = shape.wireId,
+                                                colorName = avatarDraft.resolvedWireColor(),
+                                                expression = avatarDraft.expression.wireId,
+                                                size = 20.dp,
+                                                reducedMotion = true,
                                             )
-                                            Spacer(Modifier.width(5.dp))
+                                            Spacer(Modifier.width(4.dp))
                                             Text(
-                                                text = if (strings.isEnglish) key else label,
+                                                text = if (strings.isEnglish) shape.labelEn else shape.labelZh,
                                                 color = if (selected) palette.selectedPillContent else palette.primaryText,
-                                                fontSize = 11.sp,
+                                                fontSize = 10.sp,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                    }
+                                }
+                                repeat(3 - rowShapes.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+
+                        // 17+Auto color swatches (2 rows x 9 cols matching Desktop EDITOR_COLOR_COLS=9, ROWS=2)
+                        Text(
+                            text = if (strings.isEnglish) "Plush Palette (Auto + 17)" else "毛绒配色 (自动 + 17 色)",
+                            color = palette.secondaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val colorCells: List<PlushColorChoice?> = listOf(null) + AVATAR_COLOR_CHOICES
+                        colorCells.chunked(9).forEach { rowChoices ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                rowChoices.forEach { choice ->
+                                    if (choice == null) {
+                                        val selected = avatarDraft.isAutoColor
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(resolvePlushInkColor(null, chat.id))
+                                                .border(
+                                                    width = if (selected) 2.5.dp else 1.dp,
+                                                    color = if (selected) palette.primaryText else palette.borderColor,
+                                                    shape = CircleShape,
+                                                )
+                                                .clickable { avatarDraft = avatarDraft.withAutoColor() },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "A",
+                                                color = solidBubbleTextColor(resolvePlushInkColor(null, chat.id)),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    } else {
+                                        val selected = avatarDraft.colorChoiceId.equals(choice.id, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(choice.argb))
+                                                .border(
+                                                    width = if (selected) 2.5.dp else 1.dp,
+                                                    color = if (selected) palette.primaryText else palette.borderColor,
+                                                    shape = CircleShape,
+                                                )
+                                                .clickable { avatarDraft = avatarDraft.withColorChoice(choice.id) },
+                                        )
                                     }
                                 }
                             }
                         }
 
-                        Text(
-                            text = if (strings.isEnglish) "Palette (11)" else "配色方案 (11 色)",
-                            color = palette.secondaryText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            DesktopV166BotAvatarPalettes.take(6).forEach { (key, color) ->
-                                val selected = draftColor.equals(key, ignoreCase = true)
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(color)
-                                        .border(
-                                            width = if (selected) 2.5.dp else 1.dp,
-                                            color = if (selected) palette.primaryText else palette.borderColor,
-                                            shape = CircleShape,
-                                        )
-                                        .clickable {
-                                            draftColor = key
-                                            customHexInput = ""
-                                        },
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            DesktopV166BotAvatarPalettes.drop(6).forEach { (key, color) ->
-                                val selected = draftColor.equals(key, ignoreCase = true)
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(color)
-                                        .border(
-                                            width = if (selected) 2.5.dp else 1.dp,
-                                            color = if (selected) palette.primaryText else palette.borderColor,
-                                            shape = CircleShape,
-                                        )
-                                        .clickable {
-                                            draftColor = key
-                                            customHexInput = ""
-                                        },
-                                )
-                            }
-                        }
-
-                        // Custom #RRGGBB hex color input (Master Spec §8.8)
-                        val normalizedCustomHex = customHexInput.trim().let { raw ->
-                            if (raw.isNotEmpty() && !raw.startsWith("#")) "#$raw" else raw
-                        }
-                        val customHexValid = customHexInput.isBlank() || isValidHexColor(normalizedCustomHex)
+                        // Custom #RRGGBB hex color input (Master Spec §8.8, preserving testTag)
+                        val customHexValid = avatarDraft.isCustomHexValid()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -446,21 +502,12 @@ internal fun MuseInspectorSheet(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .background(resolveBotAvatarColor(draftColor, chat.id))
+                                    .background(resolvePlushInkColor(avatarDraft.resolvedWireColor(), chat.id))
                                     .border(1.dp, palette.borderColor, CircleShape),
                             )
                             OutlinedTextField(
-                                value = customHexInput,
-                                onValueChange = { raw ->
-                                    val capped = raw.trim().take(7)
-                                    customHexInput = capped
-                                    val candidate = capped.let { s ->
-                                        if (s.isNotEmpty() && !s.startsWith("#")) "#$s" else s
-                                    }
-                                    if (isValidHexColor(candidate)) {
-                                        draftColor = candidate.uppercase(Locale.ROOT)
-                                    }
-                                },
+                                value = avatarDraft.customHexInput,
+                                onValueChange = { raw -> avatarDraft = avatarDraft.withCustomHex(raw) },
                                 placeholder = {
                                     Text(
                                         text = if (strings.isEnglish) "Custom #RRGGBB (e.g. #1084FE)" else "自定义色值 #RRGGBB（如 #1084FE）",
@@ -490,6 +537,46 @@ internal fun MuseInspectorSheet(
                             )
                         }
 
+                        // 16 Eye Expressions (4-column grid matching Desktop EDITOR_EYES_COLS=4)
+                        Text(
+                            text = if (strings.isEnglish) "Eye Expression (16)" else "眼神表情 (16 种)",
+                            color = palette.secondaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        PlushExpression.entries.chunked(4).forEach { rowExprs ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                rowExprs.forEach { expr ->
+                                    val selected = avatarDraft.expression == expr
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (selected) palette.selectedPillBackground else palette.inputBg,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { avatarDraft = avatarDraft.withExpression(expr) },
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = if (strings.isEnglish) expr.labelEn else expr.labelZh,
+                                                color = if (selected) palette.selectedPillContent else palette.primaryText,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -516,18 +603,22 @@ internal fun MuseInspectorSheet(
                             }
                             Button(
                                 onClick = {
-                                    val resolvedColor = if (customHexInput.isNotBlank() && isValidHexColor(normalizedCustomHex)) {
-                                        normalizedCustomHex.uppercase(Locale.ROOT)
-                                    } else {
-                                        draftColor
-                                    }
-                                    onPatchBot(botIdKey, null, null, draftShape, resolvedColor, null, null)
+                                    onPatchBot(
+                                        botIdKey,
+                                        null,
+                                        null,
+                                        avatarDraft.shape.wireId,
+                                        avatarDraft.resolvedWireColor(),
+                                        null,
+                                        null,
+                                        avatarDraft.expression.wireId,
+                                    )
                                     editingAvatar = false
                                 },
                                 enabled = customHexValid,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = palette.primaryAccent,
-                                    contentColor = Color.White,
+                                    contentColor = wcagOnAccentTextColor(palette.primaryAccent),
                                 ),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.weight(1.4f),
@@ -767,12 +858,13 @@ internal fun MuseInspectorSheet(
                                                         null,
                                                         draftModel.trim().ifBlank { null },
                                                         draftApproval,
+                                                        null,
                                                     )
                                                     editingBotConfig = false
                                                 },
                                                 colors = ButtonDefaults.buttonColors(
                                                     containerColor = palette.primaryAccent,
-                                                    contentColor = Color.White,
+                                                    contentColor = wcagOnAccentTextColor(palette.primaryAccent),
                                                 ),
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {

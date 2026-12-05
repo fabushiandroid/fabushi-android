@@ -15,6 +15,9 @@ import com.wangzan101.mika.confirm.ConfirmationCopy
 import com.wangzan101.mika.confirm.ConfirmationNotifier
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
+import com.wangzan101.mika.core.model.Capabilities
+import com.wangzan101.mika.core.model.ListedModel
+import com.wangzan101.mika.core.model.ModelRole
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Delivery
 import com.wangzan101.mika.core.run.MemoryOwnerIdentity
@@ -80,6 +83,7 @@ class TelegramMikaChannelBridge(
     @Volatile private var activeMikaConversationId: String? = null
     @Volatile private var activePeer: ChannelPeer? = null
     @Volatile private var pendingConfirmationState: TaskState.WaitingConfirmation? = null
+    @Volatile var onOpenInAppPhoneSetup: (() -> Unit)? = null
 
     private val hostInitLock = Any()
     @Volatile private var hostInitialized = false
@@ -140,7 +144,11 @@ class TelegramMikaChannelBridge(
             val status = app.phoneControlStatus()
             mapStatusToSnapshot(status).also { _snapshotFlow.value = it }
         }.getOrElse {
-            _snapshotFlow.value
+            val mainCfg = runCatching { app.providers.configFor(ModelRole.Main) }.getOrNull()
+            _snapshotFlow.value.copy(
+                hasMainModel = mainCfg != null,
+                mainModelLabel = mainCfg?.model?.trim().orEmpty(),
+            ).also { _snapshotFlow.value = it }
         }
     }
 
@@ -255,7 +263,9 @@ class TelegramMikaChannelBridge(
                 updatedAtLabel = nowTime(),
             ),
         )
-        stepListeners[event.threadId]?.invoke(stepText)
+        if (!channel.hasEventCollectors()) {
+            stepListeners[event.threadId]?.invoke(stepText)
+        }
         persistBridgeEvent(event.threadId, status, stepText)
         _snapshotFlow.value = currentSnapshot()
     }
@@ -413,21 +423,53 @@ class TelegramMikaChannelBridge(
         apiKey: String,
     ) {
         if (apiKey.isBlank()) return
+        val cleanModel = defaultModel.trim()
         val kind = when (protocol.lowercase()) {
             "anthropic" -> ProviderConfig.Kind.Anthropic
             "gemini" -> ProviderConfig.Kind.Gemini
             "responses", "openai_responses" -> ProviderConfig.Kind.OpenAiResponses
             else -> ProviderConfig.Kind.OpenAiCompat
         }
+        val listedModels = if (cleanModel.isNotEmpty()) {
+            listOf(
+                ListedModel(
+                    id = cleanModel,
+                    displayName = cleanModel,
+                    toolCalls = true,
+                    vision = true,
+                    contextTokens = 128_000,
+                    chat = true,
+                ),
+            )
+        } else {
+            emptyList()
+        }
         runCatching {
-            app.providers.connect(
+            val provider = app.providers.connect(
                 name = displayName.ifBlank { presetId },
                 kind = kind,
                 baseUrl = baseUrl,
                 apiKey = apiKey,
-                models = emptyList(),
+                models = listedModels,
                 untested = true,
             )
+            if (cleanModel.isNotEmpty()) {
+                val currentMainCfg = app.providers.configFor(ModelRole.Main)
+                if (currentMainCfg == null || currentMainCfg.providerId == provider.id) {
+                    app.providers.use(
+                        role = ModelRole.Main,
+                        providerId = provider.id,
+                        model = cleanModel,
+                        caps = Capabilities(
+                            toolCalls = true,
+                            vision = true,
+                            contextTokens = 128_000,
+                            reasoning = false,
+                        ),
+                    )
+                }
+            }
+            _snapshotFlow.value = currentSnapshot()
         }.onFailure { err ->
             Log.w("TelegramMikaBridge", "Failed to sync Magpie provider key to Mika ProviderStore", err)
         }
@@ -450,16 +492,19 @@ class TelegramMikaChannelBridge(
     }
 
     override fun openWirelessAdbPairing() {
-        runCatching {
-            val devEnabled = app.phoneControlStatus().developerOptionsEnabled
-            val action = if (devEnabled) {
-                Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
-            } else {
-                Settings.ACTION_DEVICE_INFO_SETTINGS
+        val inAppHandler = onOpenInAppPhoneSetup
+        if (inAppHandler != null) {
+            runCatching {
+                inAppHandler.invoke()
+                return
+            }.onFailure { err ->
+                Log.w("TelegramMikaBridge", "In-app PhoneSetup launch failed, falling back to Mika standalone PhoneSetup", err)
             }
-            app.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }.onFailure {
-            runCatching { app.openMikaStandaloneActivity() }
+        }
+        runCatching {
+            app.openMikaStandaloneActivity(openPhoneSetup = true)
+        }.onFailure { err ->
+            Log.w("TelegramMikaBridge", "Failed to open Mika SPAKE2 PhoneSetupScreen", err)
         }
     }
 
@@ -529,6 +574,8 @@ class TelegramMikaChannelBridge(
 
         val sandboxReady = status.sandboxStatus is SandboxStatus.Ready
         val isAvailable = status.canStartTask || status.phoneReady || status.accessibilityReady || status.helperRunning || sandboxReady
+        val mainCfg = runCatching { app.providers.configFor(ModelRole.Main) }.getOrNull()
+        val mainRoleModel = mainCfg?.model?.trim().orEmpty()
 
         return MikaBridgeUiSnapshot(
             available = isAvailable,
@@ -551,6 +598,8 @@ class TelegramMikaChannelBridge(
             pendingAskId = pendingConfirmEntry?.ask?.askId ?: pendingInputEntry?.ask?.askId,
             pendingAskThreadId = pendingConfirmEntry?.ask?.threadId ?: pendingInputEntry?.ask?.threadId,
             pendingInputPrompt = inputPrompt,
+            hasMainModel = status.hasMainModel || mainCfg != null,
+            mainModelLabel = mainRoleModel,
         )
     }
 

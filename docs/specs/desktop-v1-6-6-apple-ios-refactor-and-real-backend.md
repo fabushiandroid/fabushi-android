@@ -1,9 +1,11 @@
 # Desktop v1.6.6 Apple iOS Messages Refactor, Zero-Fake-Data & Real Backend Parity — Specification
 
-Status: active
+Status: superseded
 Owner: fabu-android
-Last updated: 2026-11-23
-Related issue/task/PR: Supersedes `docs/specs/gpui-telegram-android-production-parity.md`, `docs/specs/desktop-v1-6-2-android-parity.md`, and `docs/specs/desktop-v1-6-5-zero-fake-data-and-apple-uiux.md`; aligns `fabu-android/fabushi-android` (`v2.2.0` -> `v2.3.0`, `versionCode 20300`) with canonical desktop `bhrumom/gpui-telegram@6ca754cbadaad2018dfab3109a8d4a874f0c958d` (`v1.6.6`) and the explicit user mandate (`2026-11-23`).
+Last updated: 2026-12-04
+Related issue/task/PR: Supersedes `docs/specs/gpui-telegram-android-production-parity.md`, `docs/specs/desktop-v1-6-2-android-parity.md`, and `docs/specs/desktop-v1-6-5-zero-fake-data-and-apple-uiux.md`; aligns `fabu-android/fabushi-android` (`v2.2.0` -> `v2.3.0`, `versionCode 20300`) with canonical desktop `bhrumom/gpui-telegram@6ca754cbadaad2018dfab3109a8d4a874f0c958d` (`v1.6.6`) and the explicit user mandate (`2026-11-23`); superseded on 2026-12-04 by `docs/specs/desktop-v2-2-6-flagship-android-alignment.md` (`v2.6.0`, `bhrumom/gpui-telegram@25fd2165`, `v2.2.6+`).
+
+> **Supersession & Audit Notice (2026-12-04)**: This specification targeted `v2.3.0` (`versionCode 20300`) and desktop `v1.6.6` (`6ca754c`), including a 5-tab bar with a desktop-only `远程` tab (`R13`), Coding Agents CLI / Hermes 6-tab / Magpie debug surfaces subsequently pruned in `v2.4.0`, and older `v1.6.6` hex tokens superseded by the 58-token OpenBot palette. Its enduring contracts — the 37-item zero-fake-data ban list (`R-F1..R-F11`, `K-F1..K-F26`), 5 anti-flicker pinning reconciliation rules, 19 Kotlin↔Rust JNI & lock-free I/O contracts, core HTTP/WebSocket PTS sync contracts, Mika `HostChannel` registration, and 16KB ELF / `ZIP_STORED` `rootfs.tar.xz` packaging invariants — are carried forward into the new canonical master spec. Furthermore, ground-truth code audit of `v2.5.0` (`main@f058056`) identified residual client-side gaps outside the original 37 items (local-only Alice+Bob self-simulation in `e2ee.rs`, local-only `userVault.requestDeviceSync`, 0-byte fake `"⭕ 圆形视频消息"` round video notes, silent fake progress ticker on uncached remote voice messages, synchronous UI-thread Argon2id `verifyPasscode`, and 3,963 LOC across 8 retired legacy files still compiled in `:app`), all of which are explicitly remediated under **`docs/specs/desktop-v2-2-6-flagship-android-alignment.md`**. All requirements are now governed by **`docs/specs/desktop-v2-2-6-flagship-android-alignment.md`**.
 
 ## 1. Context / problem
 

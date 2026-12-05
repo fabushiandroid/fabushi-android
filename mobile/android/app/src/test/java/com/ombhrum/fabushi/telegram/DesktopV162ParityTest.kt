@@ -146,10 +146,10 @@ class DesktopV162ParityTest {
         val (context, dir) = createTempContext("jni_v165")
         try {
             MahayanaHost(context, featureHostTest = true).use { host ->
-                // 1. feature.info reports desktop v1.6.6 parity
+                // 1. feature.info reports desktop v2.2.6 parity
                 val info = host.request("feature.info")
-                assertEquals("1.6.6", info.getString("desktopParityVersion"))
-                assertEquals("6ca754c", info.getString("desktopParityCommit"))
+                assertEquals("2.2.6", info.getString("desktopParityVersion"))
+                assertEquals("25fd2165", info.getString("desktopParityCommit"))
 
                 // 2. Zero-Knowledge Split-Key V2 + X25519 Device Trust Ring atomic wipe
                 val env = host.request(

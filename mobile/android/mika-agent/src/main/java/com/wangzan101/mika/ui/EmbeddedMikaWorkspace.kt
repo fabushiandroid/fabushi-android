@@ -113,6 +113,8 @@ fun EmbeddedMikaWorkspace(
     modifier: Modifier = Modifier,
     initialConversationId: String? = null,
     openPhoneSetupInitially: Boolean = false,
+    phoneSetupRequestNonce: Int = 0,
+    onPhoneSetupOpened: () -> Unit = {},
     openTeachInitially: Boolean = false,
     showBackToTelegramChip: Boolean = false,
     onBackToTelegram: (() -> Unit)? = null,
@@ -124,7 +126,9 @@ fun EmbeddedMikaWorkspace(
     val monitor = remember(context) { SystemStatusMonitor(context, phone.shellControl) }
 
     var requestedConversation by rememberSaveable(initialConversationId) { mutableStateOf(initialConversationId) }
-    var openPhoneSetup by rememberSaveable(openPhoneSetupInitially) { mutableStateOf(openPhoneSetupInitially) }
+    var openPhoneSetup by rememberSaveable(openPhoneSetupInitially, phoneSetupRequestNonce) {
+        mutableStateOf(openPhoneSetupInitially || phoneSetupRequestNonce > 0)
+    }
     var openTeach by rememberSaveable(openTeachInitially) { mutableStateOf(openTeachInitially) }
 
     val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -179,7 +183,10 @@ fun EmbeddedMikaWorkspace(
                     openTeach = openTeach,
                     onTeachOpened = { openTeach = false },
                     openPhoneSetup = openPhoneSetup,
-                    onPhoneSetupOpened = { openPhoneSetup = false },
+                    onPhoneSetupOpened = {
+                        openPhoneSetup = false
+                        onPhoneSetupOpened()
+                    },
                     onExitToHost = onBackToTelegram,
                 )
                 if (showBackToTelegramChip && onBackToTelegram != null) {
@@ -411,6 +418,7 @@ fun Context.openMikaStandaloneActivity(
     conversationId: String? = null,
     openTeach: Boolean = false,
     teachGoal: String? = null,
+    openPhoneSetup: Boolean = false,
 ) {
     val intent = Intent(this, MainActivity::class.java).apply {
         if (this@openMikaStandaloneActivity !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -418,6 +426,7 @@ fun Context.openMikaStandaloneActivity(
         if (conversationId != null) putExtra(MainActivity.EXTRA_OPEN_CONVERSATION, conversationId)
         if (openTeach) putExtra(MainActivity.EXTRA_OPEN_TEACH, true)
         if (teachGoal != null) putExtra(MainActivity.EXTRA_TEACH_GOAL, teachGoal)
+        if (openPhoneSetup) putExtra(MainActivity.EXTRA_OPEN_PHONE_SETUP, true)
     }
     startActivity(intent)
 }
