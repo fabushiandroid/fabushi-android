@@ -2262,7 +2262,7 @@ class E2eV260Tier1FeatureCoverageTest {
             "https://api.github.com/repos/fabushiandroid/fabushi-android/releases?per_page=100",
             AndroidUpdateViewModel.RELEASES_API,
         )
-        val validUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+        val validUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.8.0/Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
         assertEquals(validUrl, AndroidUpdateValidator.trustedReleaseDownloadUrl(validUrl))
     }
 
@@ -2274,19 +2274,19 @@ class E2eV260Tier1FeatureCoverageTest {
             try {
                 E2eViewModelFixture(app = rootApp, preseedEndpoint = server.baseUrl, deleteRootDirOnClose = false).use { fx1 ->
                     fx1.loginAndConnect(server)
-                    val shown = awaitState(fx1.vm, description = "whatsNewVisible == true on 2.5.0 -> 2.7.0") {
+                    val shown = awaitState(fx1.vm, description = "whatsNewVisible == true on 2.5.0 -> 2.8.0") {
                         it.whatsNewVisible
                     }
                     assertTrue(shown.whatsNewVisible)
-                    assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+                    assertEquals("2.8.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
                     assertTrue(FabushiWhatsNewCatalog.HIGHLIGHTS_V260.isNotEmpty())
 
                     fx1.vm.setWhatsNewVisible(false)
                     assertFalse(fx1.vm.state.value.whatsNewVisible)
-                    assertEquals("2.7.0", rootApp.telegramPrefs().getString("whats_new_seen_version", null))
+                    assertEquals("2.8.0", rootApp.telegramPrefs().getString("whats_new_seen_version", null))
                 }
 
-                // Cold restart with seen version 2.7.0 MUST NOT re-open WhatsNewSheet
+                // Cold restart with seen version 2.8.0 MUST NOT re-open WhatsNewSheet
                 E2eViewModelFixture(
                     app = rootApp.coldRestartApp(preservePrefs = true),
                     preseedEndpoint = server.baseUrl,
@@ -2305,14 +2305,14 @@ class E2eV260Tier1FeatureCoverageTest {
     fun t1_FA10_03_unified_v260_version_and_v226_parity_metadata() {
         assertStaticCheckPassed("STATIC-VERSION-01")
         assertStaticCheckPassed("STATIC-PARITY-01")
-        assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+        assertEquals("2.8.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
 
         val app = TestFabushiApplication()
         try {
             val prodHost = MahayanaHost(app)
             try {
                 val info = prodHost.request("feature.info", JSONObject())
-                assertEquals("2.7.0", info.getString("runtimeVersion"))
+                assertEquals("2.8.0", info.getString("runtimeVersion"))
                 assertEquals("2.7.1", info.getString("desktopParityVersion"))
                 assertEquals("f4dbe5462d", info.getString("desktopParityCommit"))
                 assertTrue(info.getBoolean("sqliteWal"))
@@ -2386,15 +2386,15 @@ class E2eV260Tier1FeatureCoverageTest {
         assertEquals(23, summary.getInt("passed"))
         assertEquals(0, summary.getInt("failed"))
 
-        // 2. Real synthetic 3-APK v2.7.0 release bundle passes --mode=apk with exit 0
+        // 2. Real synthetic 3-APK v2.8.0 release bundle passes --mode=apk with exit 0
         withTempSyntheticDir("v260-t1-apk-full-") { bundleDir ->
             writeSyntheticReleaseBundle(bundleDir)
             val run = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${bundleDir.absolutePath}",
-                "--tag=v2.7.0",
-                "--version=2.7.0",
-                "--version-code=20700",
+                "--tag=v2.8.0",
+                "--version=2.8.0",
+                "--version-code=20800",
                 "--expected-repo=fabushiandroid/fabushi-android",
                 "--json",
             )
@@ -2407,9 +2407,9 @@ class E2eV260Tier1FeatureCoverageTest {
         // 3. Partial single-variant githubRelease bundle passes with --allow-partial-variants
         withTempSyntheticDir("v260-t1-apk-partial-") { partialDir ->
             writeSyntheticReleaseBundle(partialDir)
-            File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-release.apk").delete()
-            File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-debug.apk").delete()
-            val primaryApk = File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
+            File(partialDir, "Fabushi-Telegram-Mika-v2.8.0-release.apk").delete()
+            File(partialDir, "Fabushi-Telegram-Mika-v2.8.0-debug.apk").delete()
+            val primaryApk = File(partialDir, "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk")
             val manifestFile = File(partialDir, "fabushi-android-update.json")
             val sums = listOf(primaryApk, manifestFile)
                 .sortedBy { it.name }
@@ -2419,9 +2419,9 @@ class E2eV260Tier1FeatureCoverageTest {
             val runPartial = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${partialDir.absolutePath}",
-                "--tag=v2.7.0",
-                "--version=2.7.0",
-                "--version-code=20700",
+                "--tag=v2.8.0",
+                "--version=2.8.0",
+                "--version-code=20800",
                 "--allow-partial-variants",
                 "--json",
             )

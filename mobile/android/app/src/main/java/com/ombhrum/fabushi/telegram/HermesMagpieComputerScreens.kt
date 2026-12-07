@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,11 +17,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,8 +54,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // ============================================================================
-// Mobile-Native Bots & Mika Hub (`智能体` Tab — Desktop v1.6.9 Aligned, Zero Desktop-Only Bloat)
+// Mobile-Native Bots & Mika Hub (`智能体` Tab — Telegram iOS Inset Grouped)
 // ============================================================================
+
+private data class QuickRailItem(
+    val glyph: TelegramGlyph,
+    val badgeColor: Color,
+    val label: String,
+    val badgeCount: Int = 0,
+    val onClick: () -> Unit,
+)
 
 @Composable
 fun BotFatherWorkspaceScreen(
@@ -105,46 +113,76 @@ fun BotFatherWorkspaceScreen(
     }
 
     val totalBotsCount = fabushiBots.size + extraBotChats.size
+    val quickRailItems = listOf(
+        QuickRailItem(
+            glyph = TelegramGlyph.BELL,
+            badgeColor = Color(0xFFFF9500),
+            label = "Orca",
+            badgeCount = orcaInboxState.needsYouItems.size,
+            onClick = onOpenOrca,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.BOT_ROBOT,
+            badgeColor = Color(0xFF007AFF),
+            label = if (strings.isEnglish) "Market" else "应用市场",
+            onClick = onOpenMarketplace,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.CLOCK_SENDING,
+            badgeColor = Color(0xFFFF6B00),
+            label = if (strings.isEnglish) "Routines" else "定时任务",
+            onClick = onOpenRoutines,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.POLL_BARS,
+            badgeColor = Color(0xFF34C759),
+            label = if (strings.isEnglish) "Usage" else "用量报表",
+            onClick = onOpenUsage,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.SHARE_IOS,
+            badgeColor = Color(0xFF0A84FF),
+            label = if (strings.isEnglish) "Community" else "社区动态",
+            onClick = onOpenCommunity,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.MUSIC_NOTE,
+            badgeColor = Color(0xFFFF2D55),
+            label = if (strings.isEnglish) "Content" else "内容中心",
+            onClick = onOpenContentHub,
+        ),
+        QuickRailItem(
+            glyph = TelegramGlyph.TON_DIAMOND,
+            badgeColor = Color(0xFF5856D6),
+            label = if (strings.isEnglish) "Billing" else "订阅计费",
+            onClick = onOpenBilling,
+        ),
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.groupedBackground)
+            .background(palette.insetGroupedCanvasBg)
             .testTag("telegram-botfather-screen"),
     ) {
-        // Desktop v1.6.9 / Apple Large Title Header (clean, zero desktop workbench tabs)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.topBarBackground)
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = strings.tabAgents,
-                    color = palette.topBarContent,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+        TelegramNavHeader(
+            title = strings.tabAgents,
+            onBack = null,
+            trailingContent = {
                 TextButton(onClick = onRefreshBots) {
                     Text(
-                        if (strings.isEnglish) "Refresh" else "刷新",
+                        text = if (strings.isEnglish) "Refresh" else "刷新",
                         color = palette.topBarActionColor,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
-            }
-        }
-        TelegramHairlineDivider()
+            },
+        )
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // 0a. Compact Pinned Orca "Needs You" Strip (NEVER hidden when approvals/confirmations exist!)
@@ -152,11 +190,12 @@ fun BotFatherWorkspaceScreen(
                 item {
                     val topNeeds = orcaInboxState.needsYouItems.first()
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = palette.warningSoftBg,
+                        border = BorderStroke(0.75.dp, palette.warningColor.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(0.75.dp, palette.warningColor.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp)
                             .testTag("bots-orca-needs-you-strip"),
                     ) {
                         Column(
@@ -198,12 +237,14 @@ fun BotFatherWorkspaceScreen(
                                 Button(
                                     onClick = { onApproveOrcaItem(topNeeds, true) },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.approveActionBg, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(if (strings.isEnglish) "Approve" else "批准", fontSize = 12.sp)
                                 }
                                 OutlinedButton(
                                     onClick = { onApproveOrcaItem(topNeeds, false) },
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(if (strings.isEnglish) "Decline" else "拒绝", color = palette.destructiveRed, fontSize = 12.sp)
@@ -214,81 +255,74 @@ fun BotFatherWorkspaceScreen(
                 }
             }
 
-            // 0b. Flagship Super-App Quick Access Strip (Orca / Community / Content Hub / Billing + Marketplace / Usage / Routines)
+            // 0b. Crisp Horizontal Telegram iOS Icon + Label Quick-Action Rail
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val orcaBadge = if (orcaInboxState.needsYouItems.isNotEmpty()) " (${orcaInboxState.needsYouItems.size})" else ""
-                        listOf(
-                            ((if (strings.isEnglish) "Orca" else "Orca") + orcaBadge) to onOpenOrca,
-                            (if (strings.isEnglish) "Community" else "社区") to onOpenCommunity,
-                            (if (strings.isEnglish) "Content" else "内容中心") to onOpenContentHub,
-                            (if (strings.isEnglish) "Billing" else "订阅计费") to onOpenBilling,
-                        ).forEach { (label, action) ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.cardBg,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(onClick = action),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(quickRailItems, key = { it.label }) { action ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.insetCardBg,
+                            modifier = Modifier
+                                .width(78.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = action.onClick),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = palette.primaryText,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                Box(contentAlignment = Alignment.TopEnd) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(action.badgeColor),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TelegramIcon(
+                                            glyph = action.glyph,
+                                            tint = Color.White,
+                                            size = 19.dp,
+                                        )
+                                    }
+                                    if (action.badgeCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .offset(x = 6.dp, y = (-5).dp)
+                                                .clip(CircleShape)
+                                                .background(palette.destructiveRed)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = if (action.badgeCount > 99) "99+" else action.badgeCount.toString(),
+                                                color = Color.White,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf(
-                            (if (strings.isEnglish) "Marketplace" else "应用市场") to onOpenMarketplace,
-                            (if (strings.isEnglish) "Usage" else "用量报表") to onOpenUsage,
-                            (if (strings.isEnglish) "Routines" else "定时与审批") to onOpenRoutines,
-                        ).forEach { (label, action) ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.cardBg,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(onClick = action),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = palette.primaryText,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = action.label,
+                                    color = palette.primaryText,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // 1. Android-Native Mika Phone Agent Card (mobile-native capability preserved)
+            // 1. On-Device Mika Phone-Control Agent (Borderless Inset Card)
             item {
                 val mikaReady = mikaSnapshot.accessibilityEnabled || mikaSnapshot.wirelessAdbPaired || mikaSnapshot.available
                 val mikaStatusLabel = when {
@@ -300,83 +334,94 @@ fun BotFatherWorkspaceScreen(
                         if (strings.isEnglish) "Wireless ADB Ready · Tap to open" else "无线 ADB 已配对 · 点击进入工作台"
                     else -> strings.mikaCardSubtitle
                 }
-                AppleCard(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onOpenMikaWorkspace)
-                        .testTag("bots-mika-card"),
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
+                    Text(
+                        text = if (strings.isEnglish) "ON-DEVICE AGENT" else "本机控机智能体",
+                        style = TelegramTypography.sectionHeader,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                    AppleCard(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onOpenMikaWorkspace)
+                            .testTag("bots-mika-card"),
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(46.dp)
-                                .clip(CircleShape)
-                                .background(palette.primaryAccent.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TelegramIcon(TelegramGlyph.MIKA_PHONE, tint = palette.primaryAccent, size = 24.dp)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(palette.primaryAccent),
+                                contentAlignment = Alignment.Center,
                             ) {
+                                TelegramIcon(TelegramGlyph.MIKA_PHONE, tint = Color.White, size = 23.dp)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = strings.mikaCardTitle,
+                                        color = palette.primaryText,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (mikaReady) palette.secretGreen.copy(alpha = 0.14f) else palette.inputBg,
+                                    ) {
+                                        Text(
+                                            text = if (mikaReady) {
+                                                if (strings.isEnglish) "Ready" else "就绪"
+                                            } else {
+                                                if (strings.isEnglish) "On-Device" else "本机"
+                                            },
+                                            color = if (mikaReady) palette.statusGreenText else palette.secondaryText,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = strings.mikaCardTitle,
-                                    color = palette.primaryText,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 15.sp,
+                                    text = mikaStatusLabel,
+                                    color = palette.secondaryText,
+                                    fontSize = 12.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = if (mikaReady) palette.secretGreen.copy(alpha = 0.14f) else palette.inputBg,
-                                ) {
-                                    Text(
-                                        text = if (mikaReady) {
-                                            if (strings.isEnglish) "Ready" else "就绪"
-                                        } else {
-                                            if (strings.isEnglish) "On-Device" else "本机"
-                                        },
-                                        color = if (mikaReady) palette.statusGreenText else palette.secondaryText,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
                             }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = mikaStatusLabel,
-                                color = palette.secondaryText,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
                         }
-                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
                     }
                 }
             }
 
-            // 2. Section Header: Server Bots & Official Bots
+            // 2. Section Header: My Bots & Fabushi Bots
             item {
                 Text(
                     text = if (strings.isEnglish) {
-                        "Bots ($totalBotsCount)"
+                        "MY BOTS & FABUSHI AGENTS ($totalBotsCount)"
                     } else {
-                        "机器人与智能体 ($totalBotsCount)"
+                        "我的机器人与智能体 ($totalBotsCount)"
                     },
+                    style = TelegramTypography.sectionHeader,
                     color = palette.secondaryText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 28.dp),
                 )
             }
 
@@ -384,7 +429,8 @@ fun BotFatherWorkspaceScreen(
             item {
                 AppleCard(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable {
                             onOpenBotByUsername(
                                 "BotFather",
@@ -398,7 +444,7 @@ fun BotFatherWorkspaceScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TelegramAvatar(
@@ -415,24 +461,24 @@ fun BotFatherWorkspaceScreen(
                                 text = "BotFather",
                                 color = palette.primaryText,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
+                                fontSize = 15.5.sp,
                             )
                             Text(
                                 text = if (strings.isEnglish) "@BotFather · Create & manage bots" else "@BotFather · 官方机器人创建与管理",
                                 color = palette.secondaryText,
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
+                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
                     }
                 }
             }
 
             if (fabushiBots.isEmpty() && extraBotChats.isEmpty()) {
                 item {
-                    AppleCard {
+                    AppleCard(modifier = Modifier.padding(horizontal = 16.dp)) {
                         Column(
                             modifier = Modifier.padding(18.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -454,7 +500,7 @@ fun BotFatherWorkspaceScreen(
                                     "点击上方 @BotFather 或在下方一句话描述，即可立刻创建并开始对话。"
                                 },
                                 color = palette.secondaryText,
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                             )
                         }
                     }
@@ -475,14 +521,15 @@ fun BotFatherWorkspaceScreen(
                 )
                 AppleCard(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onOpenBot(bot) }
                         .testTag("bot-row-${bot.username.trimStart('@').lowercase()}"),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TelegramAvatar(
@@ -504,7 +551,7 @@ fun BotFatherWorkspaceScreen(
                                     text = bot.displayName.ifBlank { bot.username },
                                     color = palette.primaryText,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontSize = 15.sp,
+                                    fontSize = 15.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
@@ -534,12 +581,12 @@ fun BotFatherWorkspaceScreen(
                             Text(
                                 text = subtitle,
                                 color = if (isBusy) palette.statusGreenText else palette.secondaryText,
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
+                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
                     }
                 }
             }
@@ -553,14 +600,15 @@ fun BotFatherWorkspaceScreen(
                 )
                 AppleCard(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onOpenBotChat(bot.id) }
                         .testTag("bot-chat-row-${bot.id}"),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TelegramAvatar(
@@ -579,19 +627,19 @@ fun BotFatherWorkspaceScreen(
                                 text = bot.title,
                                 color = palette.primaryText,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
+                                fontSize = 15.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = activityText ?: bot.subtitle.ifBlank { bot.preview },
                                 color = if (activityText != null) palette.statusGreenText else palette.secondaryText,
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
+                        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
                     }
                 }
             }
@@ -599,7 +647,7 @@ fun BotFatherWorkspaceScreen(
             // Last Created Bot Token Banner (with Copy button)
             if (!lastCreatedBotToken.isNullOrBlank()) {
                 item {
-                    AppleCard {
+                    AppleCard(modifier = Modifier.padding(horizontal = 16.dp)) {
                         Column(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -635,50 +683,61 @@ fun BotFatherWorkspaceScreen(
 
             // 3. Natural Language Quick Bot Creation (matching Desktop BotFather)
             item {
-                AppleCard {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = if (strings.isEnglish) "Quick Create with BotFather" else "一句话创建智能体",
-                            color = palette.primaryText,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 15.sp,
-                        )
-                        OutlinedTextField(
-                            value = nlPrompt,
-                            onValueChange = { nlPrompt = it },
-                            label = {
-                                Text(
-                                    if (strings.isEnglish) {
-                                        "Describe what your bot should do..."
-                                    } else {
-                                        "描述你想要的智能体（例：帮我每天整理日程与摘要）"
-                                    },
-                                )
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = inputColors,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Button(
-                            enabled = nlPrompt.isNotBlank() && isAuthenticated,
-                            onClick = {
-                                onBotFatherNlCreate(nlPrompt.trim())
-                                nlPrompt = ""
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.primaryAccent,
-                                contentColor = Color.White,
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "CREATE A BOT" else "创建智能体",
+                        style = TelegramTypography.sectionHeader,
+                        color = palette.secondaryText,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                    AppleCard {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                if (strings.isEnglish) "Create & Open Chat" else "立即创建并开始对话",
+                                text = if (strings.isEnglish) "Quick Create with BotFather" else "一句话创建智能体",
+                                color = palette.primaryText,
                                 fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
                             )
+                            OutlinedTextField(
+                                value = nlPrompt,
+                                onValueChange = { nlPrompt = it },
+                                label = {
+                                    Text(
+                                        if (strings.isEnglish) {
+                                            "Describe what your bot should do..."
+                                        } else {
+                                            "描述你想要的智能体（例：帮我每天整理日程与摘要）"
+                                        },
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = inputColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(
+                                enabled = nlPrompt.isNotBlank() && isAuthenticated,
+                                onClick = {
+                                    onBotFatherNlCreate(nlPrompt.trim())
+                                    nlPrompt = ""
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primaryAccent,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (strings.isEnglish) "Create & Open Chat" else "立即创建并开始对话",
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }
@@ -686,7 +745,7 @@ fun BotFatherWorkspaceScreen(
 
             // 4. Structured Manual Bot Creation (collapsible)
             item {
-                AppleCard {
+                AppleCard(modifier = Modifier.padding(horizontal = 16.dp)) {
                     Column(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -707,7 +766,7 @@ fun BotFatherWorkspaceScreen(
                             Text(
                                 text = if (showCreateForm) strings.done else if (strings.isEnglish) "Expand" else "展开",
                                 color = palette.topBarActionColor,
-                                fontSize = 13.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -900,7 +959,6 @@ internal fun AiProvidersSettingsContent(
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = palette.inputBg,
-                                border = BorderStroke(0.6.dp, palette.borderColor),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("mcp-grant-row-${grant.familyId}"),
@@ -1314,12 +1372,9 @@ fun ExtensionSignInApprovalCard(
 ) {
     val palette = LocalTelegramPalette.current
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = palette.cardBg,
-        border = BorderStroke(
-            width = if (state.requests.isNotEmpty()) 1.dp else 0.6.dp,
-            color = if (state.requests.isNotEmpty()) palette.primaryAccent.copy(alpha = 0.65f) else palette.borderColor,
-        ),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.insetCardBg,
+        border = if (state.requests.isNotEmpty()) BorderStroke(1.dp, palette.primaryAccent.copy(alpha = 0.65f)) else null,
         modifier = modifier
             .fillMaxWidth()
             .testTag("extension-signin-approval-card"),
@@ -1392,9 +1447,9 @@ fun ExtensionSignInApprovalCard(
 
             state.requests.forEach { req ->
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = palette.inputBg,
-                    border = BorderStroke(0.6.dp, palette.primaryAccent.copy(alpha = 0.35f)),
+                    border = BorderStroke(0.75.dp, palette.primaryAccent.copy(alpha = 0.35f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("extension-signin-request-${req.requestId}"),
@@ -1469,7 +1524,7 @@ fun ExtensionSignInApprovalCard(
 }
 
 // ============================================================================
-// Shared Apple / Desktop v1.6.9 Primitives
+// Shared Telegram iOS Primitives
 // ============================================================================
 
 @Composable
@@ -1495,7 +1550,7 @@ internal fun AppleSegmentedControl(
                 val selected = idx == selectedIndex
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = if (selected) palette.modalBg else Color.Transparent,
+                    color = if (selected) palette.insetCardBg else Color.Transparent,
                     shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
                     modifier = Modifier
                         .weight(1f)
@@ -1525,11 +1580,9 @@ private fun AppleCard(
 ) {
     val palette = LocalTelegramPalette.current
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = palette.cardBg,
-        modifier = modifier
-            .fillMaxWidth()
-            .border(0.5.dp, palette.borderColor, RoundedCornerShape(14.dp)),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.insetCardBg,
+        modifier = modifier.fillMaxWidth(),
     ) {
         content()
     }
@@ -1556,51 +1609,19 @@ internal fun WorkspaceTopBar(
     onBack: () -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.topBarBackground)
-            .statusBarsPadding(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    val strings = LocalAppleUiStrings.current
+    TelegramNavHeader(
+        title = title,
+        subtitle = subtitle.takeIf { it.isNotBlank() },
+        backLabel = if (strings.isEnglish) "Back" else "返回",
+        onBack = onBack,
+        trailingContent = {
             Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onBack),
+                modifier = Modifier.padding(end = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                TelegramIcon(TelegramGlyph.CHEVRON_LEFT, tint = palette.topBarActionColor, size = 20.dp)
+                TelegramIcon(glyph, tint = palette.primaryAccent, size = 20.dp)
             }
-            Spacer(Modifier.width(4.dp))
-            TelegramIcon(glyph, tint = palette.primaryAccent, size = 20.dp)
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    color = palette.topBarContent,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        color = palette.secondaryText,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-        TelegramHairlineDivider()
-    }
+        },
+    )
 }

@@ -27,6 +27,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -123,11 +124,12 @@ fun TelegramIcon(
     tint: Color,
     size: Dp = 22.dp,
     modifier: Modifier = Modifier,
+    filled: Boolean = false,
 ) {
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
-        val sw = (w * 0.088f).coerceAtLeast(1.8f)
+        val sw = (w * 0.080f).coerceAtLeast(1.75f)
         val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
         when (glyph) {
@@ -153,13 +155,6 @@ fun TelegramIcon(
             }
 
             TelegramGlyph.LOCK_CLOSED, TelegramGlyph.LOCK_OPEN -> {
-                drawRoundRect(
-                    color = tint,
-                    topLeft = Offset(w * 0.22f, h * 0.46f),
-                    size = Size(w * 0.56f, h * 0.40f),
-                    cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
-                    style = stroke,
-                )
                 val shackle = Path().apply {
                     moveTo(w * 0.33f, h * 0.46f)
                     lineTo(w * 0.33f, h * 0.31f)
@@ -169,7 +164,31 @@ fun TelegramIcon(
                     }
                 }
                 drawPath(shackle, tint, style = stroke)
-                drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.66f))
+                if (filled) {
+                    val body = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.20f,
+                                top = h * 0.44f,
+                                right = w * 0.80f,
+                                bottom = h * 0.88f,
+                                cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
+                            ),
+                        )
+                        addOval(Rect(w * 0.435f, h * 0.595f, w * 0.565f, h * 0.725f))
+                    }
+                    drawPath(body, tint)
+                } else {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(w * 0.22f, h * 0.46f),
+                        size = Size(w * 0.56f, h * 0.40f),
+                        cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
+                        style = stroke,
+                    )
+                    drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.66f))
+                }
             }
 
             TelegramGlyph.MOON -> {
@@ -228,53 +247,63 @@ fun TelegramIcon(
 
             TelegramGlyph.MUTE -> {
                 val speaker = Path().apply {
-                    moveTo(w * 0.18f, h * 0.40f)
+                    moveTo(w * 0.16f, h * 0.40f)
                     lineTo(w * 0.34f, h * 0.40f)
                     lineTo(w * 0.54f, h * 0.22f)
                     lineTo(w * 0.54f, h * 0.78f)
                     lineTo(w * 0.34f, h * 0.60f)
-                    lineTo(w * 0.18f, h * 0.60f)
+                    lineTo(w * 0.16f, h * 0.60f)
                     close()
                 }
-                drawPath(speaker, tint, style = stroke)
-                drawLine(tint, Offset(w * 0.66f, h * 0.38f), Offset(w * 0.84f, h * 0.62f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(w * 0.84f, h * 0.38f), Offset(w * 0.66f, h * 0.62f), sw, StrokeCap.Round)
+                if (filled) drawPath(speaker, tint) else drawPath(speaker, tint, style = stroke)
+                drawLine(tint, Offset(w * 0.66f, h * 0.38f), Offset(w * 0.86f, h * 0.62f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.86f, h * 0.38f), Offset(w * 0.66f, h * 0.62f), sw, StrokeCap.Round)
             }
 
             TelegramGlyph.PIN -> {
-                drawLine(tint, Offset(w * 0.32f, h * 0.22f), Offset(w * 0.68f, h * 0.22f), sw, StrokeCap.Round)
-                val body = Path().apply {
-                    moveTo(w * 0.37f, h * 0.22f)
-                    lineTo(w * 0.34f, h * 0.54f)
-                    lineTo(w * 0.66f, h * 0.54f)
-                    lineTo(w * 0.63f, h * 0.22f)
+                // Classic Telegram iOS angled 45° thumbtack
+                val head = Path().apply {
+                    moveTo(w * 0.56f, h * 0.16f)
+                    lineTo(w * 0.84f, h * 0.44f)
+                    lineTo(w * 0.74f, h * 0.54f)
+                    lineTo(w * 0.66f, h * 0.48f)
+                    lineTo(w * 0.52f, h * 0.62f)
+                    lineTo(w * 0.56f, h * 0.72f)
+                    lineTo(w * 0.48f, h * 0.78f)
+                    lineTo(w * 0.22f, h * 0.52f)
+                    lineTo(w * 0.28f, h * 0.44f)
+                    lineTo(w * 0.38f, h * 0.48f)
+                    lineTo(w * 0.52f, h * 0.34f)
+                    lineTo(w * 0.46f, h * 0.26f)
+                    close()
                 }
-                drawPath(body, tint, style = stroke)
-                drawLine(tint, Offset(w * 0.50f, h * 0.54f), Offset(w * 0.50f, h * 0.84f), sw, StrokeCap.Round)
+                if (filled) drawPath(head, tint) else drawPath(head, tint, style = stroke)
+                drawLine(tint, Offset(w * 0.35f, h * 0.65f), Offset(w * 0.16f, h * 0.84f), sw * 1.05f, StrokeCap.Round)
             }
 
             TelegramGlyph.CHECK_SINGLE -> {
                 val p = Path().apply {
                     moveTo(w * 0.18f, h * 0.54f)
-                    lineTo(w * 0.40f, h * 0.74f)
-                    lineTo(w * 0.82f, h * 0.28f)
+                    lineTo(w * 0.40f, h * 0.75f)
+                    lineTo(w * 0.84f, h * 0.27f)
                 }
-                drawPath(p, tint, style = stroke)
+                drawPath(p, tint, style = Stroke(width = sw * 1.05f, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
 
             TelegramGlyph.CHECK_DOUBLE -> {
+                val checkStroke = Stroke(width = sw * 1.02f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val first = Path().apply {
-                    moveTo(w * 0.08f, h * 0.55f)
-                    lineTo(w * 0.28f, h * 0.74f)
-                    lineTo(w * 0.66f, h * 0.28f)
+                    moveTo(w * 0.06f, h * 0.55f)
+                    lineTo(w * 0.26f, h * 0.74f)
+                    lineTo(w * 0.64f, h * 0.28f)
                 }
                 val second = Path().apply {
-                    moveTo(w * 0.34f, h * 0.55f)
-                    lineTo(w * 0.52f, h * 0.74f)
-                    lineTo(w * 0.92f, h * 0.28f)
+                    moveTo(w * 0.35f, h * 0.56f)
+                    lineTo(w * 0.53f, h * 0.74f)
+                    lineTo(w * 0.94f, h * 0.26f)
                 }
-                drawPath(first, tint, style = stroke)
-                drawPath(second, tint, style = stroke)
+                drawPath(first, tint, style = checkStroke)
+                drawPath(second, tint, style = checkStroke)
             }
 
             TelegramGlyph.CLOCK_SENDING -> {
@@ -327,12 +356,13 @@ fun TelegramIcon(
 
             TelegramGlyph.PAPERCLIP -> {
                 val p = Path().apply {
-                    moveTo(w * 0.68f, h * 0.34f)
-                    lineTo(w * 0.40f, h * 0.62f)
-                    cubicTo(w * 0.30f, h * 0.72f, w * 0.44f, h * 0.86f, w * 0.54f, h * 0.76f)
-                    lineTo(w * 0.80f, h * 0.50f)
-                    cubicTo(w * 0.92f, h * 0.36f, w * 0.70f, h * 0.14f, w * 0.56f, h * 0.28f)
-                    lineTo(w * 0.24f, h * 0.60f)
+                    moveTo(w * 0.67f, h * 0.33f)
+                    lineTo(w * 0.37f, h * 0.63f)
+                    cubicTo(w * 0.27f, h * 0.73f, w * 0.43f, h * 0.89f, w * 0.53f, h * 0.79f)
+                    lineTo(w * 0.81f, h * 0.51f)
+                    cubicTo(w * 0.94f, h * 0.38f, w * 0.72f, h * 0.14f, w * 0.58f, h * 0.28f)
+                    lineTo(w * 0.26f, h * 0.60f)
+                    cubicTo(w * 0.17f, h * 0.69f, w * 0.19f, h * 0.79f, w * 0.26f, h * 0.85f)
                 }
                 drawPath(p, tint, style = stroke)
             }
@@ -417,27 +447,61 @@ fun TelegramIcon(
             }
 
             TelegramGlyph.BOT_ROBOT -> {
-                drawLine(tint, Offset(w * 0.50f, h * 0.14f), Offset(w * 0.50f, h * 0.28f), sw, StrokeCap.Round)
-                drawCircle(tint, radius = w * 0.05f, center = Offset(w * 0.50f, h * 0.13f))
-                drawRoundRect(
-                    color = tint,
-                    topLeft = Offset(w * 0.20f, h * 0.28f),
-                    size = Size(w * 0.60f, h * 0.50f),
-                    cornerRadius = CornerRadius(w * 0.14f, w * 0.14f),
-                    style = stroke,
-                )
-                drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.38f, h * 0.49f))
-                drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.62f, h * 0.49f))
-                drawLine(tint, Offset(w * 0.38f, h * 0.64f), Offset(w * 0.62f, h * 0.64f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.50f, h * 0.14f), Offset(w * 0.50f, h * 0.27f), sw, StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.50f, h * 0.13f))
+                if (filled) {
+                    val botHead = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.18f,
+                                top = h * 0.27f,
+                                right = w * 0.82f,
+                                bottom = h * 0.80f,
+                                cornerRadius = CornerRadius(w * 0.17f, w * 0.17f),
+                            ),
+                        )
+                        addOval(Rect(w * 0.305f, h * 0.43f, w * 0.435f, h * 0.56f))
+                        addOval(Rect(w * 0.565f, h * 0.43f, w * 0.695f, h * 0.56f))
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.37f,
+                                top = h * 0.635f,
+                                right = w * 0.63f,
+                                bottom = h * 0.695f,
+                                cornerRadius = CornerRadius(w * 0.03f, w * 0.03f),
+                            ),
+                        )
+                    }
+                    drawPath(botHead, tint)
+                } else {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(w * 0.19f, h * 0.28f),
+                        size = Size(w * 0.62f, h * 0.50f),
+                        cornerRadius = CornerRadius(w * 0.16f, w * 0.16f),
+                        style = stroke,
+                    )
+                    drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.38f, h * 0.49f))
+                    drawCircle(tint, radius = w * 0.055f, center = Offset(w * 0.62f, h * 0.49f))
+                    drawLine(tint, Offset(w * 0.38f, h * 0.65f), Offset(w * 0.62f, h * 0.65f), sw, StrokeCap.Round)
+                }
             }
 
             TelegramGlyph.MINI_APP_GRID -> {
                 val r = CornerRadius(w * 0.06f, w * 0.06f)
                 val box = Size(w * 0.27f, h * 0.27f)
-                drawRoundRect(tint, Offset(w * 0.18f, h * 0.18f), box, r, style = stroke)
-                drawRoundRect(tint, Offset(w * 0.55f, h * 0.18f), box, r, style = stroke)
-                drawRoundRect(tint, Offset(w * 0.18f, h * 0.55f), box, r, style = stroke)
-                drawRoundRect(tint, Offset(w * 0.55f, h * 0.55f), box, r, style = stroke)
+                if (filled) {
+                    drawRoundRect(tint, Offset(w * 0.18f, h * 0.18f), box, r)
+                    drawRoundRect(tint, Offset(w * 0.55f, h * 0.18f), box, r)
+                    drawRoundRect(tint, Offset(w * 0.18f, h * 0.55f), box, r)
+                    drawRoundRect(tint, Offset(w * 0.55f, h * 0.55f), box, r)
+                } else {
+                    drawRoundRect(tint, Offset(w * 0.18f, h * 0.18f), box, r, style = stroke)
+                    drawRoundRect(tint, Offset(w * 0.55f, h * 0.18f), box, r, style = stroke)
+                    drawRoundRect(tint, Offset(w * 0.18f, h * 0.55f), box, r, style = stroke)
+                    drawRoundRect(tint, Offset(w * 0.55f, h * 0.55f), box, r, style = stroke)
+                }
             }
 
             TelegramGlyph.TON_DIAMOND -> {
@@ -468,14 +532,23 @@ fun TelegramIcon(
 
             TelegramGlyph.HERMES_SPARK -> {
                 val star = Path().apply {
-                    moveTo(w * 0.50f, h * 0.12f)
-                    quadraticTo(w * 0.52f, h * 0.48f, w * 0.88f, h * 0.50f)
-                    quadraticTo(w * 0.52f, h * 0.52f, w * 0.50f, h * 0.88f)
-                    quadraticTo(w * 0.48f, h * 0.52f, w * 0.12f, h * 0.50f)
-                    quadraticTo(w * 0.48f, h * 0.48f, w * 0.50f, h * 0.12f)
+                    moveTo(w * 0.46f, h * 0.12f)
+                    quadraticTo(w * 0.49f, h * 0.47f, w * 0.84f, h * 0.50f)
+                    quadraticTo(w * 0.49f, h * 0.53f, w * 0.46f, h * 0.88f)
+                    quadraticTo(w * 0.43f, h * 0.53f, w * 0.08f, h * 0.50f)
+                    quadraticTo(w * 0.43f, h * 0.47f, w * 0.46f, h * 0.12f)
                     close()
                 }
-                drawPath(star, tint, style = stroke)
+                if (filled) drawPath(star, tint) else drawPath(star, tint, style = stroke)
+                val mini = Path().apply {
+                    moveTo(w * 0.80f, h * 0.14f)
+                    quadraticTo(w * 0.81f, h * 0.25f, w * 0.92f, h * 0.26f)
+                    quadraticTo(w * 0.81f, h * 0.27f, w * 0.80f, h * 0.38f)
+                    quadraticTo(w * 0.79f, h * 0.27f, w * 0.68f, h * 0.26f)
+                    quadraticTo(w * 0.79f, h * 0.25f, w * 0.80f, h * 0.14f)
+                    close()
+                }
+                drawPath(mini, tint)
             }
 
             TelegramGlyph.MAGPIE_GATEWAY -> {
@@ -548,13 +621,39 @@ fun TelegramIcon(
                     lineTo(w * 0.14f, h * 0.78f)
                     close()
                 }
-                drawPath(p, tint, style = stroke)
+                if (filled) drawPath(p, tint) else drawPath(p, tint, style = stroke)
             }
 
             TelegramGlyph.ARCHIVE -> {
-                drawRoundRect(tint, Offset(w * 0.14f, h * 0.20f), Size(w * 0.72f, h * 0.16f), CornerRadius(w * 0.05f, w * 0.05f), style = stroke)
-                drawRoundRect(tint, Offset(w * 0.20f, h * 0.36f), Size(w * 0.60f, h * 0.44f), CornerRadius(w * 0.06f, w * 0.06f), style = stroke)
-                drawLine(tint, Offset(w * 0.40f, h * 0.54f), Offset(w * 0.60f, h * 0.54f), sw, StrokeCap.Round)
+                if (filled) {
+                    drawRoundRect(tint, Offset(w * 0.13f, h * 0.19f), Size(w * 0.74f, h * 0.16f), CornerRadius(w * 0.05f, w * 0.05f))
+                    val box = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.19f,
+                                top = h * 0.39f,
+                                right = w * 0.81f,
+                                bottom = h * 0.82f,
+                                cornerRadius = CornerRadius(w * 0.07f, w * 0.07f),
+                            ),
+                        )
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.38f,
+                                top = h * 0.52f,
+                                right = w * 0.62f,
+                                bottom = h * 0.59f,
+                                cornerRadius = CornerRadius(w * 0.03f, w * 0.03f),
+                            ),
+                        )
+                    }
+                    drawPath(box, tint)
+                } else {
+                    drawRoundRect(tint, Offset(w * 0.14f, h * 0.20f), Size(w * 0.72f, h * 0.16f), CornerRadius(w * 0.05f, w * 0.05f), style = stroke)
+                    drawRoundRect(tint, Offset(w * 0.20f, h * 0.36f), Size(w * 0.60f, h * 0.44f), CornerRadius(w * 0.06f, w * 0.06f), style = stroke)
+                    drawLine(tint, Offset(w * 0.40f, h * 0.54f), Offset(w * 0.60f, h * 0.54f), sw, StrokeCap.Round)
+                }
             }
 
             TelegramGlyph.MORE_VERT -> {
@@ -615,33 +714,68 @@ fun TelegramIcon(
                     lineTo(w * 0.26f, h * 0.84f)
                     close()
                 }
-                drawPath(p, tint, style = stroke)
+                if (filled) drawPath(p, tint) else drawPath(p, tint, style = stroke)
             }
 
             TelegramGlyph.CONTACTS -> {
-                drawCircle(tint, radius = w * 0.16f, center = Offset(w * 0.50f, h * 0.34f), style = stroke)
-                drawArc(
-                    tint,
-                    startAngle = 180f,
-                    sweepAngle = 180f,
-                    useCenter = false,
-                    topLeft = Offset(w * 0.20f, h * 0.56f),
-                    size = Size(w * 0.60f, h * 0.36f),
-                    style = stroke,
-                )
+                if (filled) {
+                    drawCircle(tint, radius = w * 0.175f, center = Offset(w * 0.50f, h * 0.31f))
+                    val shoulders = Path().apply {
+                        moveTo(w * 0.18f, h * 0.84f)
+                        cubicTo(w * 0.18f, h * 0.60f, w * 0.31f, h * 0.53f, w * 0.50f, h * 0.53f)
+                        cubicTo(w * 0.69f, h * 0.53f, w * 0.82f, h * 0.60f, w * 0.82f, h * 0.84f)
+                        quadraticTo(w * 0.82f, h * 0.87f, w * 0.78f, h * 0.87f)
+                        lineTo(w * 0.22f, h * 0.87f)
+                        quadraticTo(w * 0.18f, h * 0.87f, w * 0.18f, h * 0.84f)
+                        close()
+                    }
+                    drawPath(shoulders, tint)
+                } else {
+                    drawCircle(tint, radius = w * 0.16f, center = Offset(w * 0.50f, h * 0.32f), style = stroke)
+                    val shoulders = Path().apply {
+                        moveTo(w * 0.20f, h * 0.83f)
+                        cubicTo(w * 0.20f, h * 0.61f, w * 0.33f, h * 0.55f, w * 0.50f, h * 0.55f)
+                        cubicTo(w * 0.67f, h * 0.55f, w * 0.80f, h * 0.61f, w * 0.80f, h * 0.83f)
+                    }
+                    drawPath(shoulders, tint, style = stroke)
+                }
             }
 
             TelegramGlyph.SETTINGS_GEAR -> {
-                drawCircle(tint, radius = w * 0.18f, center = Offset(w * 0.50f, h * 0.50f), style = stroke)
-                for (k in 0 until 8) {
-                    val a = k * (PI / 4.0)
-                    drawLine(
-                        tint,
-                        Offset(w * 0.50f + (cos(a) * w * 0.24f).toFloat(), h * 0.50f + (sin(a) * h * 0.24f).toFloat()),
-                        Offset(w * 0.50f + (cos(a) * w * 0.38f).toFloat(), h * 0.50f + (sin(a) * h * 0.38f).toFloat()),
-                        sw * 1.15f,
-                        StrokeCap.Round,
-                    )
+                // Proper 8-tooth scalloped iOS SF-Symbol gear silhouette with EvenOdd center cutout
+                val teeth = 8
+                val outerR = w * 0.415f
+                val innerR = w * 0.315f
+                val holeR = w * 0.145f
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val gear = Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    val step = (2.0 * PI) / teeth
+                    for (k in 0 until teeth) {
+                        val a0 = k * step - step * 0.22
+                        val a1 = k * step + step * 0.22
+                        val a2 = k * step + step * 0.34
+                        val a3 = (k + 1) * step - step * 0.34
+                        val p0 = Offset(cx + (cos(a0) * outerR).toFloat(), cy + (sin(a0) * outerR).toFloat())
+                        val p1 = Offset(cx + (cos(a1) * outerR).toFloat(), cy + (sin(a1) * outerR).toFloat())
+                        val p2 = Offset(cx + (cos(a2) * innerR).toFloat(), cy + (sin(a2) * innerR).toFloat())
+                        val p3 = Offset(cx + (cos(a3) * innerR).toFloat(), cy + (sin(a3) * innerR).toFloat())
+                        if (k == 0) moveTo(p0.x, p0.y) else lineTo(p0.x, p0.y)
+                        lineTo(p1.x, p1.y)
+                        lineTo(p2.x, p2.y)
+                        lineTo(p3.x, p3.y)
+                    }
+                    close()
+                    if (filled) {
+                        addOval(Rect(cx - holeR, cy - holeR, cx + holeR, cy + holeR))
+                    }
+                }
+                if (filled) {
+                    drawPath(gear, tint)
+                } else {
+                    drawPath(gear, tint, style = stroke)
+                    drawCircle(tint, radius = holeR, center = Offset(cx, cy), style = stroke)
                 }
             }
 
@@ -676,18 +810,19 @@ fun TelegramIcon(
             }
 
             TelegramGlyph.CHAT_BUBBLE -> {
+                // Smooth Telegram iOS rounded chat bubble with graceful bottom-left curved tail
                 val p = Path().apply {
-                    moveTo(w * 0.50f, h * 0.16f)
-                    cubicTo(w * 0.76f, h * 0.16f, w * 0.88f, h * 0.30f, w * 0.88f, h * 0.48f)
-                    cubicTo(w * 0.88f, h * 0.66f, w * 0.76f, h * 0.80f, w * 0.50f, h * 0.80f)
-                    lineTo(w * 0.32f, h * 0.80f)
-                    lineTo(w * 0.16f, h * 0.88f)
-                    lineTo(w * 0.22f, h * 0.72f)
-                    cubicTo(w * 0.14f, h * 0.65f, w * 0.12f, h * 0.57f, w * 0.12f, h * 0.48f)
-                    cubicTo(w * 0.12f, h * 0.30f, w * 0.24f, h * 0.16f, w * 0.50f, h * 0.16f)
+                    moveTo(w * 0.50f, h * 0.15f)
+                    cubicTo(w * 0.75f, h * 0.15f, w * 0.89f, h * 0.29f, w * 0.89f, h * 0.48f)
+                    cubicTo(w * 0.89f, h * 0.67f, w * 0.75f, h * 0.81f, w * 0.50f, h * 0.81f)
+                    cubicTo(w * 0.43f, h * 0.81f, w * 0.37f, h * 0.80f, w * 0.31f, h * 0.78f)
+                    quadraticTo(w * 0.22f, h * 0.85f, w * 0.13f, h * 0.86f)
+                    quadraticTo(w * 0.19f, h * 0.79f, w * 0.20f, h * 0.71f)
+                    cubicTo(w * 0.14f, h * 0.65f, w * 0.11f, h * 0.57f, w * 0.11f, h * 0.48f)
+                    cubicTo(w * 0.11f, h * 0.29f, w * 0.25f, h * 0.15f, w * 0.50f, h * 0.15f)
                     close()
                 }
-                drawPath(p, tint, style = stroke)
+                if (filled) drawPath(p, tint) else drawPath(p, tint, style = stroke)
             }
 
             TelegramGlyph.COMPOSE_SQUARE_PEN -> {
@@ -751,9 +886,27 @@ fun TelegramIcon(
             }
 
             TelegramGlyph.INFO_CIRCLE -> {
-                drawCircle(tint, w * 0.36f, Offset(w * 0.50f, h * 0.50f), style = stroke)
-                drawCircle(tint, sw * 0.65f, Offset(w * 0.50f, h * 0.34f))
-                drawLine(tint, Offset(w * 0.50f, h * 0.46f), Offset(w * 0.50f, h * 0.68f), sw, StrokeCap.Round)
+                if (filled) {
+                    val info = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addOval(Rect(w * 0.13f, h * 0.13f, w * 0.87f, h * 0.87f))
+                        addOval(Rect(w * 0.45f, h * 0.28f, w * 0.55f, h * 0.38f))
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = w * 0.455f,
+                                top = h * 0.44f,
+                                right = w * 0.545f,
+                                bottom = h * 0.72f,
+                                cornerRadius = CornerRadius(w * 0.045f, w * 0.045f),
+                            ),
+                        )
+                    }
+                    drawPath(info, tint)
+                } else {
+                    drawCircle(tint, w * 0.36f, Offset(w * 0.50f, h * 0.50f), style = stroke)
+                    drawCircle(tint, sw * 0.65f, Offset(w * 0.50f, h * 0.34f))
+                    drawLine(tint, Offset(w * 0.50f, h * 0.46f), Offset(w * 0.50f, h * 0.68f), sw, StrokeCap.Round)
+                }
             }
 
             TelegramGlyph.MEDIA_PHOTO -> {
@@ -808,7 +961,7 @@ fun TelegramIcon(
                     lineTo(w * 0.30f, h * 0.56f)
                     close()
                 }
-                drawPath(bell, tint, style = stroke)
+                if (filled) drawPath(bell, tint) else drawPath(bell, tint, style = stroke)
                 drawArc(tint, 0f, 180f, false, Offset(w * 0.41f, h * 0.68f), Size(w * 0.18f, h * 0.14f), style = stroke)
             }
 
@@ -823,7 +976,7 @@ fun TelegramIcon(
                     lineTo(w * 0.30f, h * 0.56f)
                     close()
                 }
-                drawPath(bell, tint, style = stroke)
+                if (filled) drawPath(bell, tint) else drawPath(bell, tint, style = stroke)
                 drawLine(tint, Offset(w * 0.18f, h * 0.18f), Offset(w * 0.82f, h * 0.82f), sw, StrokeCap.Round)
             }
 

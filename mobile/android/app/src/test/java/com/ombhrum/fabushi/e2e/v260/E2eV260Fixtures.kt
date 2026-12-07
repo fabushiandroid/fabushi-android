@@ -92,7 +92,7 @@ internal class PureJvmMikaFixture(prefix: String = "fabushi-v260-mika-") : AutoC
     val store: ProviderStore = ProviderStore(
         dir = tempDir,
         cipher = AesGcmKeyCipher { aesKey },
-        userAgent = "FabushiE2e/2.7.0",
+        userAgent = "FabushiE2e/2.8.0",
     )
     val mikaApp: MikaApp = object : MikaApp() {
         override fun getFilesDir(): File = tempDir
@@ -407,7 +407,7 @@ internal fun canonicalGlobalDandelionPlugin(extraTools: List<MiniAppToolContract
         pluginId = "global-dharma",
         displayName = "全球法布施",
         description = "Global Dandelion MiniApp WebMCP plugin",
-        latestVersion = "2.7.0",
+        latestVersion = "2.8.0",
         tools = listOf(
             MiniAppToolContract("compat.packetInspect", "Inspect packet", "none", "Inspect Packet", """{"type":"object"}"""),
             MiniAppToolContract("config.check", "Check config", "none", "Check Config", """{"type":"object"}"""),
@@ -608,9 +608,9 @@ internal fun writeSyntheticApk(
 
 internal fun writeSyntheticReleaseBundle(
     dir: File,
-    tag: String = "v2.7.0",
-    version: String = "2.7.0",
-    versionCode: Int = 20700,
+    tag: String = "v2.8.0",
+    version: String = "2.8.0",
+    versionCode: Int = 20800,
     repository: String = "fabushiandroid/fabushi-android",
     apkMutator: (variant: String, file: File) -> Unit = { _, f -> writeSyntheticApk(f) },
     manifestMutator: (JSONObject) -> Unit = {},

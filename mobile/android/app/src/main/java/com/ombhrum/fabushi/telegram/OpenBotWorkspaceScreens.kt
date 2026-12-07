@@ -499,42 +499,25 @@ fun MarketplaceScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding(),
     ) {
-        // Top Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 22.dp)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isZh) "应用与智能体市场" else "Marketplace",
-                    color = palette.primaryText,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 19.sp,
-                )
-                Text(
-                    text = if (isZh) {
-                        "${mp.apps.size} 连接器 · ${mp.agents.size} 智能体 · ${mp.skills.size} 技能"
-                    } else {
-                        "${mp.apps.size} apps · ${mp.agents.size} agents · ${mp.skills.size} skills"
-                    },
-                    color = palette.groupedSecondaryText,
-                    fontSize = 12.sp,
-                )
-            }
-            IconButton(onClick = onRefresh) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+        TelegramNavHeader(
+            title = if (isZh) "应用与智能体市场" else "Marketplace",
+            subtitle = if (isZh) {
+                "${mp.apps.size} 连接器 · ${mp.agents.size} 智能体 · ${mp.skills.size} 技能"
+            } else {
+                "${mp.apps.size} apps · ${mp.agents.size} agents · ${mp.skills.size} skills"
+            },
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                IconButton(onClick = onRefresh) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
+        Spacer(Modifier.height(4.dp))
 
         if (mp.loading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
@@ -750,8 +733,7 @@ fun MarketplaceScreen(
                         val brandColor = remember(app.brandHex) { parseSafeHexColor(app.brandHex, palette.primaryAccent) }
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
@@ -855,8 +837,7 @@ fun MarketplaceScreen(
                     items(filteredAgents, key = { "agent-${it.slug}" }) { agent ->
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
@@ -918,8 +899,7 @@ fun MarketplaceScreen(
                         val installed = skill.slug in mp.installedSkillSlugs
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
@@ -1287,36 +1267,29 @@ fun UsageAndCreditsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 22.dp)
-            }
-            Text(
-                text = if (isZh) "用量报表与积分" else "Usage & Credits",
-                color = palette.primaryText,
-                fontWeight = FontWeight.Bold,
-                fontSize = 19.sp,
-                modifier = Modifier.weight(1f),
-            )
-            if (onOpenBilling != null) {
-                TextButton(onClick = onOpenBilling) {
-                    Text(if (isZh) "订阅计费" else "Billing", color = palette.primaryAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        TelegramNavHeader(
+            title = if (isZh) "用量报表与积分" else "Usage & Credits",
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                if (onOpenBilling != null) {
+                    TextButton(onClick = onOpenBilling) {
+                        Text(
+                            text = if (isZh) "计费" else "Billing",
+                            color = palette.topBarActionColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
-            }
-            IconButton(onClick = onRefresh) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+                IconButton(onClick = onRefresh) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
 
         if (uc.loading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
@@ -1402,8 +1375,7 @@ fun UsageAndCreditsScreen(
             // Interactive Daily Bar Chart (Canvas with tap-to-inspect)
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = palette.groupedRowBg,
-                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                color = palette.insetCardBg,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1481,8 +1453,7 @@ fun UsageAndCreditsScreen(
             if (uc.providers.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = palette.groupedRowBg,
-                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    color = palette.insetCardBg,
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -1511,8 +1482,7 @@ fun UsageAndCreditsScreen(
             // Wallet Balance & Recent Transactions
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = palette.groupedRowBg,
-                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                color = palette.insetCardBg,
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1576,9 +1546,8 @@ private fun UsageKpiCard(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        color = palette.groupedRowBg,
-        border = BorderStroke(0.6.dp, palette.groupedBorder),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.insetCardBg,
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(text = title, color = palette.groupedSecondaryText, fontSize = 12.sp)
@@ -1653,35 +1622,23 @@ fun RoutinesAndTasksScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding()
             .testTag("workflows-routines-screen"),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 22.dp)
-            }
-            Text(
-                text = if (isZh) "工作流、纯脚本定时与任务" else "Workflows, Schedules & Tasks",
-                color = palette.primaryText,
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(onClick = { scheduleValidationError = null; showCreateDialog = true }) {
-                TelegramIcon(TelegramGlyph.PLUS, tint = palette.primaryAccent, size = 20.dp)
-            }
-            IconButton(onClick = { onRefresh(); onRefreshWorkflows() }) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+        TelegramNavHeader(
+            title = if (isZh) "工作流与定时任务" else "Workflows & Tasks",
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                IconButton(onClick = { scheduleValidationError = null; showCreateDialog = true }) {
+                    TelegramIcon(TelegramGlyph.PLUS, tint = palette.topBarActionColor, size = 20.dp)
+                }
+                IconButton(onClick = { onRefresh(); onRefreshWorkflows() }) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
 
         if (rt.loading || wfState.loading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
@@ -1698,8 +1655,7 @@ fun RoutinesAndTasksScreen(
             item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = palette.groupedRowBg,
-                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    color = palette.insetCardBg,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1887,8 +1843,7 @@ fun RoutinesAndTasksScreen(
                     val isWorkflowMode = job.executionMode.equals("workflow", ignoreCase = true)
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = palette.groupedRowBg,
-                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        color = palette.insetCardBg,
                         modifier = Modifier.testTag("cron-job-card-${job.id}"),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2070,8 +2025,7 @@ fun RoutinesAndTasksScreen(
                     val runs = wfState.runsByWorkflowId[wf.id].orEmpty()
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = palette.groupedRowBg,
-                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        color = palette.insetCardBg,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("workflow-card-${wf.id}"),
@@ -2274,8 +2228,7 @@ fun RoutinesAndTasksScreen(
             item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = palette.groupedRowBg,
-                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    color = palette.insetCardBg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("schedule-preview-card"),
@@ -2364,8 +2317,7 @@ fun RoutinesAndTasksScreen(
                 items(state.cloudComputer.globalTasks, key = { "wf-${it.id}" }) { wf ->
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = palette.groupedRowBg,
-                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        color = palette.insetCardBg,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2401,8 +2353,7 @@ fun RoutinesAndTasksScreen(
                     val isMika = task.kind == BackgroundTaskKind.MIKA_PHONE
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = palette.groupedRowBg,
-                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        color = palette.insetCardBg,
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
@@ -3474,7 +3425,7 @@ fun InChatBrowserSheet(
 }
 
 // ============================================================================
-// 6. Post-Update What's New Sheet (Desktop v2.7.1 parity -> Android v2.7.0)
+// 6. Post-Update What's New Sheet (Desktop v2.7.1 parity -> Android v2.8.0)
 // ============================================================================
 
 @Composable

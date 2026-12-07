@@ -1,7 +1,11 @@
 package com.ombhrum.fabushi.telegram
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -10,11 +14,12 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -47,10 +53,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,9 +67,11 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
- * Apple iOS Grouped Inset Settings Screen (`F15`, `F02`, `F10`, `F34`):
- * Features truthful authenticated profile, Multi-Account Plush Switcher, real server active sessions,
- * working Sign Out, live `zh-CN` <-> `en-US` switching, 4-tab Appearance Studio + Custom JSON Themes,
+ * Telegram iOS-Grade Grouped Inset Settings Screen (`F15`, `F02`, `F10`, `F34`):
+ * Features centered 88dp Profile Hero with QR + Edit, collapsible Multi-Account Switcher,
+ * borderless iOS Inset Grouped cards prioritizing Core Messaging settings first and
+ * Ecosystem & AI tools neatly grouped below, truthful authenticated sessions, Sign Out,
+ * live `zh-CN` <-> `en-US` switching, 4-tab Appearance Studio + Custom JSON Themes,
  * haptics & reduced-motion controls, and real `cacheDir` measurement/clearing.
  */
 @Composable
@@ -149,7 +158,7 @@ fun TelegramSettingsScreen(
         label = "settingsPageTransition",
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.groupedBackground)
+            .background(palette.insetGroupedCanvasBg)
             .testTag("telegram-settings-screen"),
     ) { targetPage ->
         Column(modifier = Modifier.fillMaxSize()) {
@@ -179,7 +188,7 @@ fun TelegramSettingsScreen(
                     onClearExtensionSignInSnooze = onClearExtensionSignInSnooze,
                 )
             } else {
-                AppleSubPageHeader(
+                TelegramNavHeader(
                     title = localizedPageTitle(targetPage, strings),
                     backLabel = strings.settingsTitle,
                     onBack = { onSelectPage(TelegramSettingsPage.OVERVIEW) },
@@ -258,45 +267,6 @@ private fun localizedPageTitle(page: TelegramSettingsPage, strings: AppleUiStrin
 }
 
 @Composable
-private fun AppleSubPageHeader(
-    title: String,
-    backLabel: String,
-    onBack: () -> Unit,
-) {
-    val palette = LocalTelegramPalette.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.topBarBackground)
-            .statusBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onBack)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TelegramIcon(TelegramGlyph.CHEVRON_LEFT, tint = palette.topBarActionColor, size = 18.dp)
-            Spacer(Modifier.width(2.dp))
-            Text(backLabel, color = palette.topBarActionColor, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-        }
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = title,
-            color = palette.topBarContent,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-    TelegramHairlineDivider()
-}
-
-@Composable
 private fun SettingsOverviewContent(
     state: TelegramUiState,
     updateState: AndroidUpdateUiState?,
@@ -323,47 +293,126 @@ private fun SettingsOverviewContent(
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
+    val context = LocalContext.current
     val account = state.activeAccount
     var showAddAccountDialog by remember { mutableStateOf(false) }
+    var showProfileQrDialog by remember { mutableStateOf(false) }
+    var accountsExpanded by remember { mutableStateOf(false) }
+
+    val displayName = account?.displayName?.takeIf { it.isNotBlank() }
+        ?: if (state.offlineLocalMode) strings.offlineMode else strings.signedOutTitle
+    val formattedHandle = account?.username?.takeIf { it.isNotBlank() }?.let {
+        if (it.startsWith("@")) it else "@$it"
+    }
+    val detailParts = listOfNotNull(
+        formattedHandle,
+        account?.phone?.takeIf { it.isNotBlank() },
+    )
+    val heroSubtitle = if (detailParts.isNotEmpty()) {
+        detailParts.joinToString(" · ")
+    } else if (state.isAuthenticated) {
+        account?.bio?.takeIf { it.isNotBlank() } ?: state.serverEndpoint
+    } else {
+        state.serverEndpoint
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // iOS Large Title Header
+        // Authentic Telegram iOS Profile Hero: top-left QR, top-right Edit, centered 88dp avatar + bold name + muted @handle · phone
         item {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(top = 8.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .statusBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    text = strings.settingsTitle,
-                    color = palette.primaryText,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (state.isAuthenticated) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (state.serverWsConnected) palette.secretGreen.copy(alpha = 0.14f) else palette.inputBg,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .clickable { showProfileQrDialog = true }
+                            .testTag("settings-qr-button"),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = if (state.serverWsConnected) {
-                                if (strings.isEnglish) "Connected" else "已连接"
-                            } else {
-                                if (strings.isEnglish) "Reconnecting" else "同步中"
-                            },
-                            color = if (state.serverWsConnected) palette.statusGreenText else palette.secondaryText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        TelegramIcon(
+                            glyph = TelegramGlyph.QR_CODE,
+                            tint = palette.topBarActionColor,
+                            size = 22.dp,
                         )
                     }
+                    if (state.isAuthenticated && !state.serverWsConnected) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.insetCardBg,
+                        ) {
+                            Text(
+                                text = if (strings.isEnglish) "Connecting…" else "同步中…",
+                                color = palette.secondaryText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+                    Text(
+                        text = if (strings.isEnglish) "Edit" else "编辑",
+                        color = palette.topBarActionColor,
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectPage(TelegramSettingsPage.PROFILE_BIO) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .testTag("settings-edit-profile-button"),
+                    )
+                }
+
+                Spacer(Modifier.height(4.dp))
+
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onSelectPage(TelegramSettingsPage.PROFILE_BIO) }
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    TelegramAvatar(
+                        idSeed = account?.id ?: "account-none",
+                        title = displayName,
+                        size = 88.dp,
+                        online = state.isAuthenticated && state.serverWsConnected,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = displayName,
+                        color = palette.primaryText,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = heroSubtitle,
+                        color = palette.secondaryText,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -382,266 +431,140 @@ private fun SettingsOverviewContent(
             }
         }
 
-        // Top Profile Card (truthful account details, zero fake "@fabushi" or "+86" fallbacks)
-        item {
-            SettingsInsetGroup {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelectPage(TelegramSettingsPage.PROFILE_BIO) }
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val displayName = account?.displayName?.takeIf { it.isNotBlank() }
-                        ?: if (state.offlineLocalMode) strings.offlineMode else strings.signedOutTitle
-                    TelegramAvatar(
-                        idSeed = account?.id ?: "account-none",
-                        title = displayName,
-                        size = 58.dp,
-                        online = state.isAuthenticated && state.serverWsConnected,
-                    )
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+        // Collapsible Compact Multi-Account Switcher — ONLY rendered as its own card when `accounts.size > 1`
+        if (state.accounts.size > 1) {
+            item {
+                SettingsInsetGroup(modifier = Modifier.testTag("settings-accounts-group")) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { accountsExpanded = !accountsExpanded }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        FlowerFruitPlushAvatar(
+                            seed = account?.id ?: state.activeAccountId,
+                            size = 29.dp,
+                            ringKind = null,
+                            isDark = palette.isDark,
+                            reducedMotion = state.themeSettings.chatDetails.reducedMotion,
+                        )
                         Text(
-                            text = displayName,
+                            text = if (strings.isEnglish) {
+                                "Accounts (${state.accounts.size})"
+                            } else {
+                                "多账号切换 (${state.accounts.size})"
+                            },
                             color = palette.primaryText,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
                         )
-                        val detailParts = listOfNotNull(
-                            account?.username?.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" },
-                            account?.phone?.takeIf { it.isNotBlank() },
-                        )
-                        val subtitle = if (detailParts.isNotEmpty()) {
-                            detailParts.joinToString(" · ")
-                        } else if (state.isAuthenticated) {
-                            account?.bio?.takeIf { it.isNotBlank() } ?: state.serverEndpoint
-                        } else {
-                            state.serverEndpoint
-                        }
-                        Text(
-                            text = subtitle,
-                            color = palette.secondaryText,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        TelegramIcon(
+                            glyph = if (accountsExpanded) TelegramGlyph.CHEVRON_DOWN else TelegramGlyph.CHEVRON_RIGHT,
+                            tint = palette.hintText,
+                            size = 13.dp,
                         )
                     }
-                    TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 15.dp)
-                }
-            }
-        }
-
-        // Multi-Account Plush Switcher Inset Group (`F10`, up to 4 accounts)
-        item {
-            SettingsInsetGroup {
-                Column(modifier = Modifier.testTag("settings-accounts-group")) {
-                    state.accounts.forEachIndexed { idx, acc ->
-                        val isActive = acc.id == state.activeAccountId
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSwitchAccount(acc.id) }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            FlowerFruitPlushAvatar(
-                                seed = acc.id,
-                                size = 34.dp,
-                                ringKind = null,
-                                isDark = palette.isDark,
-                                reducedMotion = state.themeSettings.chatDetails.reducedMotion,
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = acc.displayName.ifBlank { acc.username.ifBlank { acc.id } },
-                                    color = palette.primaryText,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val sub = acc.username.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" }
-                                    ?: acc.phone.takeIf { it.isNotBlank() }
-                                if (sub != null) {
-                                    Text(text = sub, color = palette.secondaryText, fontSize = 11.sp, maxLines = 1)
+                    AnimatedVisibility(visible = accountsExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            SettingsRowDivider()
+                            state.accounts.forEachIndexed { idx, acc ->
+                                val isActive = acc.id == state.activeAccountId
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onSwitchAccount(acc.id) }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    FlowerFruitPlushAvatar(
+                                        seed = acc.id,
+                                        size = 32.dp,
+                                        ringKind = null,
+                                        isDark = palette.isDark,
+                                        reducedMotion = state.themeSettings.chatDetails.reducedMotion,
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = acc.displayName.ifBlank { acc.username.ifBlank { acc.id } },
+                                            color = palette.primaryText,
+                                            fontSize = 15.sp,
+                                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val sub = acc.username.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" }
+                                            ?: acc.phone.takeIf { it.isNotBlank() }
+                                        if (sub != null) {
+                                            Text(text = sub, color = palette.secondaryText, fontSize = 12.sp, maxLines = 1)
+                                        }
+                                    }
+                                    if (isActive) {
+                                        TelegramIcon(TelegramGlyph.CHECK_CIRCLE, tint = palette.primaryAccent, size = 18.dp)
+                                    }
+                                }
+                                if (idx < state.accounts.lastIndex || state.accounts.size < 4) {
+                                    SettingsRowDivider()
                                 }
                             }
-                            if (isActive) {
-                                TelegramIcon(TelegramGlyph.CHECK_CIRCLE, tint = palette.primaryAccent, size = 18.dp)
+                            if (state.accounts.size < 4) {
+                                SettingsAddAccountRow(
+                                    count = state.accounts.size,
+                                    isEnglish = strings.isEnglish,
+                                    onClick = { showAddAccountDialog = true },
+                                )
                             }
-                        }
-                        if (idx < state.accounts.lastIndex || state.accounts.size < 4) {
-                            SettingsRowDivider()
-                        }
-                    }
-                    if (state.accounts.size < 4) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showAddAccountDialog = true }
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(29.dp)
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(palette.primaryAccent),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TelegramIcon(TelegramGlyph.PLUS, tint = Color.White, size = 16.dp)
-                            }
-                            Text(
-                                text = if (strings.isEnglish) "Add Account (${state.accounts.size}/4)" else "添加账号 (${state.accounts.size}/4)",
-                                color = palette.primaryAccent,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
                         }
                     }
                 }
             }
-            if (showAddAccountDialog) {
-                MultiAccountAddDialog(
-                    onDismiss = { showAddAccountDialog = false },
-                    onAddAccount = { name, phone, uname ->
-                        onAddAccount(name, phone, uname)
-                        showAddAccountDialog = false
-                    },
-                )
-            }
         }
 
-        // OpenBot Workspace & Desktop v2.2.6+ Super-App Group
-        item {
-            val syncedBilling = state.billingState.takeIf { it.lastSyncedAtMs > 0L }
-            val billingTrailing = if (syncedBilling != null) {
-                "${syncedBilling.activePlanId.uppercase()} · ${formatBillingCents(syncedBilling.creditBalanceCents, syncedBilling.currency)}"
-            } else ""
-            SettingsInsetGroup {
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.TON_DIAMOND,
-                    badgeColor = Color(0xFF0A84FF),
-                    title = if (strings.isEnglish) "Subscriptions & Billing" else "订阅套餐与多通道计费",
-                    trailingValue = billingTrailing,
-                    onClick = onOpenBilling,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.SHARE_IOS,
-                    badgeColor = Color(0xFF0066CC),
-                    title = if (strings.isEnglish) "Community (Bluesky)" else "Bluesky 社区动态",
-                    trailingValue = state.communityState.unreadNotificationCount.takeIf { it > 0 }?.toString().orEmpty(),
-                    onClick = onOpenCommunity,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.MUSIC_NOTE,
-                    badgeColor = Color(0xFFFF2D55),
-                    title = if (strings.isEnglish) "Content Hub" else "内容与创作中心",
-                    trailingValue = if (state.contentHubState.nowPlaying != null) "♪" else "",
-                    onClick = onOpenContentHub,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.BELL,
-                    badgeColor = Color(0xFFFF9500),
-                    title = if (strings.isEnglish) "Orca Inbox & Gallery" else "Orca 收件箱与 24 模板",
-                    trailingValue = state.orcaInboxState.needsYouItems.size.takeIf { it > 0 }?.toString().orEmpty(),
-                    onClick = onOpenOrca,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.BOT_ROBOT,
-                    badgeColor = Color(0xFF126FD4),
-                    title = if (strings.isEnglish) "Marketplace" else "应用与智能体市场",
-                    trailingValue = state.marketplace.connections.size.takeIf { it > 0 }?.toString().orEmpty(),
-                    onClick = onOpenMarketplace,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.HERMES_SPARK,
-                    badgeColor = Color(0xFF0D9655),
-                    title = if (strings.isEnglish) "Usage & Credits" else "用量报表与积分",
-                    trailingValue = ContextUsageEngine.formatCompactTokens(state.usageCredits.totals.processedTokens, !strings.isEnglish),
-                    onClick = onOpenUsage,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.CLOCK_SENDING,
-                    badgeColor = Color(0xFFD2550A),
-                    title = if (strings.isEnglish) "Routines & Tasks" else "定时任务与审批",
-                    trailingValue = state.routinesTasks.routines.size.takeIf { it > 0 }?.toString().orEmpty(),
-                    onClick = onOpenRoutines,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.SUN,
-                    badgeColor = Color(0xFF7442D1),
-                    title = if (strings.isEnglish) "What's New" else "版本更新亮点",
-                    trailingValue = "v${FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION}",
-                    onClick = onOpenWhatsNew,
-                )
-            }
-        }
-
-        // Group 1: Account & Security
+        // Core Messaging Group 1: Add Account (single-account mode), Profile, Devices & Sessions, Chat Folders
         item {
             SettingsInsetGroup {
+                if (state.accounts.size <= 1 && state.accounts.size < 4) {
+                    SettingsAddAccountRow(
+                        count = state.accounts.size,
+                        isEnglish = strings.isEnglish,
+                        onClick = { showAddAccountDialog = true },
+                        modifier = Modifier.testTag("settings-accounts-group"),
+                    )
+                    SettingsRowDivider()
+                }
                 SettingsInsetRow(
                     glyph = TelegramGlyph.CONTACTS,
                     badgeColor = Color(0xFF007AFF),
                     title = strings.settingsProfile,
-                    trailingValue = account?.username?.takeIf { it.isNotBlank() }.orEmpty(),
+                    trailingValue = formattedHandle.orEmpty(),
                     onClick = { onSelectPage(TelegramSettingsPage.PROFILE_BIO) },
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
                     glyph = TelegramGlyph.CLOUD_COMPUTER,
-                    badgeColor = Color(0xFF5856D6),
+                    badgeColor = Color(0xFFFF9500),
                     title = strings.settingsActiveSessions,
                     trailingValue = if (state.isAuthenticated) "${state.serverSessions.size}" else "—",
                     onClick = { onSelectPage(TelegramSettingsPage.DEVICES_SESSIONS) },
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
-                    glyph = TelegramGlyph.LOCK_CLOSED,
-                    badgeColor = Color(0xFF34C759),
-                    title = strings.settingsPrivacySecurity,
-                    trailingValue = if (state.passcodeConfigured) {
-                        if (strings.isEnglish) "Locked" else "已开启"
-                    } else {
-                        if (strings.isEnglish) "Off" else "未设置"
-                    },
-                    onClick = { onSelectPage(TelegramSettingsPage.PRIVACY_SECURITY) },
+                    glyph = TelegramGlyph.FOLDER,
+                    badgeColor = Color(0xFF30B0C7),
+                    title = strings.settingsFolders,
+                    trailingValue = "${state.folderTabs.size}",
+                    onClick = { onSelectPage(TelegramSettingsPage.CHAT_FOLDERS) },
                 )
             }
         }
 
-        // Group 2: Appearance, Language, Notifications & Folders
+        // Core Messaging Group 2: Notifications, Privacy & Security, Data & Storage, Appearance, Power Saving, Language, Server & Proxy
         item {
+            val cacheLabel = if (state.storageCacheMb <= 0.0) "0 MB" else "%.2f MB".format(state.storageCacheMb)
             SettingsInsetGroup {
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.SUN,
-                    badgeColor = Color(0xFFAF52DE),
-                    title = strings.settingsAppearance,
-                    trailingValue = state.themeSettings.preset.label,
-                    onClick = { onSelectPage(TelegramSettingsPage.CHAT_THEMES) },
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.TRANSLATE,
-                    badgeColor = Color(0xFF5AC8FA),
-                    title = strings.settingsLanguage,
-                    trailingValue = if (isEnglishLanguage(state.uiLanguage)) "English" else "简体中文",
-                    onClick = { onSelectPage(TelegramSettingsPage.LANGUAGE_TRANSLATE) },
-                )
-                SettingsRowDivider()
                 SettingsInsetRow(
                     glyph = TelegramGlyph.BELL,
                     badgeColor = Color(0xFFFF3B30),
@@ -655,70 +578,178 @@ private fun SettingsOverviewContent(
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
-                    glyph = TelegramGlyph.FOLDER,
-                    badgeColor = Color(0xFFFF9500),
-                    title = strings.settingsFolders,
-                    trailingValue = "${state.folderTabs.size}",
-                    onClick = { onSelectPage(TelegramSettingsPage.CHAT_FOLDERS) },
+                    glyph = TelegramGlyph.LOCK_CLOSED,
+                    badgeColor = Color(0xFF8E8E93),
+                    title = strings.settingsPrivacySecurity,
+                    trailingValue = if (state.passcodeConfigured) {
+                        if (strings.isEnglish) "On" else "已开启"
+                    } else {
+                        if (strings.isEnglish) "Off" else "未设置"
+                    },
+                    onClick = { onSelectPage(TelegramSettingsPage.PRIVACY_SECURITY) },
                 )
-            }
-        }
-
-        // Group 3: Storage, Server, Wallet, Dharma & Power
-        item {
-            SettingsInsetGroup {
-                val cacheLabel = if (state.storageCacheMb <= 0.0) "0 MB" else "%.2f MB".format(state.storageCacheMb)
+                SettingsRowDivider()
                 SettingsInsetRow(
                     glyph = TelegramGlyph.DOCUMENT_FILE,
-                    badgeColor = Color(0xFF30B0C7),
+                    badgeColor = Color(0xFF34C759),
                     title = strings.settingsDataStorage,
                     trailingValue = cacheLabel,
                     onClick = { onSelectPage(TelegramSettingsPage.DATA_STORAGE) },
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
-                    glyph = TelegramGlyph.LINK_CHAIN,
-                    badgeColor = Color(0xFF8E8E93),
-                    title = strings.settingsServerProxy,
-                    trailingValue = state.serverEndpoint.removePrefix("http://").removePrefix("https://").take(22),
-                    onClick = { onSelectPage(TelegramSettingsPage.PROXY_SERVER) },
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.HERMES_SPARK,
-                    badgeColor = Color(0xFF7845D7),
-                    title = strings.settingsAiProviders,
-                    trailingValue = state.magpieGateway.presets.count { it.configured }.takeIf { it > 0 }?.toString().orEmpty(),
-                    onClick = { onSelectPage(TelegramSettingsPage.AI_PROVIDERS) },
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.TON_DIAMOND,
-                    badgeColor = Color(0xFF0098EA),
-                    title = strings.settingsTonWallet,
-                    trailingValue = if (state.tonWallet.initialized) {
-                        "%.2f TON".format(state.tonWallet.tonBalance)
-                    } else {
-                        if (strings.isEnglish) "Setup" else "未创建"
-                    },
-                    onClick = onOpenTonWallet,
-                )
-                SettingsRowDivider()
-                SettingsInsetRow(
-                    glyph = TelegramGlyph.DHARMA_WHEEL,
-                    badgeColor = Color(0xFFD99B26),
-                    title = strings.settingsGlobalDharma,
-                    trailingValue = if (state.globalDharma.myMeritPoints > 0) "${state.globalDharma.myMeritPoints}" else "",
-                    onClick = onOpenGlobalDharma,
+                    glyph = TelegramGlyph.SUN,
+                    badgeColor = Color(0xFF007AFF),
+                    title = strings.settingsAppearance,
+                    trailingValue = state.themeSettings.preset.label,
+                    onClick = { onSelectPage(TelegramSettingsPage.CHAT_THEMES) },
                 )
                 SettingsRowDivider()
                 SettingsInsetRow(
                     glyph = TelegramGlyph.MOON,
-                    badgeColor = Color(0xFF34C759),
+                    badgeColor = Color(0xFFFF9500),
                     title = strings.settingsPowerSaving,
                     trailingValue = "${state.powerSavingThreshold}%",
                     onClick = { onSelectPage(TelegramSettingsPage.POWER_SAVING) },
                 )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.TRANSLATE,
+                    badgeColor = Color(0xFFAF52DE),
+                    title = strings.settingsLanguage,
+                    trailingValue = if (isEnglishLanguage(state.uiLanguage)) "English" else "简体中文",
+                    onClick = { onSelectPage(TelegramSettingsPage.LANGUAGE_TRANSLATE) },
+                )
+                SettingsRowDivider()
+                SettingsInsetRow(
+                    glyph = TelegramGlyph.LINK_CHAIN,
+                    badgeColor = Color(0xFF5856D6),
+                    title = strings.settingsServerProxy,
+                    trailingValue = state.serverEndpoint.removePrefix("http://").removePrefix("https://").take(20),
+                    onClick = { onSelectPage(TelegramSettingsPage.PROXY_SERVER) },
+                )
+            }
+        }
+
+        // Ecosystem & AI Tools Section (neatly grouped below Core Messaging Settings)
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (strings.isEnglish) "AI & OPENBOT WORKSPACE" else "智能体与工作台",
+                    style = TelegramTypography.sectionHeader,
+                    color = palette.secondaryText,
+                    modifier = Modifier.padding(start = 14.dp),
+                )
+                SettingsInsetGroup {
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.HERMES_SPARK,
+                        badgeColor = Color(0xFF7845D7),
+                        title = strings.settingsAiProviders,
+                        trailingValue = state.magpieGateway.presets.count { it.configured }.takeIf { it > 0 }?.toString().orEmpty(),
+                        onClick = { onSelectPage(TelegramSettingsPage.AI_PROVIDERS) },
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.BOT_ROBOT,
+                        badgeColor = Color(0xFF126FD4),
+                        title = if (strings.isEnglish) "Marketplace" else "应用与智能体市场",
+                        trailingValue = state.marketplace.connections.size.takeIf { it > 0 }?.toString().orEmpty(),
+                        onClick = onOpenMarketplace,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.BELL,
+                        badgeColor = Color(0xFFFF9500),
+                        title = if (strings.isEnglish) "Orca Inbox & Gallery" else "Orca 收件箱与模板",
+                        trailingValue = state.orcaInboxState.needsYouItems.size.takeIf { it > 0 }?.toString().orEmpty(),
+                        onClick = onOpenOrca,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.CLOCK_SENDING,
+                        badgeColor = Color(0xFFD2550A),
+                        title = if (strings.isEnglish) "Routines & Tasks" else "定时任务与审批",
+                        trailingValue = state.routinesTasks.routines.size.takeIf { it > 0 }?.toString().orEmpty(),
+                        onClick = onOpenRoutines,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.POLL_BARS,
+                        badgeColor = Color(0xFF0D9655),
+                        title = if (strings.isEnglish) "Usage & Credits" else "用量报表与积分",
+                        trailingValue = ContextUsageEngine.formatCompactTokens(state.usageCredits.totals.processedTokens, !strings.isEnglish),
+                        onClick = onOpenUsage,
+                    )
+                }
+            }
+        }
+
+        // Wallet, Membership, Community & MiniApps
+        item {
+            val syncedBilling = state.billingState.takeIf { it.lastSyncedAtMs > 0L }
+            val billingTrailing = if (syncedBilling != null) {
+                "${syncedBilling.activePlanId.uppercase()} · ${formatBillingCents(syncedBilling.creditBalanceCents, syncedBilling.currency)}"
+            } else ""
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (strings.isEnglish) "WALLET, COMMUNITY & MINI APPS" else "钱包、社区与小程序",
+                    style = TelegramTypography.sectionHeader,
+                    color = palette.secondaryText,
+                    modifier = Modifier.padding(start = 14.dp),
+                )
+                SettingsInsetGroup {
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.TON_DIAMOND,
+                        badgeColor = Color(0xFF0098EA),
+                        title = strings.settingsTonWallet,
+                        trailingValue = if (state.tonWallet.initialized) {
+                            "%.2f TON".format(state.tonWallet.tonBalance)
+                        } else {
+                            if (strings.isEnglish) "Setup" else "未创建"
+                        },
+                        onClick = onOpenTonWallet,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.CHECK_CIRCLE,
+                        badgeColor = Color(0xFF0A84FF),
+                        title = if (strings.isEnglish) "Membership & Billing" else "会员订阅与计费",
+                        trailingValue = billingTrailing,
+                        onClick = onOpenBilling,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.SHARE_IOS,
+                        badgeColor = Color(0xFF0066CC),
+                        title = if (strings.isEnglish) "Community (Bluesky)" else "Bluesky 社区动态",
+                        trailingValue = state.communityState.unreadNotificationCount.takeIf { it > 0 }?.toString().orEmpty(),
+                        onClick = onOpenCommunity,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.MUSIC_NOTE,
+                        badgeColor = Color(0xFFFF2D55),
+                        title = if (strings.isEnglish) "Content Hub" else "内容与创作中心",
+                        trailingValue = if (state.contentHubState.nowPlaying != null) "♪" else "",
+                        onClick = onOpenContentHub,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.DHARMA_WHEEL,
+                        badgeColor = Color(0xFFD99B26),
+                        title = strings.settingsGlobalDharma,
+                        trailingValue = if (state.globalDharma.myMeritPoints > 0) "${state.globalDharma.myMeritPoints}" else "",
+                        onClick = onOpenGlobalDharma,
+                    )
+                    SettingsRowDivider()
+                    SettingsInsetRow(
+                        glyph = TelegramGlyph.MINI_APP_GRID,
+                        badgeColor = Color(0xFF7442D1),
+                        title = if (strings.isEnglish) "What's New" else "版本更新亮点",
+                        trailingValue = "v${FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION}",
+                        onClick = onOpenWhatsNew,
+                    )
+                }
             }
         }
 
@@ -727,13 +758,14 @@ private fun SettingsOverviewContent(
             item {
                 UpdateStatusCard(
                     updateState = updateState,
+                    isEnglish = strings.isEnglish,
                     onCheck = onCheckForUpdates,
                     onInstall = onDownloadAndInstallUpdate,
                 )
             }
         }
 
-        // Group 4: Sign Out (Destructive Red) or Sign In
+        // Sign Out (Destructive Red) or Sign In
         item {
             SettingsInsetGroup {
                 Box(
@@ -753,25 +785,126 @@ private fun SettingsOverviewContent(
                         Text(
                             text = if (state.isAuthenticated) strings.signOut else strings.signIn,
                             color = if (state.isAuthenticated) palette.destructiveRed else palette.primaryAccent,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
             }
         }
     }
+
+    if (showAddAccountDialog) {
+        MultiAccountAddDialog(
+            onDismiss = { showAddAccountDialog = false },
+            onAddAccount = { name, phone, uname ->
+                onAddAccount(name, phone, uname)
+                showAddAccountDialog = false
+            },
+        )
+    }
+
+    if (showProfileQrDialog) {
+        val qrPayload = formattedHandle?.let { "https://fabushi.app/$it" }
+            ?: account?.id?.takeIf { it.isNotBlank() }?.let { "fabushi://user/$it" }
+            ?: state.serverEndpoint
+        AlertDialog(
+            onDismissRequest = { showProfileQrDialog = false },
+            containerColor = palette.insetCardBg,
+            title = {
+                Text(
+                    text = displayName,
+                    color = palette.primaryText,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    QrCodeCanvas(payload = qrPayload, size = 192.dp)
+                    Text(
+                        text = formattedHandle ?: heroSubtitle,
+                        color = palette.primaryAccent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("fabushi_profile", formattedHandle ?: qrPayload))
+                        showProfileQrDialog = false
+                    },
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Copy" else "复制",
+                        color = palette.primaryAccent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProfileQrDialog = false }) {
+                    Text(strings.done, color = palette.secondaryText)
+                }
+            },
+        )
+    }
 }
 
 @Composable
-private fun SettingsInsetGroup(content: @Composable () -> Unit) {
+private fun SettingsAddAccountRow(
+    count: Int,
+    isEnglish: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalTelegramPalette.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(29.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(palette.primaryAccent),
+            contentAlignment = Alignment.Center,
+        ) {
+            TelegramIcon(TelegramGlyph.PLUS, tint = Color.White, size = 16.dp)
+        }
+        Text(
+            text = if (isEnglish) "Add Account ($count/4)" else "添加账号 ($count/4)",
+            color = palette.primaryAccent,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun SettingsInsetGroup(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
     val palette = LocalTelegramPalette.current
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = palette.modalBg,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.5.dp, palette.borderColor, RoundedCornerShape(12.dp)),
+        color = palette.insetCardBg,
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             content()
@@ -804,11 +937,12 @@ private fun SettingsInsetRow(
         ) {
             TelegramIcon(glyph = glyph, tint = Color.White, size = 16.dp)
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(14.dp))
         Text(
             text = title,
             color = palette.primaryText,
-            fontSize = 15.sp,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Normal,
             modifier = Modifier.weight(1f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -818,21 +952,22 @@ private fun SettingsInsetRow(
             Text(
                 text = trailingValue,
                 color = palette.secondaryText,
-                fontSize = 14.sp,
+                fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Spacer(Modifier.width(6.dp))
-        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
+        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
     }
 }
 
 @Composable
 private fun SettingsRowDivider() {
-    TelegramHairlineDivider(modifier = Modifier.padding(start = 55.dp))
+    TelegramHairlineDivider(modifier = Modifier.padding(start = 57.dp))
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsSubPageContent(
     page: TelegramSettingsPage,
@@ -990,14 +1125,7 @@ private fun SettingsSubPageContent(
                 }
                 item {
                     var vaultPassword by remember { mutableStateOf("") }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.modalBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(12.dp))
-                            .testTag("settings-user-vault-card"),
-                    ) {
+                    SettingsInsetGroup(modifier = Modifier.testTag("settings-user-vault-card")) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
                                 text = if (strings.isEnglish) "Split-Key User Vault" else "分片密钥保险库 (Split-Key Vault)",
@@ -1007,7 +1135,11 @@ private fun SettingsSubPageContent(
                             )
                             Text(
                                 text = if (state.userVault.initialized) {
-                                    "状态：已初始化 · ${state.userVault.kdfAlg} v${state.userVault.keyVersion} · 已加密 ${state.userVault.encryptedItemCount} 项"
+                                    if (strings.isEnglish) {
+                                        "Initialized · ${state.userVault.kdfAlg} v${state.userVault.keyVersion} · ${state.userVault.encryptedItemCount} encrypted items"
+                                    } else {
+                                        "状态：已初始化 · ${state.userVault.kdfAlg} v${state.userVault.keyVersion} · 已加密 ${state.userVault.encryptedItemCount} 项"
+                                    }
                                 } else {
                                     state.userVault.lastVaultMessage
                                 },
@@ -1390,11 +1522,15 @@ private fun SettingsSubPageContent(
                                 colors = inputColors,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChipToggle("私聊", includeContacts) { includeContacts = !includeContacts }
-                                FilterChipToggle("群组", includeGroups) { includeGroups = !includeGroups }
-                                FilterChipToggle("机器人", includeBots) { includeBots = !includeBots }
-                                FilterChipToggle("频道", includeChannels) { includeChannels = !includeChannels }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChipToggle(if (strings.isEnglish) "Private" else "私聊", includeContacts) { includeContacts = !includeContacts }
+                                FilterChipToggle(if (strings.isEnglish) "Groups" else "群组", includeGroups) { includeGroups = !includeGroups }
+                                FilterChipToggle(if (strings.isEnglish) "Bots" else "机器人", includeBots) { includeBots = !includeBots }
+                                FilterChipToggle(if (strings.isEnglish) "Channels" else "频道", includeChannels) { includeChannels = !includeChannels }
+                                FilterChipToggle(if (strings.isEnglish) "Exclude Muted" else "排除静音", excludeMuted) { excludeMuted = !excludeMuted }
                             }
                             Button(
                                 enabled = folderTitle.isNotBlank(),
@@ -1492,36 +1628,67 @@ private fun FilterChipToggle(label: String, active: Boolean, onClick: () -> Unit
     }
 }
 
+private fun formatUpdatePhaseLabel(updateState: AndroidUpdateUiState, isEnglish: Boolean): String {
+    val pct = updateState.progressPercent?.let { " $it%" }.orEmpty()
+    return when (updateState.phase) {
+        AndroidUpdatePhase.DISABLED -> if (isEnglish) "Disabled" else "未启用"
+        AndroidUpdatePhase.CHECKING -> if (isEnglish) "Checking…" else "正在检查…"
+        AndroidUpdatePhase.UP_TO_DATE -> if (isEnglish) "Up to Date" else "已是最新"
+        AndroidUpdatePhase.AVAILABLE -> if (isEnglish) "Update Available" else "发现新版本"
+        AndroidUpdatePhase.DOWNLOADING -> if (isEnglish) "Downloading$pct" else "正在下载$pct"
+        AndroidUpdatePhase.WAITING_FOR_PERMISSION -> if (isEnglish) "Permission Needed" else "等待安装授权"
+        AndroidUpdatePhase.INSTALLING -> if (isEnglish) "Installing…" else "正在安装…"
+        AndroidUpdatePhase.ERROR -> if (isEnglish) "Check Failed" else "检查失败"
+    }
+}
+
 @Composable
 private fun UpdateStatusCard(
     updateState: AndroidUpdateUiState,
+    isEnglish: Boolean,
     onCheck: () -> Unit,
     onInstall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalTelegramPalette.current
+    val statusBg = when (updateState.phase) {
+        AndroidUpdatePhase.AVAILABLE, AndroidUpdatePhase.UP_TO_DATE -> palette.secretGreen.copy(alpha = 0.14f)
+        AndroidUpdatePhase.ERROR -> palette.destructiveRed.copy(alpha = 0.14f)
+        else -> palette.primaryAccent.copy(alpha = 0.12f)
+    }
+    val statusFg = when (updateState.phase) {
+        AndroidUpdatePhase.AVAILABLE, AndroidUpdatePhase.UP_TO_DATE -> palette.statusGreenText
+        AndroidUpdatePhase.ERROR -> palette.destructiveRed
+        else -> palette.primaryAccent
+    }
     SettingsInsetGroup {
-        Column(modifier = modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Android 应用更新 · v${updateState.currentVersion}",
+                    text = if (isEnglish) "App Updates · v${updateState.currentVersion}" else "应用更新 · v${updateState.currentVersion}",
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     color = palette.primaryText,
                 )
-                Text(
-                    text = updateState.phase.name,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = palette.primaryAccent,
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = statusBg,
+                ) {
+                    Text(
+                        text = formatUpdatePhaseLabel(updateState, isEnglish),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = statusFg,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
+                }
             }
             if (!updateState.message.isNullOrBlank()) {
-                Text(updateState.message, fontSize = 12.sp, color = palette.secondaryText)
+                Text(updateState.message, fontSize = 12.5.sp, color = palette.secondaryText)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (updateState.phase == AndroidUpdatePhase.AVAILABLE || updateState.phase == AndroidUpdatePhase.WAITING_FOR_PERMISSION) {
@@ -1531,12 +1698,20 @@ private fun UpdateStatusCard(
                             containerColor = palette.approveActionBg,
                             contentColor = palette.approveActionContent,
                         ),
+                        shape = RoundedCornerShape(10.dp),
                     ) {
-                        Text("下载并安装 v${updateState.availableVersion ?: ""}")
+                        Text(
+                            if (isEnglish) "Download & Install v${updateState.availableVersion ?: ""}"
+                            else "下载并安装 v${updateState.availableVersion ?: ""}",
+                        )
                     }
                 }
                 TextButton(onClick = onCheck) {
-                    Text("检查更新", color = palette.topBarActionColor)
+                    Text(
+                        text = if (isEnglish) "Check for Updates" else "检查更新",
+                        color = palette.topBarActionColor,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }

@@ -723,30 +723,30 @@ class E2eV260Tier3PairwiseIntegrationTest {
         val manifest = JSONObject()
             .put("schemaVersion", 1)
             .put("repository", AndroidUpdateValidator.CANONICAL_REPOSITORY)
-            .put("tag", "v2.7.0")
-            .put("version", "2.7.0")
-            .put("versionCode", 20700)
-            .put("apk", "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
+            .put("tag", "v2.8.0")
+            .put("version", "2.8.0")
+            .put("versionCode", 20800)
+            .put("apk", "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk")
             .put("sha256", "a".repeat(64))
             .put("size", 12_345_678L)
         val assets = JSONArray().put(
             JSONObject()
-                .put("name", "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
-                .put("browser_download_url", "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
+                .put("name", "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk")
+                .put("browser_download_url", "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.8.0/Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk")
                 .put("size", 12_345_678L),
         )
-        assertTrue(AndroidVersion.isNewer("2.7.0", 20700L, "2.5.0", 20500L))
+        assertTrue(AndroidVersion.isNewer("2.8.0", 20800L, "2.5.0", 20500L))
         val candidate = AndroidUpdateValidator.parseReleaseManifest(
             manifest = manifest,
-            expectedTag = "v2.7.0",
+            expectedTag = "v2.8.0",
             currentVersion = "2.5.0",
             currentVersionCode = 20500L,
             assets = assets,
-            notes = "v2.7.0 flagship release",
+            notes = "v2.8.0 flagship release",
             maxApkBytes = 512L * 1024L * 1024L,
         )
-        assertNotNull("Valid canonical v2.7.0 OTA manifest MUST produce update candidate", candidate)
-        assertEquals("2.7.0", candidate!!.version)
+        assertNotNull("Valid canonical v2.8.0 OTA manifest MUST produce update candidate", candidate)
+        assertEquals("2.8.0", candidate!!.version)
 
         // Post-upgrade boot from 2.5.0 auto-shows WhatsNewSheet once
         MockGpuiTelegramServer().use { server ->
@@ -757,7 +757,7 @@ class E2eV260Tier3PairwiseIntegrationTest {
                     fx.loginAndConnect(server)
                     awaitState(fx.vm, description = "WhatsNew auto-shown after upgrade") { it.whatsNewVisible }
                     fx.vm.setWhatsNewVisible(false)
-                    assertEquals("2.7.0", app.telegramPrefs().getString("whats_new_seen_version", null))
+                    assertEquals("2.8.0", app.telegramPrefs().getString("whats_new_seen_version", null))
                 }
             } finally {
                 app.cleanup()

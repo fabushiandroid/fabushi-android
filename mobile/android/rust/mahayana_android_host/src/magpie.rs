@@ -459,6 +459,10 @@ fn url_decode(s: &str) -> String {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_MAGPIE, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS magpie_providers (
             id TEXT PRIMARY KEY,
@@ -1014,6 +1018,30 @@ fn parse_codex_responses_sse_line(
     }
 }
 
+fn shared_magpie_stream_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(60))
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(8)
+            .build()
+    });
+    &AGENT
+}
+
+fn shared_magpie_discovery_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(20))
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(8)
+            .build()
+    });
+    &AGENT
+}
+
 fn call_single_seat<F>(
     seat: &ConfiguredProvider,
     masked_req: &UnifiedRequest,
@@ -1026,10 +1054,7 @@ where
     let started = Instant::now();
     let (url, body) = build_seat_endpoint_and_body(seat, masked_req);
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let agent = shared_magpie_stream_agent();
 
     let mut request = agent.post(&url).set("Content-Type", "application/json");
     if masked_req.stream {
@@ -1553,12 +1578,9 @@ pub fn handle_rpc(db: &Mutex<Connection>, submethod: &str, params: &Value) -> Re
                 .get("cachePath")
                 .and_then(Value::as_str)
                 .map(std::path::PathBuf::from);
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout_read(std::time::Duration::from_secs(20))
-                .build();
+            let agent = shared_magpie_discovery_agent();
             let catalog = magpie_gateway::fetch_models_dev_catalog_from_url(
-                &agent,
+                agent,
                 url,
                 cache_path.as_deref(),
                 force_refresh,
@@ -1605,12 +1627,9 @@ pub fn handle_rpc(db: &Mutex<Connection>, submethod: &str, params: &Value) -> Re
             let mut live_models: Vec<String> = Vec::new();
             let mut live_error: Option<String> = None;
             if bearer.is_some() || base_url.is_some() {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(std::time::Duration::from_secs(10))
-                    .timeout_read(std::time::Duration::from_secs(20))
-                    .build();
+                let agent = shared_magpie_discovery_agent();
                 match magpie_gateway::fetch_live_upstream_models(
-                    &agent,
+                    agent,
                     kind,
                     base_url,
                     bearer,

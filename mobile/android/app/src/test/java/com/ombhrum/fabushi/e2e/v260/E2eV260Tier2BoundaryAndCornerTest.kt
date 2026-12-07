@@ -1897,10 +1897,10 @@ class E2eV260Tier2BoundaryAndCornerTest {
     @Test
     fun t2_FA10_01_ota_validator_rejects_untrusted_host_repo_downgrade_traversal_and_bad_sha256() {
         for (badUrl in listOf(
-            "http://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/a.apk",
-            "https://evil.example/fabushiandroid/fabushi-android/releases/download/v2.7.0/a.apk",
-            "https://github.com/evil/repo/releases/download/v2.7.0/a.apk",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/..%2Fevil.apk",
+            "http://github.com/fabushiandroid/fabushi-android/releases/download/v2.8.0/a.apk",
+            "https://evil.example/fabushiandroid/fabushi-android/releases/download/v2.8.0/a.apk",
+            "https://github.com/evil/repo/releases/download/v2.8.0/a.apk",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.8.0/..%2Fevil.apk",
         )) {
             val threw = runCatching { AndroidUpdateValidator.trustedReleaseDownloadUrl(badUrl) }.isFailure
             assertTrue("Untrusted URL MUST throw IllegalArgumentException: $badUrl", threw)
@@ -1909,8 +1909,8 @@ class E2eV260Tier2BoundaryAndCornerTest {
         assertFalse(AndroidUpdateValidator.isValidApkFileName("a/b.apk"))
         assertFalse(AndroidUpdateValidator.isValidSha256Hex("a".repeat(63)))
         assertFalse(AndroidUpdateValidator.isValidSha256Hex("g".repeat(64)))
-        assertFalse(AndroidVersion.isNewer("2.5.0", 20500L, "2.7.0", 20700L))
-        assertTrue(AndroidVersion.isNewer("2.7.0", 20700L, "2.5.0", 20500L))
+        assertFalse(AndroidVersion.isNewer("2.5.0", 20500L, "2.8.0", 20800L))
+        assertTrue(AndroidVersion.isNewer("2.8.0", 20800L, "2.5.0", 20500L))
     }
 
     @Test
@@ -1927,7 +1927,7 @@ class E2eV260Tier2BoundaryAndCornerTest {
                 writeSyntheticReleaseBundle(dir, apkMutator = { v, f ->
                     if (v == "githubRelease") writer(f) else writeSyntheticApk(f)
                 })
-                val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+                val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
                 assertEquals("ELF mutation '$label' MUST exit 1, stdout=${run.stdout}", 1, run.exitCode)
                 val json = JSONObject(run.stdout)
                 assertFalse(json.getBoolean("passed"))
@@ -1954,7 +1954,7 @@ class E2eV260Tier2BoundaryAndCornerTest {
                 writeSyntheticReleaseBundle(dir, apkMutator = { v, f ->
                     if (v == "githubRelease") writer(f) else writeSyntheticApk(f)
                 })
-                val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+                val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
                 assertEquals("APK mutation '$label' MUST exit 1, stdout=${run.stdout}", 1, run.exitCode)
                 assertFalse(JSONObject(run.stdout).getBoolean("passed"))
             }
@@ -1966,28 +1966,28 @@ class E2eV260Tier2BoundaryAndCornerTest {
         // 1. Wrong stale repo
         withTempSyntheticDir("v260-man-repo-") { dir ->
             writeSyntheticReleaseBundle(dir, repository = "fabu-android/fabushi-android")
-            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
             assertEquals(1, run.exitCode)
             assertFalse(JSONObject(run.stdout).getBoolean("passed"))
         }
-        // 2. Wrong versionCode (20500 for v2.7.0)
+        // 2. Wrong versionCode (20500 for v2.8.0)
         withTempSyntheticDir("v260-man-vc-") { dir ->
             writeSyntheticReleaseBundle(dir, manifestMutator = { it.put("versionCode", 20500) })
-            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
             assertEquals(1, run.exitCode)
             assertFalse(JSONObject(run.stdout).getBoolean("passed"))
         }
         // 3. Unknown extra manifest key
         withTempSyntheticDir("v260-man-extra-") { dir ->
             writeSyntheticReleaseBundle(dir, manifestMutator = { it.put("evilExtraKey", "injected") })
-            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
             assertEquals(1, run.exitCode)
             assertFalse(JSONObject(run.stdout).getBoolean("passed"))
         }
         // 4. CRLF SHA256SUMS rejected fail-closed
         withTempSyntheticDir("v260-man-crlf-") { dir ->
             writeSyntheticReleaseBundle(dir, crlfChecksums = true)
-            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.7.0", "--version=2.7.0", "--version-code=20700", "--json")
+            val run = runPythonVerifier("--mode=apk", "--apk-dir=${dir.absolutePath}", "--tag=v2.8.0", "--version=2.8.0", "--version-code=20800", "--json")
             assertEquals(1, run.exitCode)
             assertFalse(JSONObject(run.stdout).getBoolean("passed"))
         }

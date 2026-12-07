@@ -59,15 +59,18 @@ private enum class MuseInspectorTab {
 private enum class MuseMediaFilter(val labelZh: String, val labelEn: String) {
     MEDIA("媒体", "Media"),
     FILES("文件", "Files"),
-    VOICE("语音", "Voice"),
     LINKS("链接", "Links"),
+    COMMANDS("指令", "Commands"),
+    VOICE("语音", "Voice"),
     MUSIC("音频", "Music"),
 }
 
 /**
- * Desktop v2.2.6 Muse Peer / Bot Context Inspector rendered as a root-level Apple sheet.
- * Supports Profile, Members (group/channel), Shared Media (5 sub-tabs), and Settings,
- * including inline 13 Flower & Fruit shapes x 17+Auto colors x 16 eye expressions Bot Avatar customizer wired to `patchFabushiBot`.
+ * Telegram iOS-Grade Peer & Bot Profile Inspector (`MuseInspectorSheet`):
+ * Centered 84dp hero avatar + bold peer name + live status/handle subtitle,
+ * 4 rounded iOS pill action buttons, borderless iOS Inset Grouped info & bot cards,
+ * segmented Shared Media / Files / Links / Commands bar, and inline Flower & Fruit Plush
+ * avatar customizer wired to `patchFabushiBot`.
  */
 @Composable
 internal fun MuseInspectorSheet(
@@ -110,6 +113,7 @@ internal fun MuseInspectorSheet(
     onShareSession: (String) -> Unit = {},
     onSetSessionMode: (String, String) -> Unit = { _, _ -> },
     onSetSessionGoal: (String, String) -> Unit = { _, _ -> },
+    onOpenSearch: (() -> Unit)? = null,
 ) {
     if (!visible) return
     val palette = LocalTelegramPalette.current
@@ -146,9 +150,7 @@ internal fun MuseInspectorSheet(
     var draftApproval by remember(chat.id, fabushiBot?.approvalMode) {
         mutableStateOf(fabushiBot?.approvalMode.orEmpty().ifBlank { "ask" })
     }
-    var aboutExpanded by remember(chat.id) { mutableStateOf(true) }
-    var quickCmdsExpanded by remember(chat.id) { mutableStateOf(true) }
-    var agentConfigExpanded by remember(chat.id) { mutableStateOf(true) }
+    var sessionControlsExpanded by remember(chat.id) { mutableStateOf(true) }
     var participantsExpanded by remember(chat.id) { mutableStateOf(true) }
 
     fun cancelAvatarEdit() {
@@ -162,6 +164,19 @@ internal fun MuseInspectorSheet(
         detail = chat.botActivityDetail,
         uiLanguage = if (strings.isEnglish) "en-US" else "zh-CN",
     )
+    val handle = chat.username?.takeIf { it.isNotBlank() }?.let {
+        if (it.startsWith("@")) it else "@$it"
+    } ?: fabushiBot?.username?.takeIf { it.isNotBlank() }?.let {
+        if (it.startsWith("@")) it else "@$it"
+    }
+    val peerStatusSubtitle = when {
+        liveBotStatus != null -> liveBotStatus
+        isBotChat -> if (strings.isEnglish) "bot" else "智能体机器人"
+        chat.kind == ConversationKind.CHANNEL -> if (strings.isEnglish) "${chat.subscriberCount} subscribers" else "${chat.subscriberCount} 位订阅者"
+        chat.kind == ConversationKind.GROUP -> if (strings.isEnglish) "${chat.memberCount} members" else "${chat.memberCount} 位成员"
+        chat.online -> if (strings.isEnglish) "online" else "在线"
+        else -> chat.subtitle.ifBlank { if (strings.isEnglish) "last seen recently" else "最近上线" }
+    }
 
     TelegramBottomSheet(
         visible = visible,
@@ -173,29 +188,30 @@ internal fun MuseInspectorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 620.dp)
+                .heightIn(max = 650.dp)
+                .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                .background(palette.insetGroupedCanvasBg)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
                 .testTag("muse-inspector-sheet"),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Top bar close pill
+            // Top bar close action
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (strings.isEnglish) "Details" else "详情",
+                    text = if (strings.isEnglish) "Info" else "资料",
+                    style = TelegramTypography.navTitle,
                     color = palette.primaryText,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 16.sp,
                 )
                 Text(
                     text = strings.done,
                     color = palette.topBarActionColor,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp,
+                    fontSize = 16.sp,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
@@ -206,15 +222,15 @@ internal fun MuseInspectorSheet(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
-            // 80dp Hero Avatar — strictly isolated from unsaved draft edits until saved (E18 / Desktop v2.2.5)
+            // 84dp Hero Avatar — strictly isolated from unsaved draft edits until saved (E18 / Desktop v2.2.5)
             Box(contentAlignment = Alignment.BottomEnd) {
                 val previewDraft = if (isBotChat && editingAvatar) avatarDraft else savedDraft
                 TelegramAvatar(
                     idSeed = chat.id,
                     title = chat.title,
-                    size = 80.dp,
+                    size = 84.dp,
                     kind = chat.kind,
                     online = chat.online,
                     isSecret = chat.isSecretChat,
@@ -233,7 +249,7 @@ internal fun MuseInspectorSheet(
                             .size(28.dp)
                             .clip(CircleShape)
                             .background(palette.primaryAccent)
-                            .border(2.dp, palette.modalBg, CircleShape)
+                            .border(2.dp, palette.insetGroupedCanvasBg, CircleShape)
                             .clickable {
                                 if (editingAvatar) {
                                     cancelAvatarEdit()
@@ -259,231 +275,108 @@ internal fun MuseInspectorSheet(
             Text(
                 text = chat.title,
                 color = palette.primaryText,
-                fontSize = 20.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val handle = chat.username?.takeIf { it.isNotBlank() }?.let {
-                if (it.startsWith("@")) it else "@$it"
-            } ?: fabushiBot?.username?.takeIf { it.isNotBlank() }?.let {
-                if (it.startsWith("@")) it else "@$it"
-            }
-            if (handle != null) {
-                Text(
-                    text = handle,
-                    color = palette.primaryAccent,
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = listOfNotNull(
+                    peerStatusSubtitle.takeIf { it.isNotBlank() },
+                    handle,
+                ).joinToString(" · "),
+                color = if (liveBotStatus != null || chat.online) palette.primaryAccent else palette.secondaryText,
+                fontSize = 13.5.sp,
+                fontWeight = if (liveBotStatus != null) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = handle != null) {
+                        if (handle != null) {
                             copyToClipboard(context, handle)
                             onToast(if (strings.isEnglish) "Copied $handle" else "已复制 $handle")
                         }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
-            if (liveBotStatus != null) {
-                Text(
-                    text = liveBotStatus,
-                    color = palette.statusGreenText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-
-            // OpenBot Mobile + Desktop v2.1.17 quick action bar + R12 Session Controls for Bot chats
-            if (isBotChat) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(
-                        (if (strings.isEnglish) "Context" else "上下文") to {
-                            onDismiss()
-                            onOpenContextUsage()
-                        },
-                        (if (strings.isEnglish) "New Chat" else "新对话") to {
-                            onDismiss()
-                            onStartNewChat()
-                        },
-                        (if (strings.isEnglish) "Usage" else "用量报表") to {
-                            onDismiss()
-                            onOpenUsageReport()
-                        },
-                    ).forEach { (label, action) ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = palette.groupedRowBg,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(onClick = action),
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = palette.primaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-                        }
                     }
-                }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
 
-                // R12: Session Controls (Fork / Diff / Revert / Unrevert / Share / Mode / Goal)
-                var goalDraft by remember(chat.id) { mutableStateOf("") }
-                var selectedSessionMode by remember(chat.id) { mutableStateOf("code") }
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.cardBg,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("muse-session-controls-card"),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = if (strings.isEnglish) "Session Controls" else "会话工作流控制",
-                            color = palette.secondaryText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            listOf(
-                                (if (strings.isEnglish) "Fork" else "分支") to { onForkSession(chat.id) },
-                                (if (strings.isEnglish) "Diff" else "差异") to { onDiffSession(chat.id) },
-                                (if (strings.isEnglish) "Revert" else "回退") to { onRevertSession(chat.id) },
-                                (if (strings.isEnglish) "Share" else "分享") to { onShareSession(chat.id) },
-                            ).forEach { (label, action) ->
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = palette.inputBg,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable(onClick = action),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(label, color = palette.primaryAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
+            Spacer(Modifier.height(14.dp))
+
+            // 4 Sleek Telegram iOS Rounded Pill Action Buttons in a single row (Search, Mute/Unmute, Bot Menu or Pin, More)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PeerProfileActionPill(
+                    glyph = TelegramGlyph.SEARCH,
+                    label = if (strings.isEnglish) "Search" else "搜索",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        if (onOpenSearch != null) {
+                            onDismiss()
+                            onOpenSearch()
+                        } else {
+                            activeTab = MuseInspectorTab.SHARED_MEDIA
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            listOf("code", "plan", "ask").forEach { mode ->
-                                val active = selectedSessionMode == mode
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (active) palette.primaryAccent else palette.inputBg,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable {
-                                            selectedSessionMode = mode
-                                            onSetSessionMode(chat.id, mode)
-                                        },
-                                ) {
-                                    Text(
-                                        text = mode.uppercase(Locale.ROOT),
-                                        color = if (active) Color.White else palette.secondaryText,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                text = if (strings.isEnglish) "Unrevert" else "取消回退",
-                                color = palette.secondaryText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { onUnrevertSession(chat.id) }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            OutlinedTextField(
-                                value = goalDraft,
-                                onValueChange = { goalDraft = it },
-                                placeholder = { Text(if (strings.isEnglish) "Set session goal…" else "设置会话目标…", fontSize = 12.sp) },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = palette.primaryText,
-                                    unfocusedTextColor = palette.primaryText,
-                                    cursorColor = palette.searchCursorColor,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
-                            Button(
-                                enabled = goalDraft.isNotBlank(),
-                                onClick = {
-                                    onSetSessionGoal(chat.id, goalDraft.trim())
-                                    goalDraft = ""
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
-                            ) {
-                                Text(if (strings.isEnglish) "Goal" else "设定", fontSize = 11.sp)
-                            }
-                        }
-                        if (!integrationsState.lastSessionShareUrl.isNullOrBlank()) {
-                            val shareUrl = integrationsState.lastSessionShareUrl
-                            Text(
-                                text = (if (strings.isEnglish) "Share link: " else "分享链接：") + shareUrl,
-                                color = palette.primaryAccent,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.clickable {
-                                    copyToClipboard(context, shareUrl)
-                                    onToast(if (strings.isEnglish) "Copied share link" else "已复制分享链接")
-                                },
-                            )
-                        }
-                        if (!integrationsState.lastSessionOpOutput.isNullOrBlank()) {
-                            Text(
-                                text = integrationsState.lastSessionOpOutput,
-                                color = palette.secondaryText,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    },
+                )
+                PeerProfileActionPill(
+                    glyph = if (chat.isMuted) TelegramGlyph.BELL_SLASH else TelegramGlyph.BELL,
+                    label = if (chat.isMuted) {
+                        if (strings.isEnglish) "Unmute" else "取消静音"
+                    } else {
+                        if (strings.isEnglish) "Mute" else "静音"
+                    },
+                    filled = !chat.isMuted,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleMute,
+                )
+                if (isBotChat) {
+                    PeerProfileActionPill(
+                        glyph = TelegramGlyph.BOT_ROBOT,
+                        label = if (strings.isEnglish) "Bot Menu" else "指令菜单",
+                        filled = activeTab == MuseInspectorTab.SHARED_MEDIA && mediaFilter == MuseMediaFilter.COMMANDS,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            activeTab = MuseInspectorTab.SHARED_MEDIA
+                            mediaFilter = MuseMediaFilter.COMMANDS
+                        },
+                    )
+                } else {
+                    PeerProfileActionPill(
+                        glyph = TelegramGlyph.PIN,
+                        label = if (chat.isPinned) {
+                            if (strings.isEnglish) "Unpin" else "取消置顶"
+                        } else {
+                            if (strings.isEnglish) "Pin" else "置顶"
+                        },
+                        filled = chat.isPinned,
+                        modifier = Modifier.weight(1f),
+                        onClick = onTogglePin,
+                    )
                 }
+                PeerProfileActionPill(
+                    glyph = TelegramGlyph.MORE_HORIZ,
+                    label = if (strings.isEnglish) "More" else "更多",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab = if (activeTab == MuseInspectorTab.SETTINGS) {
+                            MuseInspectorTab.PROFILE
+                        } else {
+                            MuseInspectorTab.SETTINGS
+                        }
+                    },
+                )
             }
 
             // Inline Desktop v2.2.5 Flower & Fruit Plush Avatar Customizer (strictly isolated BotAvatarEditorDraft `E18`)
             if (editingAvatar && fabushiBot != null && botIdKey.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.cardBg,
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.insetCardBg,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -798,7 +691,7 @@ internal fun MuseInspectorSheet(
             }
 
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(10.dp),
                 color = palette.inputBg,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -811,12 +704,12 @@ internal fun MuseInspectorSheet(
                     tabs.forEach { (tab, iconLabel) ->
                         val selected = activeTab == tab
                         Surface(
-                            shape = RoundedCornerShape(9.dp),
-                            color = if (selected) palette.modalBg else Color.Transparent,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) palette.insetCardBg else Color.Transparent,
                             shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .clickable { activeTab = tab },
                         ) {
                             Column(
@@ -828,11 +721,12 @@ internal fun MuseInspectorSheet(
                                     glyph = iconLabel.first,
                                     tint = if (selected) palette.primaryAccent else palette.secondaryText,
                                     size = 16.dp,
+                                    filled = selected,
                                 )
                                 Text(
                                     text = iconLabel.second,
                                     color = if (selected) palette.primaryText else palette.secondaryText,
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -847,129 +741,134 @@ internal fun MuseInspectorSheet(
 
             when (activeTab) {
                 MuseInspectorTab.PROFILE -> {
-                    MuseCollapsibleHeader(
-                        title = if (strings.isEnglish) "About" else "简介与信息",
-                        expanded = aboutExpanded,
-                        onToggle = { aboutExpanded = !aboutExpanded },
-                    )
-                    if (aboutExpanded) {
-                        val bio = chat.peerBio?.takeIf { it.isNotBlank() }
-                            ?: fabushiBot?.description?.takeIf { it.isNotBlank() }
-                            ?: chat.subtitle.takeIf { it.isNotBlank() }
-                            ?: if (strings.isEnglish) "No description set." else "暂无简介说明。"
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = palette.cardBg,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(bio, color = palette.primaryText, fontSize = 14.sp, lineHeight = 20.sp)
-                                if (handle != null) {
-                                    MuseIconRow(
-                                        glyph = TelegramGlyph.COPY,
-                                        badgeColor = palette.primaryAccent,
-                                        title = if (strings.isEnglish) "Copy Handle" else "复制用户名",
-                                        subtitle = handle,
-                                        onClick = {
+                    // Borderless iOS Inset Grouped Info Card (Username, Bio, Secret Key, Channel Stats)
+                    val bio = chat.peerBio?.takeIf { it.isNotBlank() }
+                        ?: fabushiBot?.description?.takeIf { it.isNotBlank() }
+                        ?: chat.subtitle.takeIf { it.isNotBlank() }
+                        ?: if (strings.isEnglish) "No bio set." else "暂无简介说明。"
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.insetCardBg,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            if (handle != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
                                             copyToClipboard(context, handle)
                                             onToast(if (strings.isEnglish) "Copied $handle" else "已复制 $handle")
-                                        },
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) "username" else "用户名",
+                                        color = palette.secondaryText,
+                                        fontSize = 12.sp,
+                                    )
+                                    Text(
+                                        text = handle,
+                                        color = palette.primaryAccent,
+                                        fontSize = 15.5.sp,
+                                        fontWeight = FontWeight.Normal,
                                     )
                                 }
-                                if (chat.isSecretChat) {
-                                    MuseIconRow(
-                                        glyph = TelegramGlyph.SECRET_SHIELD,
-                                        badgeColor = palette.secretGreen,
-                                        title = if (strings.isEnglish) "Encryption Key" else "端到端加密指纹",
-                                        subtitle = if (chat.secretVerified) "已核验" else "点击核验",
-                                        onClick = {
-                                            onDismiss()
-                                            onOpenSecretVerify()
-                                        },
-                                    )
-                                }
-                                if (chat.kind == ConversationKind.CHANNEL) {
-                                    MuseIconRow(
-                                        glyph = TelegramGlyph.POLL_BARS,
-                                        badgeColor = Color(0xFF5856D6),
-                                        title = if (strings.isEnglish) "Channel Statistics" else "频道统计",
-                                        subtitle = "${chat.subscriberCount} 订阅者",
-                                        onClick = {
-                                            onDismiss()
-                                            onOpenChannelStats()
-                                        },
-                                    )
-                                }
+                                TelegramHairlineDivider(Modifier.padding(start = 14.dp))
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = if (strings.isEnglish) {
+                                        if (isBotChat) "about" else "bio"
+                                    } else {
+                                        if (isBotChat) "简介" else "个人简介"
+                                    },
+                                    color = palette.secondaryText,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = bio,
+                                    color = palette.primaryText,
+                                    fontSize = 15.sp,
+                                    lineHeight = 20.sp,
+                                )
+                            }
+                            if (chat.isSecretChat) {
+                                TelegramHairlineDivider(Modifier.padding(start = 14.dp))
+                                MuseIconRow(
+                                    glyph = TelegramGlyph.SECRET_SHIELD,
+                                    badgeColor = palette.secretGreen,
+                                    title = if (strings.isEnglish) "Encryption Key" else "端到端加密指纹",
+                                    subtitle = if (chat.secretVerified) {
+                                        if (strings.isEnglish) "Verified" else "已核验"
+                                    } else {
+                                        if (strings.isEnglish) "Tap to verify" else "点击核验"
+                                    },
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenSecretVerify()
+                                    },
+                                )
+                            }
+                            if (chat.kind == ConversationKind.CHANNEL) {
+                                TelegramHairlineDivider(Modifier.padding(start = 14.dp))
+                                MuseIconRow(
+                                    glyph = TelegramGlyph.POLL_BARS,
+                                    badgeColor = Color(0xFF5856D6),
+                                    title = if (strings.isEnglish) "Channel Statistics" else "频道统计",
+                                    subtitle = if (strings.isEnglish) "${chat.subscriberCount} subscribers" else "${chat.subscriberCount} 订阅者",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenChannelStats()
+                                    },
+                                )
                             }
                         }
                     }
 
                     if (isBotChat) {
-                        Spacer(Modifier.height(12.dp))
-                        MuseCollapsibleHeader(
-                            title = if (strings.isEnglish) "Quick Commands" else "快捷指令",
-                            expanded = quickCmdsExpanded,
-                            onToggle = { quickCmdsExpanded = !quickCmdsExpanded },
+                        Spacer(Modifier.height(14.dp))
+                        // Borderless iOS Inset Grouped Bot Model / Context / Tools Card
+                        Text(
+                            text = if (strings.isEnglish) "BOT MODEL & TOOLS" else "智能体模型与工具",
+                            style = TelegramTypography.sectionHeader,
+                            color = palette.secondaryText,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, bottom = 6.dp),
                         )
-                        if (quickCmdsExpanded) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.cardBg,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    listOf(
-                                        "/start" to (if (strings.isEnglish) "Start or restart bot" else "开始 / 重启机器人"),
-                                        "/help" to (if (strings.isEnglish) "Show available capabilities" else "查看能力与帮助"),
-                                        "/status" to (if (strings.isEnglish) "Check current status" else "查看运行状态"),
-                                    ).forEach { (cmd, desc) ->
-                                        MuseIconRow(
-                                            glyph = TelegramGlyph.BOT_ROBOT,
-                                            badgeColor = palette.secretGreen,
-                                            title = cmd,
-                                            subtitle = desc,
-                                            onClick = {
-                                                onDismiss()
-                                                onSendQuickCommand(cmd)
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (fabushiBot != null && botIdKey.isNotBlank()) {
-                            Spacer(Modifier.height(12.dp))
-                            MuseCollapsibleHeader(
-                                title = if (strings.isEnglish) "Bot Configuration" else "智能体配置",
-                                expanded = agentConfigExpanded,
-                                onToggle = { agentConfigExpanded = !agentConfigExpanded },
-                            )
-                            if (agentConfigExpanded) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = palette.cardBg,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        MuseIconRow(
-                                            glyph = TelegramGlyph.HERMES_SPARK,
-                                            badgeColor = Color(0xFF7845D7),
-                                            title = if (strings.isEnglish) "Model & Approval" else "模型与审批策略",
-                                            subtitle = "${fabushiBot.preferredModel.ifBlank { "默认" }} · ${fabushiBot.approvalMode.ifBlank { "ask" }}",
-                                            onClick = { editingBotConfig = !editingBotConfig },
-                                        )
-                                        if (editingBotConfig) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.insetCardBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (fabushiBot != null && botIdKey.isNotBlank()) {
+                                    MuseIconRow(
+                                        glyph = TelegramGlyph.HERMES_SPARK,
+                                        badgeColor = Color(0xFF7845D7),
+                                        title = if (strings.isEnglish) "Model & Approval" else "模型与审批策略",
+                                        subtitle = "${fabushiBot.preferredModel.ifBlank { if (strings.isEnglish) "Default" else "默认" }} · ${fabushiBot.approvalMode.ifBlank { "ask" }}",
+                                        onClick = { editingBotConfig = !editingBotConfig },
+                                    )
+                                    if (editingBotConfig) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
                                             OutlinedTextField(
                                                 value = draftModel,
                                                 onValueChange = { draftModel = it },
-                                                label = { Text("Preferred Model") },
+                                                label = { Text(if (strings.isEnglish) "Preferred Model" else "首选模型") },
                                                 singleLine = true,
                                                 colors = OutlinedTextFieldDefaults.colors(
                                                     focusedTextColor = palette.primaryText,
@@ -1015,11 +914,185 @@ internal fun MuseInspectorSheet(
                                                     containerColor = palette.primaryAccent,
                                                     contentColor = wcagOnAccentTextColor(palette.primaryAccent),
                                                 ),
+                                                shape = RoundedCornerShape(10.dp),
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
                                                 Text(strings.save)
                                             }
                                         }
+                                    }
+                                    TelegramHairlineDivider(Modifier.padding(start = 53.dp))
+                                }
+                                MuseIconRow(
+                                    glyph = TelegramGlyph.POLL_BARS,
+                                    badgeColor = Color(0xFF007AFF),
+                                    title = if (strings.isEnglish) "Context & Memory" else "上下文窗口与记忆",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenContextUsage()
+                                    },
+                                )
+                                TelegramHairlineDivider(Modifier.padding(start = 53.dp))
+                                MuseIconRow(
+                                    glyph = TelegramGlyph.COMPOSE_SQUARE_PEN,
+                                    badgeColor = Color(0xFF34C759),
+                                    title = if (strings.isEnglish) "Start New Chat" else "开启新对话",
+                                    onClick = {
+                                        onDismiss()
+                                        onStartNewChat()
+                                    },
+                                )
+                                TelegramHairlineDivider(Modifier.padding(start = 53.dp))
+                                MuseIconRow(
+                                    glyph = TelegramGlyph.CLOCK_SENDING,
+                                    badgeColor = Color(0xFFFF9500),
+                                    title = if (strings.isEnglish) "Usage & Credits" else "用量报表与积分",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenUsageReport()
+                                    },
+                                )
+                            }
+                        }
+
+                        // R12: Session Controls (Fork / Diff / Revert / Unrevert / Share / Mode / Goal)
+                        Spacer(Modifier.height(12.dp))
+                        MuseCollapsibleHeader(
+                            title = if (strings.isEnglish) "SESSION CONTROLS" else "会话工作流控制",
+                            expanded = sessionControlsExpanded,
+                            onToggle = { sessionControlsExpanded = !sessionControlsExpanded },
+                        )
+                        if (sessionControlsExpanded) {
+                            var goalDraft by remember(chat.id) { mutableStateOf("") }
+                            var selectedSessionMode by remember(chat.id) { mutableStateOf("code") }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.insetCardBg,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("muse-session-controls-card"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        listOf(
+                                            (if (strings.isEnglish) "Fork" else "分支") to { onForkSession(chat.id) },
+                                            (if (strings.isEnglish) "Diff" else "差异") to { onDiffSession(chat.id) },
+                                            (if (strings.isEnglish) "Revert" else "回退") to { onRevertSession(chat.id) },
+                                            (if (strings.isEnglish) "Share" else "分享") to { onShareSession(chat.id) },
+                                        ).forEach { (label, action) ->
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = palette.inputBg,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable(onClick = action),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier.padding(vertical = 7.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(label, color = palette.primaryAccent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        listOf("code", "plan", "ask").forEach { mode ->
+                                            val active = selectedSessionMode == mode
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (active) palette.primaryAccent else palette.inputBg,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable {
+                                                        selectedSessionMode = mode
+                                                        onSetSessionMode(chat.id, mode)
+                                                    },
+                                            ) {
+                                                Text(
+                                                    text = mode.uppercase(Locale.ROOT),
+                                                    color = if (active) Color.White else palette.secondaryText,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            text = if (strings.isEnglish) "Unrevert" else "取消回退",
+                                            color = palette.secondaryText,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable { onUnrevertSession(chat.id) }
+                                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        OutlinedTextField(
+                                            value = goalDraft,
+                                            onValueChange = { goalDraft = it },
+                                            placeholder = { Text(if (strings.isEnglish) "Set session goal…" else "设置会话目标…", fontSize = 12.sp) },
+                                            singleLine = true,
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedTextColor = palette.primaryText,
+                                                unfocusedTextColor = palette.primaryText,
+                                                cursorColor = palette.searchCursorColor,
+                                            ),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Button(
+                                            enabled = goalDraft.isNotBlank(),
+                                            onClick = {
+                                                onSetSessionGoal(chat.id, goalDraft.trim())
+                                                goalDraft = ""
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) {
+                                            Text(if (strings.isEnglish) "Goal" else "设定", fontSize = 11.sp)
+                                        }
+                                    }
+                                    if (!integrationsState.lastSessionShareUrl.isNullOrBlank()) {
+                                        val shareUrl = integrationsState.lastSessionShareUrl
+                                        Text(
+                                            text = (if (strings.isEnglish) "Share link: " else "分享链接：") + shareUrl,
+                                            color = palette.primaryAccent,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.clickable {
+                                                copyToClipboard(context, shareUrl)
+                                                onToast(if (strings.isEnglish) "Copied share link" else "已复制分享链接")
+                                            },
+                                        )
+                                    }
+                                    if (!integrationsState.lastSessionOpOutput.isNullOrBlank()) {
+                                        Text(
+                                            text = integrationsState.lastSessionOpOutput,
+                                            color = palette.secondaryText,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                 }
                             }
@@ -1029,135 +1102,201 @@ internal fun MuseInspectorSheet(
 
                 MuseInspectorTab.MEMBERS_OR_AGENT -> {
                     MuseCollapsibleHeader(
-                        title = if (strings.isEnglish) "Participants" else "会话成员",
+                        title = if (strings.isEnglish) "PARTICIPANTS" else "会话成员",
                         expanded = participantsExpanded,
                         onToggle = { participantsExpanded = !participantsExpanded },
                     )
                     if (participantsExpanded) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.cardBg,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    val count = when (chat.kind) {
-                                        ConversationKind.CHANNEL -> chat.subscriberCount
-                                        ConversationKind.GROUP -> chat.memberCount
-                                        else -> 2
-                                    }
-                                    Text(
-                                        text = if (strings.isEnglish) "$count participant(s)" else "共 $count 位成员",
-                                        color = palette.primaryText,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 14.sp,
-                                    )
-                                    Text(
-                                        text = chat.title,
-                                        color = palette.secondaryText,
-                                        fontSize = 13.sp,
-                                    )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.insetCardBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val count = when (chat.kind) {
+                                    ConversationKind.CHANNEL -> chat.subscriberCount
+                                    ConversationKind.GROUP -> chat.memberCount
+                                    else -> 2
                                 }
+                                Text(
+                                    text = if (strings.isEnglish) "$count participant(s)" else "共 $count 位成员",
+                                    color = palette.primaryText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                )
+                                Text(
+                                    text = chat.title,
+                                    color = palette.secondaryText,
+                                    fontSize = 13.sp,
+                                )
                             }
                         }
                     }
+                }
 
                 MuseInspectorTab.SHARED_MEDIA -> {
-                    Row(
+                    val visibleFilters = remember(isBotChat) {
+                        if (isBotChat) {
+                            listOf(
+                                MuseMediaFilter.MEDIA,
+                                MuseMediaFilter.FILES,
+                                MuseMediaFilter.LINKS,
+                                MuseMediaFilter.COMMANDS,
+                            )
+                        } else {
+                            listOf(
+                                MuseMediaFilter.MEDIA,
+                                MuseMediaFilter.FILES,
+                                MuseMediaFilter.LINKS,
+                                MuseMediaFilter.VOICE,
+                                MuseMediaFilter.MUSIC,
+                            )
+                        }
+                    }
+                    if (mediaFilter !in visibleFilters) {
+                        mediaFilter = MuseMediaFilter.MEDIA
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.inputBg,
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        MuseMediaFilter.entries.forEach { filter ->
-                            val selected = mediaFilter == filter
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) palette.selectedPillBackground else palette.inputBg,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { mediaFilter = filter },
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            visibleFilters.forEach { filter ->
+                                val selected = mediaFilter == filter
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) palette.insetCardBg else Color.Transparent,
+                                    shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { mediaFilter = filter },
                                 ) {
-                                    Text(
-                                        text = if (strings.isEnglish) filter.labelEn else filter.labelZh,
-                                        color = if (selected) palette.selectedPillContent else palette.primaryText,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                    )
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = if (strings.isEnglish) filter.labelEn else filter.labelZh,
+                                            color = if (selected) palette.primaryText else palette.secondaryText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    val uriHandler = LocalUriHandler.current
-                    val filteredMedia = remember(messages, mediaFilter) {
-                        when (mediaFilter) {
-                            MuseMediaFilter.MEDIA -> messages.filter { it.contentType in setOf("photo", "video", "videoNote") }
-                            MuseMediaFilter.FILES -> messages.filter {
-                                it.contentType in setOf("file", "document") ||
-                                    (it.mediaFileName != null && it.contentType !in setOf("photo", "video", "voice"))
-                            }
-                            MuseMediaFilter.VOICE -> messages.filter { it.contentType == "voice" }
-                            MuseMediaFilter.LINKS -> messages.filter {
-                                extractFirstSafeHttpUrl(it.text, it.entities) != null
-                            }
-                            MuseMediaFilter.MUSIC -> messages.filter { it.mediaMimeType?.startsWith("audio/") == true && it.contentType != "voice" }
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.cardBg,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (filteredMedia.isEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (strings.isEnglish) "No shared items in this category." else "该分类暂无共享内容",
-                                    color = palette.secondaryText,
-                                    fontSize = 13.sp,
-                                )
-                            }
-                        } else {
-                            Column(modifier = Modifier.padding(8.dp)) {
-                                filteredMedia.take(20).forEachIndexed { idx, item ->
-                                    val glyph = when (mediaFilter) {
-                                        MuseMediaFilter.MEDIA -> TelegramGlyph.MEDIA_PHOTO
-                                        MuseMediaFilter.FILES -> TelegramGlyph.DOCUMENT_FILE
-                                        MuseMediaFilter.VOICE -> TelegramGlyph.MIC
-                                        MuseMediaFilter.LINKS -> TelegramGlyph.LINK_CHAIN
-                                        MuseMediaFilter.MUSIC -> TelegramGlyph.MUSIC_NOTE
-                                    }
+                    if (mediaFilter == MuseMediaFilter.COMMANDS) {
+                        val commands = listOf(
+                            "/start" to (if (strings.isEnglish) "Start or restart bot" else "开始 / 重启机器人"),
+                            "/help" to (if (strings.isEnglish) "Show available capabilities" else "查看能力与帮助"),
+                            "/status" to (if (strings.isEnglish) "Check current status" else "查看运行状态"),
+                            "/compact" to (if (strings.isEnglish) "Compact conversation context" else "压缩当前对话上下文"),
+                            "/reset" to (if (strings.isEnglish) "Reset current session" else "重置当前会话"),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.insetCardBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                commands.forEachIndexed { idx, (cmd, desc) ->
                                     MuseIconRow(
-                                        glyph = glyph,
-                                        badgeColor = palette.primaryAccent,
-                                        title = item.mediaFileName ?: item.text.take(44).ifBlank { item.contentType },
-                                        subtitle = "${item.senderName} · ${item.time}",
+                                        glyph = TelegramGlyph.BOT_ROBOT,
+                                        badgeColor = palette.secretGreen,
+                                        title = cmd,
+                                        subtitle = desc,
                                         onClick = {
-                                            if (mediaFilter == MuseMediaFilter.LINKS) {
-                                                val link = extractFirstSafeHttpUrl(item.text, item.entities)
-                                                if (link != null) {
-                                                    runCatching { uriHandler.openUri(link) }
-                                                        .onFailure {
-                                                            copyToClipboard(context, link)
-                                                            onToast(if (strings.isEnglish) "Copied link" else "已复制链接")
-                                                        }
-                                                }
-                                            } else if (item.mediaBlobId != null || item.contentType in setOf("photo", "video", "file", "document")) {
-                                                onDismiss()
-                                                onOpenMediaViewer(item)
-                                            }
+                                            onDismiss()
+                                            onSendQuickCommand(cmd)
                                         },
                                     )
-                                    if (idx < filteredMedia.lastIndex && idx < 19) {
-                                        TelegramHairlineDivider(Modifier.padding(start = 46.dp))
+                                    if (idx < commands.lastIndex) {
+                                        TelegramHairlineDivider(Modifier.padding(start = 53.dp))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val uriHandler = LocalUriHandler.current
+                        val filteredMedia = remember(messages, mediaFilter) {
+                            when (mediaFilter) {
+                                MuseMediaFilter.MEDIA -> messages.filter { it.contentType in setOf("photo", "video", "videoNote") }
+                                MuseMediaFilter.FILES -> messages.filter {
+                                    it.contentType in setOf("file", "document") ||
+                                        (it.mediaFileName != null && it.contentType !in setOf("photo", "video", "voice"))
+                                }
+                                MuseMediaFilter.VOICE -> messages.filter { it.contentType == "voice" }
+                                MuseMediaFilter.LINKS -> messages.filter {
+                                    extractFirstSafeHttpUrl(it.text, it.entities) != null
+                                }
+                                MuseMediaFilter.MUSIC -> messages.filter { it.mediaMimeType?.startsWith("audio/") == true && it.contentType != "voice" }
+                                MuseMediaFilter.COMMANDS -> emptyList()
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.insetCardBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (filteredMedia.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) "No shared items in this category." else "该分类暂无共享内容",
+                                        color = palette.secondaryText,
+                                        fontSize = 13.5.sp,
+                                    )
+                                }
+                            } else {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    filteredMedia.take(20).forEachIndexed { idx, item ->
+                                        val glyph = when (mediaFilter) {
+                                            MuseMediaFilter.MEDIA -> TelegramGlyph.MEDIA_PHOTO
+                                            MuseMediaFilter.FILES -> TelegramGlyph.DOCUMENT_FILE
+                                            MuseMediaFilter.VOICE -> TelegramGlyph.MIC
+                                            MuseMediaFilter.LINKS -> TelegramGlyph.LINK_CHAIN
+                                            MuseMediaFilter.MUSIC -> TelegramGlyph.MUSIC_NOTE
+                                            MuseMediaFilter.COMMANDS -> TelegramGlyph.BOT_ROBOT
+                                        }
+                                        MuseIconRow(
+                                            glyph = glyph,
+                                            badgeColor = palette.primaryAccent,
+                                            title = item.mediaFileName ?: item.text.take(44).ifBlank { item.contentType },
+                                            subtitle = "${item.senderName} · ${item.time}",
+                                            onClick = {
+                                                if (mediaFilter == MuseMediaFilter.LINKS) {
+                                                    val link = extractFirstSafeHttpUrl(item.text, item.entities)
+                                                    if (link != null) {
+                                                        runCatching { uriHandler.openUri(link) }
+                                                            .onFailure {
+                                                                copyToClipboard(context, link)
+                                                                onToast(if (strings.isEnglish) "Copied link" else "已复制链接")
+                                                            }
+                                                    }
+                                                } else if (item.mediaBlobId != null || item.contentType in setOf("photo", "video", "file", "document")) {
+                                                    onDismiss()
+                                                    onOpenMediaViewer(item)
+                                                }
+                                            },
+                                        )
+                                        if (idx < filteredMedia.lastIndex && idx < 19) {
+                                            TelegramHairlineDivider(Modifier.padding(start = 53.dp))
+                                        }
                                     }
                                 }
                             }
@@ -1168,28 +1307,32 @@ internal fun MuseInspectorSheet(
                 MuseInspectorTab.SETTINGS -> {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = palette.cardBg,
+                        color = palette.insetCardBg,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             MuseIconRow(
                                 glyph = TelegramGlyph.PIN,
                                 badgeColor = palette.primaryAccent,
                                 title = if (chat.isPinned) strings.unpinAction else strings.pinAction,
-                                subtitle = if (chat.isPinned) "已置顶到会话列表顶部" else "置顶此对话",
+                                subtitle = if (chat.isPinned) {
+                                    if (strings.isEnglish) "Pinned at top of chat list" else "已置顶到会话列表顶部"
+                                } else {
+                                    if (strings.isEnglish) "Pin this conversation" else "置顶此对话"
+                                },
                                 onClick = onTogglePin,
                             )
-                            TelegramHairlineDivider(Modifier.padding(start = 46.dp))
+                            TelegramHairlineDivider(Modifier.padding(start = 53.dp))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
+                                        .size(29.dp)
+                                        .clip(RoundedCornerShape(7.dp))
                                         .background(Color(0xFFFF9500)),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1199,18 +1342,18 @@ internal fun MuseInspectorSheet(
                                         size = 15.dp,
                                     )
                                 }
-                                Spacer(Modifier.width(10.dp))
+                                Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
                                         if (strings.isEnglish) "Mute Notifications" else "静音通知",
                                         color = palette.primaryText,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Normal,
                                     )
                                 }
                                 Switch(checked = chat.isMuted, onCheckedChange = { onToggleMute() })
                             }
-                            TelegramHairlineDivider(Modifier.padding(start = 46.dp))
+                            TelegramHairlineDivider(Modifier.padding(start = 53.dp))
                             val nextTtl = when (chat.ttlSeconds) {
                                 0 -> 30
                                 30 -> 3600
@@ -1221,10 +1364,10 @@ internal fun MuseInspectorSheet(
                                 glyph = TelegramGlyph.LOCK_CLOSED,
                                 badgeColor = palette.secretGreen,
                                 title = if (strings.isEnglish) "Auto-Delete Timer" else "阅后即焚定时",
-                                subtitle = if (chat.ttlSeconds > 0) "${chat.ttlSeconds}s" else "关闭",
+                                subtitle = if (chat.ttlSeconds > 0) "${chat.ttlSeconds}s" else if (strings.isEnglish) "Off" else "关闭",
                                 onClick = { onSetTtl(nextTtl) },
                             )
-                            TelegramHairlineDivider(Modifier.padding(start = 46.dp))
+                            TelegramHairlineDivider(Modifier.padding(start = 53.dp))
                             MuseIconRow(
                                 glyph = TelegramGlyph.TRASH,
                                 badgeColor = palette.destructiveRed,
@@ -1236,7 +1379,7 @@ internal fun MuseInspectorSheet(
                                 },
                             )
                             if (chat.kind == ConversationKind.GROUP || chat.kind == ConversationKind.CHANNEL) {
-                                TelegramHairlineDivider(Modifier.padding(start = 46.dp))
+                                TelegramHairlineDivider(Modifier.padding(start = 53.dp))
                                 MuseIconRow(
                                     glyph = TelegramGlyph.SIGN_OUT,
                                     badgeColor = palette.destructiveRed,
@@ -1258,6 +1401,45 @@ internal fun MuseInspectorSheet(
 }
 
 @Composable
+private fun PeerProfileActionPill(
+    glyph: TelegramGlyph,
+    label: String,
+    modifier: Modifier = Modifier,
+    filled: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val palette = LocalTelegramPalette.current
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = palette.insetCardBg,
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            TelegramIcon(
+                glyph = glyph,
+                tint = palette.primaryAccent,
+                size = 20.dp,
+                filled = filled,
+            )
+            Text(
+                text = label,
+                color = palette.primaryAccent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun MuseCollapsibleHeader(
     title: String,
     expanded: Boolean,
@@ -1269,15 +1451,14 @@ private fun MuseCollapsibleHeader(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onToggle)
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
+            style = TelegramTypography.sectionHeader,
             color = palette.secondaryText,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
         )
         TelegramIcon(
             glyph = if (expanded) TelegramGlyph.CHEVRON_DOWN else TelegramGlyph.CHEVRON_RIGHT,
@@ -1301,27 +1482,26 @@ private fun MuseIconRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(30.dp)
-                .clip(CircleShape)
+                .size(29.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .background(badgeColor),
             contentAlignment = Alignment.Center,
         ) {
             TelegramIcon(glyph = glyph, tint = Color.White, size = 15.dp)
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 color = titleColor ?: palette.primaryText,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1344,7 +1524,7 @@ private fun MuseIconRow(
             )
             Spacer(Modifier.width(4.dp))
         }
-        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 14.dp)
+        TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 13.dp)
     }
 }
 

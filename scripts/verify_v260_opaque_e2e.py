@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone fail-closed opaque-box static & APK binary verifier for Fabushi Android v2.7.0.
+"""Standalone fail-closed opaque-box static & APK binary verifier for Fabushi Android v2.8.0.
 
 Pure Python 3 standard library only (zero third-party dependencies).
 Supports three modes:
@@ -42,8 +42,8 @@ from typing import Any
 # Constants & Canonical Contracts
 # ---------------------------------------------------------------------------
 
-TARGET_VERSION_NAME = "2.7.0"
-TARGET_VERSION_CODE = 20700
+TARGET_VERSION_NAME = "2.8.0"
+TARGET_VERSION_CODE = 20800
 TARGET_DESKTOP_PARITY_VERSION = "2.7.1"
 TARGET_DESKTOP_PARITY_COMMIT = "f4dbe5462d"
 CANONICAL_REPOSITORY = "fabushiandroid/fabushi-android"
@@ -5767,9 +5767,9 @@ def _build_synthetic_apk(
 def _build_synthetic_release_bundle(
     out_dir: Path,
     *,
-    tag: str = "v2.7.0",
-    version: str = "2.7.0",
-    version_code: int = 20700,
+    tag: str = "v2.8.0",
+    version: str = "2.8.0",
+    version_code: int = 20800,
     repository: str = CANONICAL_REPOSITORY,
     variants: tuple[str, ...] = ("githubRelease", "release", "debug"),
     apk_overrides: dict[str, dict[str, bytes | None]] | None = None,
@@ -5870,7 +5870,7 @@ incremental = false
         repo_root / "mobile/android/rust/mahayana_android_host/Cargo.toml",
         """[package]
 name = "mahayana_android_host"
-version = "2.7.0"
+version = "2.8.0"
 edition = "2021"
 license = "Apache-2.0"
 """,
@@ -5883,7 +5883,7 @@ license = "Apache-2.0"
         "feature.info" => {
             return Ok(json!({
                 "platform": "android",
-                "runtimeVersion": if self.test_mode { "2.7.0-test" } else { "2.7.0" },
+                "runtimeVersion": if self.test_mode { "2.8.0-test" } else { "2.8.0" },
                 "desktopParityVersion": "2.7.1",
                 "desktopParityCommit": "f4dbe5462d",
             }));
@@ -5898,8 +5898,8 @@ license = "Apache-2.0"
         repo_root / "mobile/android/app/build.gradle",
         """android {
     defaultConfig {
-        versionCode = (project.findProperty('versionCode') ?: '20700').toString().toInteger()
-        versionName = (project.findProperty('versionName') ?: '2.7.0').toString()
+        versionCode = (project.findProperty('versionCode') ?: '20800').toString().toInteger()
+        versionName = (project.findProperty('versionName') ?: '2.8.0').toString()
         buildConfigField 'boolean', 'GITHUB_UPDATES_ENABLED', 'false'
     }
     androidResources {
@@ -5929,10 +5929,10 @@ license = "Apache-2.0"
     _write_text(
         repo_root / "mobile/android/mika-agent/build.gradle.kts",
         """val resolvedVersionName: String =
-    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.7.0"
+    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.8.0"
 val resolvedVersionCode: Int =
     (project.findProperty("versionCode")?.toString()?.trim()?.takeIf { it.isNotEmpty() })
-        ?.let { it.toInt() } ?: 20700
+        ?.let { it.toInt() } ?: 20800
 
 android {
     packaging {
@@ -5985,7 +5985,7 @@ export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-
         repo_root / "scripts/package_android_release.py",
         """import argparse
 def parse_apk_manifest_version_axml(axml_bytes):
-    return ("2.7.0", 20700, False)
+    return ("2.8.0", 20800, False)
 def verify_apk_version_parity(apk_path, expected_version, expected_version_code):
     return (expected_version, expected_version_code)
 def build_arg_parser():
@@ -5993,7 +5993,7 @@ def build_arg_parser():
     parser.add_argument("--repository", default="fabushiandroid/fabushi-android")
     return parser
 def main():
-    verify_apk_version_parity("a.apk", "2.7.0", 20700)
+    verify_apk_version_parity("a.apk", "2.8.0", 20800)
     return 0
 """,
     )
@@ -6165,7 +6165,7 @@ class TelegramMikaChannelBridge {
         _git_run(repo_root, "config", "user.name", "Verifier Test")
         _git_run(repo_root, "config", "user.email", "verifier@example.invalid")
         _git_run(repo_root, "add", ".")
-        _git_run(repo_root, "commit", "-q", "-m", "synthetic compliant v2.7.0 repo")
+        _git_run(repo_root, "commit", "-q", "-m", "synthetic compliant v2.8.0 repo")
         # Add intentionally untracked Teamwork artifacts (must NEVER cause false failure!)
         _write_text(repo_root / ".agents/teamwork/scratch.md", "untracked teamwork note\n")
         _write_text(repo_root / "TEST_INFRA.md", "untracked test infra\n")
@@ -6242,7 +6242,7 @@ class _SelfTestSuite(unittest.TestCase):
         toml_src = (
             '[package]\n'
             'name = "mahayana_android_host"\n'
-            'version = "2.7.0"\n'
+            'version = "2.8.0"\n'
             'license = "Apache-2.0"\n\n'
             '[[test]]\n'
             'name = "e2e"\n'
@@ -6257,7 +6257,7 @@ class _SelfTestSuite(unittest.TestCase):
             'debug = 2\n'
         )
         secs = parse_toml_sections(toml_src)
-        self.assertEqual(secs["package"]["version"], '"2.7.0"')
+        self.assertEqual(secs["package"]["version"], '"2.8.0"')
         self.assertEqual(secs["package"]["license"], '"Apache-2.0"')
         self.assertEqual(secs["profile.release"]["debug"], "0")
 
@@ -6268,22 +6268,22 @@ class _SelfTestSuite(unittest.TestCase):
             '    let r = r#"keep // and /* raw */"#;\n'
             "    /* outer /* nested */ comment */\n"
             "    let ch = '/';\n"
-            '    "2.7.0"\n'
+            '    "2.8.0"\n'
             "}\n"
         )
         stripped = strip_rust_comments(src)
         self.assertIn("<'a>", stripped)
         self.assertIn("&'static str", stripped)
         self.assertIn('r#"keep // and /* raw */"#', stripped)
-        self.assertIn('"2.7.0"', stripped)
+        self.assertIn('"2.8.0"', stripped)
         self.assertNotIn("nested", stripped)
 
     def test_version_code_formula_positive_and_negative(self) -> None:
-        self.assertEqual(compute_version_code("v2.7.0"), 20700)
-        self.assertEqual(compute_version_code("2.7.0"), 20700)
+        self.assertEqual(compute_version_code("v2.8.0"), 20800)
+        self.assertEqual(compute_version_code("2.8.0"), 20800)
         self.assertEqual(compute_version_code("android-v2.6.1"), 20601)
-        self.assertEqual(compute_version_code("v2.7.0-rc.1+42"), 20700)
-        for bad in ("1.9.9", "v02.7.0", "v2.100.0", "v2.6.100", "v2.6", "../v2.7.0", ""):
+        self.assertEqual(compute_version_code("v2.8.0-rc.1+42"), 20800)
+        for bad in ("1.9.9", "v02.8.0", "v2.100.0", "v2.6.100", "v2.6", "../v2.8.0", ""):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                 compute_version_code(bad)
 
@@ -6467,9 +6467,9 @@ def build_arg_parser():
                 """android {
     defaultConfig {
         versionCode =
-            (project.findProperty('versionCode') ?: '20700').toString().toInteger()
+            (project.findProperty('versionCode') ?: '20800').toString().toInteger()
         versionName =
-            (project.findProperty('versionName') ?: '2.7.0').toString()
+            (project.findProperty('versionName') ?: '2.8.0').toString()
         buildConfigField 'boolean', 'GITHUB_UPDATES_ENABLED', 'false'
     }
     androidResources { noCompress += 'xz' }
@@ -7059,9 +7059,9 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             bundle = _build_synthetic_release_bundle(Path(tmp) / "dist")
             results = run_apk_checks(
                 bundle,
-                expected_tag="v2.7.0",
-                expected_version="2.7.0",
-                expected_version_code=20700,
+                expected_tag="v2.8.0",
+                expected_version="2.8.0",
+                expected_version_code=20800,
             )
             failed = [r for r in results if not r.passed]
             self.assertEqual(failed, [], f"Unexpected APK failures: {failed}")
@@ -7073,11 +7073,11 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 Path(tmp) / "dist_partial", variants=("githubRelease",)
             )
             # Without --allow-partial-variants -> FAIL
-            by_id_strict = self._results_by_id(run_apk_checks(partial, expected_tag="v2.7.0"))
+            by_id_strict = self._results_by_id(run_apk_checks(partial, expected_tag="v2.8.0"))
             self.assertFalse(by_id_strict["APK-VARIANTS-01"].passed)
             # With --allow-partial-variants -> PASS
             results_partial = run_apk_checks(
-                partial, expected_tag="v2.7.0", allow_partial_variants=True
+                partial, expected_tag="v2.8.0", allow_partial_variants=True
             )
             self.assertTrue(all(r.passed for r in results_partial))
 
@@ -7146,7 +7146,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, expected_prefix, kwargs in binary_cases:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label, **kwargs)
-                results = run_apk_checks(bundle, expected_tag="v2.7.0")
+                results = run_apk_checks(bundle, expected_tag="v2.8.0")
                 failed_target = [
                     r for r in results if not r.passed and r.check_id.startswith(expected_prefix)
                 ]
@@ -7202,7 +7202,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, entry_name, evil_bytes, evil_ctype, expected_prefix in shadow_cases:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 with zipfile.ZipFile(primary, "r") as zf_in:
                     orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
                 with warnings.catch_warnings():
@@ -7212,7 +7212,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         for info, payload in orig_items:
                             zf_out.writestr(info.filename, payload, compress_type=info.compress_type)
                 _rewrap_bundle_hashes(bundle)
-                results = run_apk_checks(bundle, expected_tag="v2.7.0")
+                results = run_apk_checks(bundle, expected_tag="v2.8.0")
                 by_id = self._results_by_id(results)
                 self.assertFalse(
                     by_id[f"APK-ARCHIVE-{primary.name}"].passed,
@@ -7226,7 +7226,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # 2. ZIP LFH compress_method=8 vs CDH compress_type=0 mismatch on rootfs.tar.xz
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "lfh_mismatch")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 rf_info = zf_in.getinfo("assets/runtime/rootfs.tar.xz")
                 lfh_off = rf_info.header_offset
@@ -7234,7 +7234,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             struct.pack_into("<H", raw_apk, lfh_off + 8, zipfile.ZIP_DEFLATED)
             primary.write_bytes(bytes(raw_apk))
             _rewrap_bundle_hashes(bundle)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id[f"APK-ROOTFS-{primary.name}"].passed)
 
         # 3. SHA256SUMS CRLF and lone CR must fail closed
@@ -7243,7 +7243,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
                 sums = bundle / "SHA256SUMS"
                 sums.write_bytes(sums.read_bytes().replace(b"\n", replacement))
-                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
                 self.assertFalse(
                     by_id["APK-SHA256SUMS-01"].passed, f"SHA256SUMS {label} unexpectedly passed"
                 )
@@ -7258,7 +7258,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             ext_sums.write_bytes((bundle / "SHA256SUMS").read_bytes())
             (bundle / "SHA256SUMS").unlink()
             (bundle / "SHA256SUMS").symlink_to(ext_sums)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id["APK-SHA256SUMS-01"].passed)
 
             bundle2 = _build_synthetic_release_bundle(root / "sym_manifest")
@@ -7266,15 +7266,15 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             ext_man.write_bytes((bundle2 / "fabushi-android-update.json").read_bytes())
             (bundle2 / "fabushi-android-update.json").unlink()
             (bundle2 / "fabushi-android-update.json").symlink_to(ext_man)
-            by_id2 = self._results_by_id(run_apk_checks(bundle2, expected_tag="v2.7.0"))
+            by_id2 = self._results_by_id(run_apk_checks(bundle2, expected_tag="v2.8.0"))
             self.assertFalse(by_id2["APK-UPDATE-MANIFEST-01"].passed)
 
             bundle3 = _build_synthetic_release_bundle(root / "sym_release_alias")
-            rel_apk = bundle3 / "Fabushi-Telegram-Mika-v2.7.0-release.apk"
-            gh_apk = bundle3 / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            rel_apk = bundle3 / "Fabushi-Telegram-Mika-v2.8.0-release.apk"
+            gh_apk = bundle3 / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             rel_apk.unlink()
             rel_apk.symlink_to(gh_apk.name)
-            by_id3 = self._results_by_id(run_apk_checks(bundle3, expected_tag="v2.7.0"))
+            by_id3 = self._results_by_id(run_apk_checks(bundle3, expected_tag="v2.8.0"))
             self.assertFalse(by_id3["APK-VARIANTS-01"].passed)
             self.assertFalse(by_id3["APK-SHA256SUMS-01"].passed)
 
@@ -7285,7 +7285,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             data = json.loads(mp.read_text(encoding="utf-8"))
             data["injectedUnknownKey"] = "sneaky"
             mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id["APK-UPDATE-MANIFEST-01"].passed)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -7293,7 +7293,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             mp = bundle / "fabushi-android-update.json"
             raw = mp.read_text(encoding="utf-8")
             mp.write_text(raw + (" " * (MAX_MANIFEST_BYTES + 256)) + "\n", encoding="utf-8")
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id["APK-UPDATE-MANIFEST-01"].passed)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -7302,7 +7302,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             raw = mp.read_text(encoding="utf-8")
             dup_raw = raw.replace('"schemaVersion": 1,', '"schemaVersion": 999,\n  "schemaVersion": 1,', 1)
             mp.write_text(dup_raw, encoding="utf-8")
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id["APK-UPDATE-MANIFEST-01"].passed)
 
         # 6. Crash resilience under --json (invalid UTF-8 SHA256SUMS, ELOOP symlinks, chmod 000)
@@ -7310,7 +7310,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             out = io.StringIO()
             err = io.StringIO()
             rc = main(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"],
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"],
                 stdout=out,
                 stderr=err,
             )
@@ -7334,7 +7334,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
 
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "eloop_apk")
-            gh = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            gh = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             gh.unlink()
             gh.symlink_to(gh.name)
             _assert_clean_json_fail(bundle, "APK-UPDATE-MANIFEST-01")
@@ -7342,7 +7342,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         if os.geteuid() != 0:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / "chmod_000_apk")
-                gh = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                gh = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 mp = bundle / "fabushi-android-update.json"
                 os.chmod(gh, 0)
                 try:
@@ -7363,9 +7363,9 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 by_id = self._results_by_id(
                     run_apk_checks(
                         bundle,
-                        expected_tag="v2.7.0",
-                        expected_version="2.7.0",
-                        expected_version_code=20700,
+                        expected_tag="v2.8.0",
+                        expected_version="2.8.0",
+                        expected_version_code=20800,
                     )
                 )
                 self.assertFalse(
@@ -7515,7 +7515,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Positive 1: Valid zipalign-style 0xD935 LFH extra field (N-ZIP-01)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "zipalign_extra")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             with zipfile.ZipFile(primary, "w") as zf_out:
@@ -7526,13 +7526,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         zi.extra = struct.pack("<HH8s", 0xD935, 8, b"\x00" * 8)
                     zf_out.writestr(zi, payload, compress_type=info.compress_type)
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"zipalign extra failed: {results}")
 
         # Positive 2: Valid ZIP64 entry (N-ZIP-02)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "valid_zip64")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             with zipfile.ZipFile(primary, "w") as zf_out:
@@ -7543,16 +7543,16 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     else:
                         zf_out.writestr(info.filename, payload, compress_type=info.compress_type)
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"valid ZIP64 failed: {results}")
 
         # Negative (IT6-FIX-01): Prepended SFX ZIP (concat = 16, N-ZIP-03) MUST fail closed on all 3 checks
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "prepended_zip")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             primary.write_bytes((b"\x00" * 16) + primary.read_bytes())
             _rewrap_bundle_hashes(bundle)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             for pref in ("APK-ARCHIVE", "APK-ELF16K", "APK-ROOTFS"):
                 res = by_id[f"{pref}-{primary.name}"]
                 self.assertFalse(res.passed, f"Prepended concat=16 APK evaded {pref}: {res}")
@@ -7579,7 +7579,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
 
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "streaming_zip")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             sink = _NonSeekableSink()
@@ -7591,21 +7591,21 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         wfh.write(payload)
             primary.write_bytes(sink.getvalue())
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"streaming ZIP failed: {results}")
 
         # Negative LFH tampering attacks (all MUST fail APK-ROOTFS-*)
         def _patch_lfh_and_assert_fail(label: str, patcher: Any) -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 with zipfile.ZipFile(primary, "r") as zf_in:
                     rf_info = zf_in.getinfo("assets/runtime/rootfs.tar.xz")
                 raw = bytearray(primary.read_bytes())
                 patcher(raw, rf_info)
                 primary.write_bytes(bytes(raw))
                 _rewrap_bundle_hashes(bundle)
-                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
                 self.assertFalse(
                     by_id[f"APK-ROOTFS-{primary.name}"].passed,
                     f"LFH attack {label!r} evaded APK-ROOTFS check",
@@ -7639,7 +7639,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Negative ZIP64 LFH: valid ZIP64 entry with tampered 0x0001 compressed size
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "zip64_bad_comp")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             with zipfile.ZipFile(primary, "w") as zf_out:
@@ -7659,13 +7659,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             struct.pack_into("<Q", raw, extra_off + 12, rf_info.file_size - 1)
             primary.write_bytes(bytes(raw))
             _rewrap_bundle_hashes(bundle)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id[f"APK-ROOTFS-{primary.name}"].passed)
 
         # Negative ZIP64 LFH: truncated 0x0001 extra field (data_size=8 < 16)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "zip64_truncated_extra")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             with zipfile.ZipFile(primary, "w") as zf_out:
@@ -7685,7 +7685,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             struct.pack_into("<HHI", raw, extra_off + 12, 0xD935, 4, 0)
             primary.write_bytes(bytes(raw))
             _rewrap_bundle_hashes(bundle)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             self.assertFalse(by_id[f"APK-ROOTFS-{primary.name}"].passed)
 
     def test_deeply_nested_json_recursion_error_resilience(self) -> None:
@@ -7701,7 +7701,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 out = io.StringIO()
                 err = io.StringIO()
                 rc = main(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"],
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"],
                     stdout=out,
                     stderr=err,
                 )
@@ -7934,7 +7934,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 '    match method {\n'
                 '        "feature.info" => {\n'
                 '            return Ok(json!({\n'
-                '                "runtimeVersion": if self.test_mode { "2.7.0-test".to_string() } else { env!("CARGO_PKG_VERSION").to_string() },\n'
+                '                "runtimeVersion": if self.test_mode { "2.8.0-test".to_string() } else { env!("CARGO_PKG_VERSION").to_string() },\n'
                 '                "desktopParityVersion": "2.7.1",\n'
                 '                "desktopParityCommit": "f4dbe5462d",\n'
                 '            }));\n'
@@ -8284,28 +8284,28 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Positive 1: ZIP64 streaming ZIP (W3-02d-z64)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "pos_stream_z64")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             _rewrite_primary_streaming(primary, force_zip64=True)
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"W3-02d-z64 failed: {results}")
 
         # Positive 2: Standard streaming ZIP with unsigned 12-byte Data Descriptor
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "pos_stream_unsigned_dd")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             _build_unsigned_streaming_apk(primary)
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"unsigned DD failed: {results}")
 
         # Negative (IT6-FIX-01): Prepended streaming ZIP (concat=16 + 0x0008) MUST fail closed on all 3 checks
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "neg_prepended_stream")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             _rewrite_primary_streaming(primary, force_zip64=False, prepend_bytes=b"\x00" * 16)
             _rewrap_bundle_hashes(bundle)
-            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+            by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
             for pref in ("APK-ARCHIVE", "APK-ELF16K", "APK-ROOTFS"):
                 res = by_id[f"{pref}-{primary.name}"]
                 self.assertFalse(res.passed, f"Prepended streaming concat=16 APK evaded {pref}: {res}")
@@ -8314,7 +8314,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Positive 4: Streaming ZIP with all-populated LFH matching CDH + valid Data Descriptor
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "pos_stream_populated")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             _rewrite_primary_streaming(primary, force_zip64=False)
             with zipfile.ZipFile(primary, "r") as zf_in:
                 rf = zf_in.getinfo("assets/runtime/rootfs.tar.xz")
@@ -8322,13 +8322,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             struct.pack_into("<III", raw, rf.header_offset + 14, rf.CRC, rf.compress_size, rf.file_size)
             primary.write_bytes(bytes(raw))
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"populated stream failed: {results}")
 
         # Positive 5: Valid UTF-8 flag (0x0800) + 0xD935 + 2B zero pad (W5-01 style)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "pos_utf8_and_zalign_pad")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 orig_items = [(info, zf_in.read(info)) for info in zf_in.infolist()]
             with zipfile.ZipFile(primary, "w") as zf_out:
@@ -8340,7 +8340,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         zi.extra = struct.pack("<HH4s", 0xD935, 4, b"\x00" * 4) + b"\x00\x00"
                     zf_out.writestr(zi, payload, compress_type=info.compress_type)
             _rewrap_bundle_hashes(bundle)
-            results = run_apk_checks(bundle, expected_tag="v2.7.0")
+            results = run_apk_checks(bundle, expected_tag="v2.8.0")
             self.assertEqual([r for r in results if not r.passed], [], f"UTF-8 + zero-pad failed: {results}")
 
         # Helper to assert APK-ROOTFS failure
@@ -8352,10 +8352,10 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         ) -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 setup_fn(primary)
                 _rewrap_bundle_hashes(bundle)
-                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.7.0"))
+                by_id = self._results_by_id(run_apk_checks(bundle, expected_tag="v2.8.0"))
                 res = by_id[f"APK-ROOTFS-{primary.name}"]
                 self.assertFalse(res.passed, f"Attack {label!r} evaded APK-ROOTFS check")
                 if expected_substr is not None:
@@ -8957,7 +8957,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 with zipfile.ZipFile(primary, "r") as zf_in:
                     orig_items = [(i, zf_in.read(i)) for i in zf_in.infolist()]
                 with zipfile.ZipFile(primary, "w") as zf_out:
@@ -8978,7 +8978,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 _rewrap_bundle_hashes(bundle)
 
                 rc, payload, _ = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 1, f"{label} expected rc=1")
                 cmap = _checks_map(payload)
@@ -8995,12 +8995,12 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     )
                 # Ensure remaining APKs were NOT skipped
                 self.assertEqual(
-                    cmap["APK-ARCHIVE-Fabushi-Telegram-Mika-v2.7.0-release.apk"]["status"],
+                    cmap["APK-ARCHIVE-Fabushi-Telegram-Mika-v2.8.0-release.apk"]["status"],
                     "PASS",
                     f"{label} aborted remaining release APK checks",
                 )
                 self.assertEqual(
-                    cmap["APK-ARCHIVE-Fabushi-Telegram-Mika-v2.7.0-debug.apk"]["status"],
+                    cmap["APK-ARCHIVE-Fabushi-Telegram-Mika-v2.8.0-debug.apk"]["status"],
                     "PASS",
                     f"{label} aborted remaining debug APK checks",
                 )
@@ -9112,11 +9112,11 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, kwargs, expected_substr in cdh_attacks:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 _build_custom_apk_zip(primary, **kwargs)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload, _ = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 1, f"{label} evaded CDH extra check (rc={rc})")
                 rf_check = _checks_map(payload)[f"APK-ROOTFS-{primary.name}"]
@@ -9174,7 +9174,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             ),
             (
                 "POS-EOCD-COMMENT",
-                {"eocd_comment": b"Fabushi Android v2.7.0 signed release archive"},
+                {"eocd_comment": b"Fabushi Android v2.8.0 signed release archive"},
             ),
             (
                 "POS-CDH-ZIPALIGN-ZERO-PAD-1B",
@@ -9201,11 +9201,11 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, kwargs in positive_variants:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 _build_custom_apk_zip(primary, **kwargs)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload, _ = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 0, f"{label} regressed (rc={rc}): {payload}")
                 self.assertTrue(payload["passed"], f"{label} expected passed=True")
@@ -9213,7 +9213,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Negative (IT6-FIX-01): Prepended concat=16 ZIP64 APK MUST fail closed on all 3 checks
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "NEG-PREPENDED-CONCAT16-Z64")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             _build_custom_apk_zip(
                 primary,
                 rootfs_cdh_zip64=True,
@@ -9223,7 +9223,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             )
             _rewrap_bundle_hashes(bundle)
             rc, payload, _ = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 1, f"NEG-PREPENDED-CONCAT16-Z64 evaded check: {payload}")
             cmap = _checks_map(payload)
@@ -9233,7 +9233,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Direct + CLI negative check (IT6-FIX-01): EOCD comment containing PK\x05\x06 MUST fail closed
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "direct_eocd_magic_comment")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             with zipfile.ZipFile(primary, "r") as zf_in:
                 rf_ref = zf_in.getinfo("assets/runtime/rootfs.tar.xz")
             _build_custom_apk_zip(
@@ -9249,7 +9249,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             self.assertIn("PK\\x05\\x06", rec_err or "")
             _rewrap_bundle_hashes(bundle)
             rc, payload, _ = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 1)
             cmap = _checks_map(payload)
@@ -9278,7 +9278,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, streaming_z64 in (("N-ZIP-02-CLI", False), ("W3-02d-z64-CLI", True)):
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 with zipfile.ZipFile(primary, "r") as zf_in:
                     orig_items = [(i, zf_in.read(i)) for i in zf_in.infolist()]
                 if streaming_z64:
@@ -9302,7 +9302,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                                 zf_out.writestr(i.filename, d, compress_type=i.compress_type)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload, _ = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 0, f"{label} regressed (rc={rc}): {payload}")
                 self.assertTrue(payload["passed"], f"{label} expected passed=True")
@@ -9320,7 +9320,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 _build_synthetic_compliant_repo(root)
                 target_file = root / rel_gradle
                 target_file.write_text(
-                    target_file.read_text(encoding="utf-8").replace("20700", bigint_str),
+                    target_file.read_text(encoding="utf-8").replace("20800", bigint_str),
                     encoding="utf-8",
                 )
                 rc, payload, _ = _run_cli_json(
@@ -9681,12 +9681,12 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         for label, mutate_fn, expected_fail_prefixes in zip_attacks:
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 mutated = mutate_fn(_base_entries(primary))
                 _write_raw_apk_zip(primary, mutated)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 1, f"{label} evaded check (rc={rc}): {payload}")
                 cmap = _checks_map(payload)
@@ -9703,7 +9703,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
         # Positive IT5-FIX-01: harmless redundant 0x7075 (up_name == orig_filename) MUST PASS
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "POS-7075-REDUNDANT")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             base = _base_entries(primary)
             redundant = [
                 (fn, d, ct, _make_7075_extra(fn, fn.decode("utf-8")), 0)
@@ -9719,7 +9719,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
             _write_raw_apk_zip(primary, redundant)
             _rewrap_bundle_hashes(bundle)
             rc, payload = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 0, f"POS-7075-REDUNDANT regressed: {payload}")
             self.assertTrue(payload["passed"])
@@ -9771,7 +9771,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         host_cargo: (
                             '[package]\nname = "mahayana_android_host"\nversion = "1.0.0"\n'
                             'edition = "2021"\nlicense = "MIT"\n'
-                            '["".package]\nversion = "2.7.0"\nlicense = "Apache-2.0"\n'
+                            '["".package]\nversion = "2.8.0"\nlicense = "Apache-2.0"\n'
                         )
                     },
                     ("STATIC-VERSION-01",),
@@ -9795,7 +9795,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         host_cargo: (
                             '[package]\nname = "mahayana_android_host"\nversion = "0.1.0"\n'
                             'edition = "2021"\nlicense = "GPL-3.0"\n'
-                            '[""."".package]\nversion = "2.7.0"\nlicense = "Apache-2.0"\n'
+                            '[""."".package]\nversion = "2.8.0"\nlicense = "Apache-2.0"\n'
                         )
                     },
                     ("STATIC-VERSION-01",),
@@ -9806,7 +9806,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         host_cargo: (
                             '[package]\nname = "mahayana_android_host"\nversion = "1.0.0"\n'
                             'edition = "2021"\nlicense = "MIT"\n'
-                            '["".package]\nversion = "2.7.0"\nlicense = "Apache-2.0"\n'
+                            '["".package]\nversion = "2.8.0"\nlicense = "Apache-2.0"\n'
                         ),
                         lib_rs: (
                             'pub fn dispatch(&self, method: &str) -> Value {\n'
@@ -9915,17 +9915,17 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                 return src.replace(old, new, 1)
 
             default_vc_line = (
-                "versionCode = (project.findProperty('versionCode') ?: '20700').toString().toInteger()"
+                "versionCode = (project.findProperty('versionCode') ?: '20800').toString().toInteger()"
             )
             default_vn_line = (
-                "versionName = (project.findProperty('versionName') ?: '2.7.0').toString()"
+                "versionName = (project.findProperty('versionName') ?: '2.8.0').toString()"
             )
 
             gradle_attacks: list[tuple[str, Path, str]] = [
                 (
                     "GRADLE-OCTAL-DIRECT-APP",
                     app_gradle,
-                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = 020700"),
+                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = 020800"),
                 ),
                 (
                     "GRADLE-LEADZERO-UNQUOTED-APP",
@@ -9933,13 +9933,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vc_line,
-                        "versionCode = (project.findProperty('versionCode') ?: 0000020700).toString().toInteger()",
+                        "versionCode = (project.findProperty('versionCode') ?: 0000020800).toString().toInteger()",
                     ),
                 ),
                 (
                     "GRADLE-LEADZERO-MIKA",
                     mika_gradle,
-                    _replace_once(orig_mika_gradle, "?: 20700", "?: 0000020700"),
+                    _replace_once(orig_mika_gradle, "?: 20800", "?: 0000020800"),
                 ),
                 (
                     "GRADLE-NEG-QUOTED-APP",
@@ -9947,13 +9947,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vc_line,
-                        "versionCode = (project.findProperty('versionCode') ?: '-20700').toString().toInteger()",
+                        "versionCode = (project.findProperty('versionCode') ?: '-20800').toString().toInteger()",
                     ),
                 ),
                 (
                     "GRADLE-NEG-DIRECT-APP",
                     app_gradle,
-                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = -20700"),
+                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = -20800"),
                 ),
                 (
                     "GRADLE-ELVIS-FALLTHROUGH-APP",
@@ -9961,13 +9961,13 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vc_line,
-                        "versionCode = (project.findProperty('v20700') ?: defaultVc)",
+                        "versionCode = (project.findProperty('v20800') ?: defaultVc)",
                     ),
                 ),
                 (
                     "GRADLE-ARITH-DIRECT-APP",
                     app_gradle,
-                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = 20700 - 100"),
+                    _replace_once(orig_app_gradle, default_vc_line, "versionCode = 20800 - 100"),
                 ),
                 (
                     "GRADLE-ARITH-ELVIS-APP",
@@ -9975,19 +9975,19 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vc_line,
-                        "versionCode = (project.findProperty('versionCode') ?: '20700').toString().toInteger() - 100",
+                        "versionCode = (project.findProperty('versionCode') ?: '20800').toString().toInteger() - 100",
                     ),
                 ),
                 (
                     "GRADLE-MIKA-ARITH",
                     mika_gradle,
-                    _replace_once(orig_mika_gradle, "?: 20700", "?: 20700 - 100"),
+                    _replace_once(orig_mika_gradle, "?: 20800", "?: 20800 - 100"),
                 ),
                 (
                     "GRADLE-VN-CONCAT-APP",
                     app_gradle,
                     _replace_once(
-                        orig_app_gradle, default_vn_line, "versionName = '2.7.0' + '-dirty'"
+                        orig_app_gradle, default_vn_line, "versionName = '2.8.0' + '-dirty'"
                     ),
                 ),
                 (
@@ -9996,7 +9996,7 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vn_line,
-                        "versionName = (project.findProperty('2.7.0') ?: staleVer)",
+                        "versionName = (project.findProperty('2.8.0') ?: staleVer)",
                     ),
                 ),
                 (
@@ -10005,18 +10005,18 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                     _replace_once(
                         orig_app_gradle,
                         default_vn_line,
-                        "versionName = (project.findProperty('versionName') ?: '2.7.0').toString() + '-dirty'",
+                        "versionName = (project.findProperty('versionName') ?: '2.8.0').toString() + '-dirty'",
                     ),
                 ),
                 (
                     "GRADLE-MIKA-NEG",
                     mika_gradle,
-                    _replace_once(orig_mika_gradle, "?: 20700", "?: -20700"),
+                    _replace_once(orig_mika_gradle, "?: 20800", "?: -20800"),
                 ),
                 (
                     "GRADLE-MIKA-VN-CONCAT",
                     mika_gradle,
-                    _replace_once(orig_mika_gradle, '?: "2.7.0"', '?: "2.7.0" + "-dirty"'),
+                    _replace_once(orig_mika_gradle, '?: "2.8.0"', '?: "2.8.0" + "-dirty"'),
                 ),
             ]
 
@@ -10045,19 +10045,19 @@ fun TelegramChatScreen(onVerifyPin: suspend (String) -> Boolean) {
                         _replace_once(
                             orig_app_gradle,
                             default_vc_line,
-                            "versionCode = 20700 // release bump",
+                            "versionCode = 20800 // release bump",
                         ),
                         default_vn_line,
-                        "versionName = '2.7.0' // release bump",
+                        "versionName = '2.8.0' // release bump",
                     ),
                     """val resolvedVersionName: String =
-    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.7.0" // v2.7.0
+    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.8.0" // v2.8.0
 val resolvedVersionCode: Int =
     (project.findProperty("versionCode")?.toString()?.trim()?.takeIf { it.isNotEmpty() })
         ?.let { raw ->
             raw.toIntOrNull()?.takeIf { it > 0 }
                 ?: throw GradleException("Invalid -PversionCode='$raw'")
-        } ?: 20700 // v2.7.0
+        } ?: 20800 // v2.8.0
 
 android {
     packaging { jniLibs { useLegacyPackaging = true } }
@@ -10068,9 +10068,9 @@ android {
                 (
                     "POS-GRADLE-SPACE-DIRECT",
                     _replace_once(
-                        _replace_once(orig_app_gradle, default_vc_line, "versionCode 20700"),
+                        _replace_once(orig_app_gradle, default_vc_line, "versionCode 20800"),
                         default_vn_line,
-                        'versionName "2.7.0"',
+                        'versionName "2.8.0"',
                     ),
                     orig_mika_gradle,
                 ),
@@ -10080,10 +10080,10 @@ android {
                         _replace_once(
                             orig_app_gradle,
                             default_vc_line,
-                            "versionCode = (project.findProperty('versionCode') ?: 20700).toString().toInteger()",
+                            "versionCode = (project.findProperty('versionCode') ?: 20800).toString().toInteger()",
                         ),
                         default_vn_line,
-                        'versionName = (project.findProperty("versionName") ?: "2.7.0").toString()',
+                        'versionName = (project.findProperty("versionName") ?: "2.8.0").toString()',
                     ),
                     orig_mika_gradle,
                 ),
@@ -10093,10 +10093,10 @@ android {
                         _replace_once(
                             orig_app_gradle,
                             default_vc_line,
-                            "versionCode = (\n            project.findProperty('versionCode') ?: \"20700\"\n        ).toString().toInteger()",
+                            "versionCode = (\n            project.findProperty('versionCode') ?: \"20800\"\n        ).toString().toInteger()",
                         ),
                         default_vn_line,
-                        "versionName = (\n            project.findProperty('versionName') ?: \"2.7.0\"\n        ).toString()",
+                        "versionName = (\n            project.findProperty('versionName') ?: \"2.8.0\"\n        ).toString()",
                     ),
                     orig_mika_gradle,
                 ),
@@ -10288,11 +10288,11 @@ android {
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                target = bundle / f"Fabushi-Telegram-Mika-v2.7.0-{variant}.apk"
+                target = bundle / f"Fabushi-Telegram-Mika-v2.8.0-{variant}.apk"
                 _write_concat_dual_cd_polyglot(target, zip64=use_z64)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 1, f"{label} evaded verification: {payload}")
                 cmap = _checks_map(payload)
@@ -10398,11 +10398,11 @@ android {
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                target = bundle / f"Fabushi-Telegram-Mika-v2.7.0-{variant}.apk"
+                target = bundle / f"Fabushi-Telegram-Mika-v2.8.0-{variant}.apk"
                 _write_dual_eocd_comment_polyglot(target, mode=mode)
                 _rewrap_bundle_hashes(bundle)
                 rc, payload = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 1, f"{label} evaded verification: {payload}")
                 cmap = _checks_map(payload)
@@ -10416,7 +10416,7 @@ android {
         # 3a. CHK-CDH-DISK1-NON-ROOTFS
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "CHK-CDH-DISK1-NON-ROOTFS")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             items = _read_clean_items(primary)
             buf = bytearray()
             cdhs: list[bytes] = []
@@ -10445,7 +10445,7 @@ android {
             primary.write_bytes(bytes(buf))
             _rewrap_bundle_hashes(bundle)
             rc, payload = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 1)
             cmap = _checks_map(payload)
@@ -10457,7 +10457,7 @@ android {
         # 3b. OBS-IT6-01: Empty 0x7075 (dsz=5) -> stderr="" AND all 3 checks FAIL
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "CHK-7075-EMPTY-DSZ5")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             items = _read_clean_items(primary)
             buf = bytearray()
             cdhs = []
@@ -10489,7 +10489,7 @@ android {
             primary.write_bytes(bytes(buf))
             _rewrap_bundle_hashes(bundle)
             rc, payload = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 1, f"Empty 0x7075 dsz=5 evaded check: {payload}")
             cmap = _checks_map(payload)
@@ -10499,7 +10499,7 @@ android {
         # 3c. OBS-IT6-01: Overlapped entries UserWarning -> stderr="" AND all 3 checks FAIL
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _build_synthetic_release_bundle(Path(tmp) / "ATK-OVERLAP-ENTRIES")
-            primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+            primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
             items = _read_clean_items(primary)
             buf = bytearray()
             cdhs = []
@@ -10539,7 +10539,7 @@ android {
             primary.write_bytes(bytes(buf))
             _rewrap_bundle_hashes(bundle)
             rc, payload = _run_cli_json(
-                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
             )
             self.assertEqual(rc, 1)
             cmap = _checks_map(payload)
@@ -10553,7 +10553,7 @@ android {
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 bundle = _build_synthetic_release_bundle(Path(tmp) / label)
-                primary = bundle / "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
+                primary = bundle / "Fabushi-Telegram-Mika-v2.8.0-githubRelease.apk"
                 items = _read_clean_items(primary)
                 buf = bytearray()
                 cdhs = []
@@ -10599,7 +10599,7 @@ android {
                 primary.write_bytes(bytes(buf))
                 _rewrap_bundle_hashes(bundle)
                 rc, payload = _run_cli_json(
-                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.7.0", "--json"]
+                    ["--mode=apk", f"--apk-dir={bundle}", "--tag=v2.8.0", "--json"]
                 )
                 self.assertEqual(rc, 0, f"{label} regressed: {payload}")
                 self.assertTrue(payload["passed"])
@@ -10708,16 +10708,16 @@ android {
             orig_app = app_gradle.read_text(encoding="utf-8")
             orig_mika = mika_gradle.read_text(encoding="utf-8")
 
-            vc_orig = "versionCode = (project.findProperty('versionCode') ?: '20700').toString().toInteger()"
-            vn_orig = "versionName = (project.findProperty('versionName') ?: '2.7.0').toString()"
+            vc_orig = "versionCode = (project.findProperty('versionCode') ?: '20800').toString().toInteger()"
+            vn_orig = "versionName = (project.findProperty('versionName') ?: '2.8.0').toString()"
             mika_vn_orig = (
                 'val resolvedVersionName: String =\n'
-                '    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.7.0"'
+                '    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.8.0"'
             )
             mika_vc_orig = (
                 'val resolvedVersionCode: Int =\n'
                 '    (project.findProperty("versionCode")?.toString()?.trim()?.takeIf { it.isNotEmpty() })\n'
-                '        ?.let { it.toInt() } ?: 20700'
+                '        ?.let { it.toInt() } ?: 20800'
             )
 
             def _rep(src: str, old: str, new: str) -> str:
@@ -10732,7 +10732,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val resolvedVersionCode: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 20500 ?: 20700',
+                        'val resolvedVersionCode: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 20500 ?: 20800',
                     ),
                 ),
                 (
@@ -10741,7 +10741,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString()) ?: "2.5.0" ?: "2.7.0"',
+                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString()) ?: "2.5.0" ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -10750,7 +10750,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val resolvedVersionCode: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 20500).takeIf { it > 0 } ?: 20700',
+                        'val resolvedVersionCode: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 20500).takeIf { it > 0 } ?: 20800',
                     ),
                 ),
                 (
@@ -10759,13 +10759,13 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString() ?: "2.5.0").takeIf { it.isNotEmpty() } ?: "2.7.0"',
+                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString() ?: "2.5.0").takeIf { it.isNotEmpty() } ?: "2.8.0"',
                     ),
                 ),
                 (
                     "ATK-MIKA-CONST-LEFT-ELVIS-VC",
                     mika_gradle,
-                    _rep(orig_mika, mika_vc_orig, "val resolvedVersionCode: Int = 20500 ?: 20700"),
+                    _rep(orig_mika, mika_vc_orig, "val resolvedVersionCode: Int = 20500 ?: 20800"),
                 ),
                 (
                     "ATK-MIKA-CONST-LEFT-ELVIS-VN",
@@ -10773,7 +10773,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = "2.5.0" ?: "2.7.0"',
+                        'val resolvedVersionName: String = "2.5.0" ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -10782,7 +10782,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val resolvedVersionCode: Int = project.findProperty("versionCode").let { 20500 } ?: 20700',
+                        'val resolvedVersionCode: Int = project.findProperty("versionCode").let { 20500 } ?: 20800',
                     ),
                 ),
                 # IT6-FIX-03: App chained & constant-left Elvis
@@ -10792,7 +10792,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (project.findProperty('versionCode') ?: ('20500') ?: '20700').toString().toInteger()",
+                        "versionCode = (project.findProperty('versionCode') ?: ('20500') ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -10801,7 +10801,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (project.findProperty('versionCode') ?: (20500) ?: 20700)",
+                        "versionCode = (project.findProperty('versionCode') ?: (20500) ?: 20800)",
                     ),
                 ),
                 (
@@ -10810,7 +10810,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (project.findProperty('versionCode') ?: Integer.valueOf(20500) ?: '20700').toString().toInteger()",
+                        "versionCode = (project.findProperty('versionCode') ?: Integer.valueOf(20500) ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -10819,13 +10819,13 @@ android {
                     _rep(
                         orig_app,
                         vn_orig,
-                        "versionName = (project.findProperty('versionName') ?: ('2.5.0') ?: '2.7.0').toString()",
+                        "versionName = (project.findProperty('versionName') ?: ('2.5.0') ?: '2.8.0').toString()",
                     ),
                 ),
                 (
                     "ATK-APP-CONST-LEFT-ELVIS-VC-INT",
                     app_gradle,
-                    _rep(orig_app, vc_orig, "versionCode = (20500 ?: 20700)"),
+                    _rep(orig_app, vc_orig, "versionCode = (20500 ?: 20800)"),
                 ),
                 (
                     "ATK-APP-CONST-LEFT-ELVIS-VC-STR",
@@ -10833,13 +10833,13 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = ('20500' ?: '20700').toString().toInteger()",
+                        "versionCode = ('20500' ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
                     "ATK-APP-CONST-LEFT-ELVIS-VN",
                     app_gradle,
-                    _rep(orig_app, vn_orig, "versionName = ('2.5.0' ?: '2.7.0').toString()"),
+                    _rep(orig_app, vn_orig, "versionName = ('2.5.0' ?: '2.8.0').toString()"),
                 ),
                 (
                     "ATK-APP-NESTED-PAREN-ELVIS-VC",
@@ -10847,7 +10847,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = ((project.findProperty('versionCode') ?: '20500') ?: '20700').toString().toInteger()",
+                        "versionCode = ((project.findProperty('versionCode') ?: '20500') ?: '20800').toString().toInteger()",
                     ),
                 ),
                 # IT6-FIX-04: Multiline, duplicates, string-shadow, custom get(), single-quoted .kts
@@ -10857,7 +10857,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (project.findProperty('versionCode') ?: '20700')\n            .toString().toInteger() - 100",
+                        "versionCode = (project.findProperty('versionCode') ?: '20800')\n            .toString().toInteger() - 100",
                     ),
                 ),
                 (
@@ -10866,13 +10866,13 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (\n            project.findProperty('versionCode') ?: '20700'\n        )\n            .toString().toInteger() - 100",
+                        "versionCode = (\n            project.findProperty('versionCode') ?: '20800'\n        )\n            .toString().toInteger() - 100",
                     ),
                 ),
                 (
                     "ATK-APP-MULTILINE-DIRECT-MINUS",
                     app_gradle,
-                    _rep(orig_app, vc_orig, "versionCode = 20700\n            .minus(100)"),
+                    _rep(orig_app, vc_orig, "versionCode = 20800\n            .minus(100)"),
                 ),
                 (
                     "ATK-APP-MULTILINE-VN-CONCAT",
@@ -10880,18 +10880,18 @@ android {
                     _rep(
                         orig_app,
                         vn_orig,
-                        "versionName = (project.findProperty('versionName') ?: '2.7.0')\n            .toString() + '-dirty'",
+                        "versionName = (project.findProperty('versionName') ?: '2.8.0')\n            .toString() + '-dirty'",
                     ),
                 ),
                 (
                     "ATK-APP-DUPLICATE-OVERRIDE-VC",
                     app_gradle,
-                    _rep(orig_app, vc_orig, "versionCode = 20700\n        versionCode = 20500"),
+                    _rep(orig_app, vc_orig, "versionCode = 20800\n        versionCode = 20500"),
                 ),
                 (
                     "ATK-APP-DUPLICATE-OVERRIDE-VN",
                     app_gradle,
-                    _rep(orig_app, vn_orig, "versionName = '2.7.0'\n        versionName = '2.5.0'"),
+                    _rep(orig_app, vn_orig, "versionName = '2.8.0'\n        versionName = '2.5.0'"),
                 ),
                 (
                     "ATK-APP-DUPLICATE-DEFAULTCONFIG",
@@ -10908,7 +10908,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        'def note = """\n        versionCode = 20700\n        """\n        versionCode = 20500',
+                        'def note = """\n        versionCode = 20800\n        """\n        versionCode = 20500',
                     ),
                 ),
                 (
@@ -10918,7 +10918,7 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "def s = '''\n        // fake comment\n        /* not a real comment\n        versionCode = 20700\n        versionName = '2.7.0'\n        '''\n        versionCode = 20500",
+                            "def s = '''\n        // fake comment\n        /* not a real comment\n        versionCode = 20800\n        versionName = '2.8.0'\n        '''\n        versionCode = 20500",
                         ),
                         vn_orig,
                         "versionName = '2.5.0'",
@@ -10930,7 +10930,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val doc = """\nval resolvedVersionCode: Int = 20700\n"""\nval resolvedVersionCode: Int = 20500',
+                        'val doc = """\nval resolvedVersionCode: Int = 20800\n"""\nval resolvedVersionCode: Int = 20500',
                     ),
                 ),
                 (
@@ -10939,7 +10939,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        "val resolvedVersionCode: Int = 20700\n    get() = 20500",
+                        "val resolvedVersionCode: Int = 20800\n    get() = 20500",
                     ),
                 ),
                 (
@@ -10948,13 +10948,13 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = "2.7.0"\n    get() = "2.5.0"',
+                        'val resolvedVersionName: String = "2.8.0"\n    get() = "2.5.0"',
                     ),
                 ),
                 (
                     "ATK-MIKA-SINGLE-QUOTED-STR",
                     mika_gradle,
-                    _rep(orig_mika, mika_vn_orig, "val resolvedVersionName: String = '2.7.0'"),
+                    _rep(orig_mika, mika_vn_orig, "val resolvedVersionName: String = '2.8.0'"),
                 ),
                 (
                     "ATK-MIKA-DUPLICATE-VC",
@@ -10962,13 +10962,13 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        "val resolvedVersionCode: Int = 20700\nval resolvedVersionCode: Int = 20500",
+                        "val resolvedVersionCode: Int = 20800\nval resolvedVersionCode: Int = 20500",
                     ),
                 ),
                 (
                     "ATK-MIKA-MUTABLE-VAR-VC",
                     mika_gradle,
-                    _rep(orig_mika, mika_vc_orig, "var resolvedVersionCode: Int = 20700"),
+                    _rep(orig_mika, mika_vc_orig, "var resolvedVersionCode: Int = 20800"),
                 ),
                 (
                     "ATK-MIKA-MULTILINE-MINUS",
@@ -10976,7 +10976,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        "val resolvedVersionCode: Int = 20700\n    .minus(100)",
+                        "val resolvedVersionCode: Int = 20800\n    .minus(100)",
                     ),
                 ),
             ]
@@ -11004,10 +11004,10 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "versionCode = (project.findProperty('versionCode') ?: System.getenv('VC') ?: '20700').toString().toInteger()",
+                            "versionCode = (project.findProperty('versionCode') ?: System.getenv('VC') ?: '20800').toString().toInteger()",
                         ),
                         vn_orig,
-                        "versionName = (project.findProperty('versionName') ?: providers.gradleProperty('vn').orNull ?: '2.7.0').toString()",
+                        "versionName = (project.findProperty('versionName') ?: providers.gradleProperty('vn').orNull ?: '2.8.0').toString()",
                     ),
                     _rep(
                         orig_mika,
@@ -11015,7 +11015,7 @@ android {
                         'val resolvedVersionCode: Int =\n'
                         '    project.findProperty("versionCode")?.toString()?.toIntOrNull()\n'
                         '        ?: System.getenv("VC")?.toIntOrNull()\n'
-                        '        ?: 20700',
+                        '        ?: 20800',
                     ),
                 ),
                 (
@@ -11024,10 +11024,10 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "versionCode = (project.findProperty('versionCode') ?: '20700')\n            .toString().toInteger()",
+                            "versionCode = (project.findProperty('versionCode') ?: '20800')\n            .toString().toInteger()",
                         ),
                         vn_orig,
-                        "versionName = (project.findProperty('versionName') ?: '2.7.0')\n            .toString()",
+                        "versionName = (project.findProperty('versionName') ?: '2.8.0')\n            .toString()",
                     ),
                     orig_mika,
                 ),
@@ -11037,10 +11037,10 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "def doc = '''/* benign comment-like text */'''\n        versionCode 20700",
+                            "def doc = '''/* benign comment-like text */'''\n        versionCode 20800",
                         ),
                         vn_orig,
-                        "versionName '2.7.0'",
+                        "versionName '2.8.0'",
                     ),
                     orig_mika,
                 ),
@@ -11077,9 +11077,9 @@ android {
 
         # 1. Direct lexer length & newline invariants for Groovy dollar-slashy $/ ... /$
         groovy_samples = [
-            "def x = $/\n versionCode = 20700\n /*\n /$\n versionCode = 20500\n // */\n",
+            "def x = $/\n versionCode = 20800\n /*\n /$\n versionCode = 20500\n // */\n",
             "def y = $/ $$ $/ ${ /* inner comment */ 1 + 2 } $${not_interp} /$\n",
-            "def esc_close = $/ versionCode = 20700 $//$ versionCode = 20500\n",
+            "def esc_close = $/ versionCode = 20800 $//$ versionCode = 20500\n",
             "def nested = $/ outer ${ def inner = $/ /* keep */ /$; inner } tail /$\n",
             "def edge = $/ ends with dollar $",
             "def div = price$/2 // real comment\n",
@@ -11096,7 +11096,7 @@ android {
         ds_probe = _strip_groovy_comments(groovy_samples[0])
         self.assertIn("versionCode = 20500", ds_probe)
         ds_masked = _mask_groovy_strings(ds_probe)
-        self.assertNotIn("20700", ds_masked)
+        self.assertNotIn("20800", ds_masked)
         self.assertIn("versionCode = 20500", ds_masked)
         y_stripped = _strip_groovy_comments(groovy_samples[1])
         y_masked = _mask_groovy_strings(y_stripped)
@@ -11104,7 +11104,7 @@ android {
         self.assertIn("1 + 2", y_masked)
         self.assertNotIn("not_interp", y_masked)
         esc_masked = _mask_groovy_strings(_strip_groovy_comments(groovy_samples[2]))
-        self.assertNotIn("20700", esc_masked)
+        self.assertNotIn("20800", esc_masked)
         self.assertIn("versionCode = 20500", esc_masked)
 
         # 2. End-to-end STATIC-VERSION-01 negative & positive regressions for REV-IT7-01 & REV-IT7-02
@@ -11116,16 +11116,16 @@ android {
             orig_app = app_gradle.read_text(encoding="utf-8")
             orig_mika = mika_gradle.read_text(encoding="utf-8")
 
-            vc_orig = "versionCode = (project.findProperty('versionCode') ?: '20700').toString().toInteger()"
-            vn_orig = "versionName = (project.findProperty('versionName') ?: '2.7.0').toString()"
+            vc_orig = "versionCode = (project.findProperty('versionCode') ?: '20800').toString().toInteger()"
+            vn_orig = "versionName = (project.findProperty('versionName') ?: '2.8.0').toString()"
             mika_vn_orig = (
                 'val resolvedVersionName: String =\n'
-                '    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.7.0"'
+                '    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.8.0"'
             )
             mika_vc_orig = (
                 'val resolvedVersionCode: Int =\n'
                 '    (project.findProperty("versionCode")?.toString()?.trim()?.takeIf { it.isNotEmpty() })\n'
-                '        ?.let { it.toInt() } ?: 20700'
+                '        ?.let { it.toInt() } ?: 20800'
             )
 
             def _rep(src: str, old: str, new: str) -> str:
@@ -11140,7 +11140,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (providers.gradleProperty('versionCode').orElse('20500').orNull ?: '20700').toString().toInteger()",
+                        "versionCode = (providers.gradleProperty('versionCode').orElse('20500').orNull ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11149,7 +11149,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = providers.gradleProperty("versionName").orElse("2.5.0").orNull ?: "2.7.0"',
+                        'val resolvedVersionName: String = providers.gradleProperty("versionName").orElse("2.5.0").orNull ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -11158,7 +11158,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (providers.gradleProperty('versionCode').getOrElse('20500') ?: '20700').toString().toInteger()",
+                        "versionCode = (providers.gradleProperty('versionCode').getOrElse('20500') ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11167,7 +11167,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (project.findProperty('versionCode').with { 20500 } ?: '20700').toString().toInteger()",
+                        "versionCode = (project.findProperty('versionCode').with { 20500 } ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11176,7 +11176,7 @@ android {
                     _rep(
                         orig_app,
                         vn_orig,
-                        "versionName = (project.findProperty('versionName').inspect() ?: '2.7.0').toString()",
+                        "versionName = (project.findProperty('versionName').inspect() ?: '2.8.0').toString()",
                     ),
                 ),
                 (
@@ -11185,7 +11185,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = project.findProperty("versionName")?.toString().orEmpty() ?: "2.7.0"',
+                        'val resolvedVersionName: String = project.findProperty("versionName")?.toString().orEmpty() ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -11194,7 +11194,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val resolvedVersionCode: Int = project.findProperty("versionCode")?.toString().orEmpty().length ?: 20700',
+                        'val resolvedVersionCode: Int = project.findProperty("versionCode")?.toString().orEmpty().length ?: 20800',
                     ),
                 ),
                 (
@@ -11203,7 +11203,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vc_orig,
-                        'val resolvedVersionCode: Int = project.findProperty("versionCode").hashCode() ?: 20700',
+                        'val resolvedVersionCode: Int = project.findProperty("versionCode").hashCode() ?: 20800',
                     ),
                 ),
                 (
@@ -11212,7 +11212,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString()).orEmpty() ?: "2.7.0"',
+                        'val resolvedVersionName: String = (project.findProperty("versionName")?.toString()).orEmpty() ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -11221,7 +11221,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (providers.gradleProperty('versionCode')?.orElse('20500')?.orNull ?: '20700').toString().toInteger()",
+                        "versionCode = (providers.gradleProperty('versionCode')?.orElse('20500')?.orNull ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11230,7 +11230,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (providers.gradleProperty('versionCode') ?: '20700').toString().toInteger()",
+                        "versionCode = (providers.gradleProperty('versionCode') ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11239,7 +11239,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (providers.gradleProperty('versionCode').map { '20500' }.orNull ?: '20700').toString().toInteger()",
+                        "versionCode = (providers.gradleProperty('versionCode').map { '20500' }.orNull ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11248,7 +11248,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "versionCode = (System.getProperty('versionCode', '20500') ?: '20700').toString().toInteger()",
+                        "versionCode = (System.getProperty('versionCode', '20500') ?: '20800').toString().toInteger()",
                     ),
                 ),
                 (
@@ -11257,7 +11257,7 @@ android {
                     _rep(
                         orig_mika,
                         mika_vn_orig,
-                        'val resolvedVersionName: String = providers.gradleProperty("versionName").orNull() ?: "2.7.0"',
+                        'val resolvedVersionName: String = providers.gradleProperty("versionName").orNull() ?: "2.8.0"',
                     ),
                 ),
                 # REV-IT7-02: Dollar-slashy comment confusion & outside-block defaultConfig dot-overrides
@@ -11267,7 +11267,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "def x = $/\n        versionCode = 20700\n        /*\n        /$\n        versionCode = 20500\n        // */",
+                        "def x = $/\n        versionCode = 20800\n        /*\n        /$\n        versionCode = 20500\n        // */",
                     ),
                 ),
                 (
@@ -11276,7 +11276,7 @@ android {
                     _rep(
                         orig_app,
                         vc_orig,
-                        "def x = $/ versionCode = 20700 $//$\n        versionCode = 20500",
+                        "def x = $/ versionCode = 20800 $//$\n        versionCode = 20500",
                     ),
                 ),
                 (
@@ -11350,21 +11350,21 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "versionCode = (providers.gradleProperty('versionCode').orNull ?: '20700').toString().toInteger()",
+                            "versionCode = (providers.gradleProperty('versionCode').orNull ?: '20800').toString().toInteger()",
                         ),
                         vn_orig,
-                        "versionName = (providers.gradleProperty('versionName').getOrNull() ?: '2.7.0').toString()",
+                        "versionName = (providers.gradleProperty('versionName').getOrNull() ?: '2.8.0').toString()",
                     ),
                     _rep(
                         _rep(
                             orig_mika,
                             mika_vc_orig,
                             'val resolvedVersionCode: Int =\n'
-                            '    providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 20700',
+                            '    providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 20800',
                         ),
                         mika_vn_orig,
                         'val resolvedVersionName: String =\n'
-                        '    providers.gradleProperty("versionName").getOrNull() ?: "2.7.0"',
+                        '    providers.gradleProperty("versionName").getOrNull() ?: "2.8.0"',
                     ),
                 ),
                 (
@@ -11373,16 +11373,16 @@ android {
                         _rep(
                             orig_app,
                             vc_orig,
-                            "versionCode = (project.properties['versionCode']?.toString() ?: '20700').toInteger()",
+                            "versionCode = (project.properties['versionCode']?.toString() ?: '20800').toInteger()",
                         ),
                         vn_orig,
-                        "versionName = ((project.findProperty('versionName')?.toString()) ?: '2.7.0').toString()",
+                        "versionName = ((project.findProperty('versionName')?.toString()) ?: '2.8.0').toString()",
                     ),
                     _rep(
                         orig_mika,
                         mika_vc_orig,
                         'val resolvedVersionCode: Int =\n'
-                        '    (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 20700',
+                        '    (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 20800',
                     ),
                 ),
                 (
@@ -11396,7 +11396,7 @@ android {
                         '        ?.let { raw ->\n'
                         '            raw.toIntOrNull()?.takeIf { it > 0 }\n'
                         '                ?: throw GradleException("Invalid versionCode")\n'
-                        '        } ?: 20700',
+                        '        } ?: 20800',
                     ),
                 ),
                 (
@@ -11407,7 +11407,7 @@ android {
                         "    def doc = $/\n        $$ $/ ${ /* comment */ 'ok' } /* not-comment */\n    /$\n"
                         "    println defaultConfig.versionCode\n"
                         "    println defaultConfig.versionCode   // trailing comment\n"
-                        "    if (defaultConfig.versionCode > 0 && defaultConfig.versionCode == 20700) {\n"
+                        "    if (defaultConfig.versionCode > 0 && defaultConfig.versionCode == 20800) {\n"
                         "        def label = defaultConfig.versionName + '!'\n"
                         "        def asStr = defaultConfig.versionCode as String\n"
                         "    }\n"
@@ -11563,7 +11563,7 @@ def run_self_test(*, verbose: bool = False, stream: Any = None) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verify_v260_opaque_e2e.py",
-        description="Opaque-box static contract and binary APK verifier for Fabushi Android v2.7.0.",
+        description="Opaque-box static contract and binary APK verifier for Fabushi Android v2.8.0.",
     )
     parser.add_argument(
         "--mode",
@@ -11588,9 +11588,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory containing packaged APKs, fabushi-android-update.json, and SHA256SUMS.",
     )
-    parser.add_argument("--tag", type=str, default=None, help="Expected release tag (e.g. v2.7.0).")
-    parser.add_argument("--version", type=str, default=None, help="Expected versionName (e.g. 2.7.0).")
-    parser.add_argument("--version-code", type=str, default=None, help="Expected versionCode (e.g. 20700).")
+    parser.add_argument("--tag", type=str, default=None, help="Expected release tag (e.g. v2.8.0).")
+    parser.add_argument("--version", type=str, default=None, help="Expected versionName (e.g. 2.8.0).")
+    parser.add_argument("--version-code", type=str, default=None, help="Expected versionCode (e.g. 20800).")
     parser.add_argument(
         "--expected-repo",
         type=str,

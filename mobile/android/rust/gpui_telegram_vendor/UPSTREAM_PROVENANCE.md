@@ -1,9 +1,9 @@
 # Upstream `gpui-fabushi` (formerly `gpui-telegram`) Portable Rust Provenance
 
 - **Canonical Upstream Repository**: `bhrumom/gpui-fabushi` (renamed from `bhrumom/gpui-telegram` in `6568817277`)
-- **Desktop Parity Target**: `v2.7.1` @ `f4dbe5462d` (Android release `v2.7.0`, `versionCode = 20700`)
+- **Desktop Parity Target**: `v2.7.1` @ `f4dbe5462d` (Android release `v2.8.0`, `versionCode = 20800`)
 - **Vendored Portable Crates Snapshot SHA**: `889246e4621e3e8e58022895a887c63ea3130bdd` (vendored crate names `gpui_telegram_core` / `gpui_telegram_proto` and HKDF/E2EE domain separators remain intentionally preserved for wire & crypto compatibility)
-- **Active Spec Reference**: `docs/specs/desktop-v2-7-1-fabushi-android-parity.md` (§4 `R1`–`R16`)
+- **Active Spec Reference**: `docs/specs/v2-8-0-telegram-ios-uiux-fast-sync-bot-fix.md` (§4 `R1`–`R15`) & predecessor `docs/specs/desktop-v2-7-1-fabushi-android-parity.md` (§4 `R1`–`R16`)
 
 ## Included Portable Crates (`mobile/android/rust/gpui_telegram_vendor/crates/`)
 

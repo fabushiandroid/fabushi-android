@@ -104,6 +104,11 @@ class DesktopV162ParityTest {
         assertTrue(ui.callHistory.isEmpty())
         assertEquals(TelegramThemePreset.APPLE_DAY, ui.themeSettings.preset)
         assertEquals(TelegramWallpaperStyle.SOLID_MINIMAL, ui.themeSettings.wallpaperStyle)
+        assertEquals(MessageColorMode.NONE, ui.themeSettings.messageColorMode)
+        val dayPalette = resolveTelegramPalette(ui.themeSettings)
+        assertTrue(dayPalette.frostedBarBg.alpha in 0.85f..0.96f)
+        assertEquals(Color(0xFFFFFFFF), dayPalette.insetCardBg)
+        assertEquals(Color(0xFFF2F2F7), dayPalette.insetGroupedCanvasBg)
 
         val wallet = TonWalletUiState()
         assertFalse(wallet.initialized)

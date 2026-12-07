@@ -73,7 +73,7 @@ object Licenses {
         Entry("commonmark-java", "BSD-2-Clause", "版本 0.30.1(含表格、删除线扩展),把回答里的 Markdown 解析成结构后显示。Copyright (c) 2015, Atlassian Pty Ltd. https://github.com/commonmark/commonmark-java"),
         Entry("xterm.js", "MIT", "版本 5.5.0(及 @xterm/addon-fit 0.10.0),用户终端页的终端仿真器。https://github.com/xtermjs/xterm.js"),
         Entry("GPUI-Telegram", "Apache-2.0", "GPUI-Fabushi（原 GPUI-Telegram，桌面端 v2.7.1 @ f4dbe5462d）消息体验、端到端加密、TON 钱包、统一 Fabushi 智能体工作流与全球法布施小程序协议上游实现。https://github.com/bhrumom/gpui-fabushi"),
-        Entry("全球法布施 (Fabushi Android)", "Apache-2.0", "Fabushi 安卓统一宿主 v2.7.0、Rust JNI 运行时与 Mika 手机操控融合桥接。https://github.com/fabushiandroid/fabushi-android"),
+        Entry("全球法布施 (Fabushi Android)", "Apache-2.0", "Fabushi 安卓统一宿主 v2.8.0、Rust JNI 运行时与 Mika 手机操控融合桥接。https://github.com/fabushiandroid/fabushi-android"),
     )
 }
 

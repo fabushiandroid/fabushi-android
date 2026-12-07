@@ -60,6 +60,9 @@ internal class TelegramMediaVoiceController(
         mediaThumbnailDataUrl: String?,
     ) -> Unit,
     private val nowTimeLabel: (Long) -> String,
+    private val nextClientNonce: () -> String = {
+        (System.currentTimeMillis() * 1000L + (System.nanoTime() and 0x3FFL)).coerceAtLeast(1L).toString()
+    },
 ) {
     private val voiceRecorder = NativeVoiceRecorder(appContext)
     private val cachedVoiceBlobs = ConcurrentHashMap<String, ByteArray>()
@@ -322,8 +325,8 @@ internal class TelegramMediaVoiceController(
             "" to emptyList()
         }
         val nowMs = System.currentTimeMillis()
-        val clientNonce = UUID.randomUUID().toString()
-        val msgId = "msg-med-${clientNonce.take(8)}"
+        val clientNonce = nextClientNonce()
+        val msgId = "msg-med-${clientNonce.takeLast(8)}"
         val optimistic = TelegramMessageItem(
             id = msgId,
             conversationId = conversationId,
@@ -352,14 +355,14 @@ internal class TelegramMediaVoiceController(
             scope.launch {
                 val b64 = Base64.getEncoder().encodeToString(bytes)
                 val uploadRes = withContext(Dispatchers.IO) {
-                    rpc(
-                        "telegram.server.uploadMedia",
-                        JSONObject()
-                            .put("dataBase64", b64)
-                            .put("filename", fileName)
-                            .put("mimeType", mimeType)
-                            .put("chatId", numericChatId),
-                    )
+                    val uploadPayload = JSONObject()
+                        .put("dataBase64", b64)
+                        .put("filename", fileName)
+                        .put("mimeType", mimeType)
+                        .put("chatId", numericChatId)
+                    if (contentType == "voice") uploadPayload.put("isVoice", true)
+                    if (contentType == "videoNote") uploadPayload.put("isVideoNote", true)
+                    rpc("telegram.server.uploadMedia", uploadPayload)
                 }
                 if (!generationFence.isCurrent(capturedGen)) return@launch
                 val uploaded = uploadRes.getOrNull()
@@ -711,8 +714,8 @@ internal class TelegramMediaVoiceController(
         val diskFile = writeTempMediaFile(blobId, validBytes, mimeType)
 
         val nowMs = System.currentTimeMillis()
-        val clientNonce = UUID.randomUUID().toString()
-        val msgId = "msg-rec-${clientNonce.take(8)}"
+        val clientNonce = nextClientNonce()
+        val msgId = "msg-rec-${clientNonce.takeLast(8)}"
         val msg = TelegramMessageItem(
             id = msgId,
             conversationId = targetChatId,
@@ -760,6 +763,7 @@ internal class TelegramMediaVoiceController(
                             .put("dataBase64", b64)
                             .put("filename", fileName)
                             .put("mimeType", mimeType)
+                            .put("isVoice", true)
                             .put("chatId", numericChatId),
                     )
                 }

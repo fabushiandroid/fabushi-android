@@ -766,12 +766,12 @@ class E2eV260Tier4RealWorldJourneysTest {
                 // 1. Save draft, endure 503 + WS drop -> error sanitized, draft survives cold restart
                 E2eViewModelFixture(app = rootApp, preseedEndpoint = server.baseUrl, deleteRootDirOnClose = false).use { fx1 ->
                     fx1.loginAndConnect(server)
-                    awaitState(fx1.vm, description = "WhatsNew auto-shown for 2.5.0 -> 2.7.0") { it.whatsNewVisible }
+                    awaitState(fx1.vm, description = "WhatsNew auto-shown for 2.5.0 -> 2.8.0") { it.whatsNewVisible }
                     fx1.vm.setWhatsNewVisible(false)
 
                     val host = MahayanaHost(fx1.app)
                     try {
-                        host.request("resilience.draftSave", JSONObject().put("accountId", "1").put("chatId", 990L).put("text", "Critical v2.7.0 release note"))
+                        host.request("resilience.draftSave", JSONObject().put("accountId", "1").put("chatId", 990L).put("text", "Critical v2.8.0 release note"))
                     } finally {
                         host.close()
                     }
@@ -800,7 +800,7 @@ class E2eV260Tier4RealWorldJourneysTest {
                     try {
                         val loaded = host2.request("resilience.draftLoad", JSONObject().put("accountId", "1").put("chatId", 990L))
                         assertTrue(loaded.getBoolean("found"))
-                        assertEquals("Critical v2.7.0 release note", loaded.getString("text"))
+                        assertEquals("Critical v2.8.0 release note", loaded.getString("text"))
                         host2.request("resilience.draftDelete", JSONObject().put("accountId", "1").put("chatId", 990L))
                     } finally {
                         host2.close()
@@ -813,7 +813,7 @@ class E2eV260Tier4RealWorldJourneysTest {
 
         // 3. Canonical OTA check + Layer-4 static (23/23) + synthetic 3-APK release bundle gate
         assertEquals("fabushiandroid/fabushi-android", AndroidUpdateValidator.CANONICAL_REPOSITORY)
-        assertTrue(AndroidVersion.isNewer("2.7.0", 20700L, "2.5.0", 20500L))
+        assertTrue(AndroidVersion.isNewer("2.8.0", 20800L, "2.5.0", 20500L))
         assertTrue(cachedStaticVerifierJson.getBoolean("passed"))
         assertEquals(23, cachedStaticVerifierJson.getJSONObject("summary").getInt("passed"))
 
@@ -822,9 +822,9 @@ class E2eV260Tier4RealWorldJourneysTest {
             val runApk = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${distDir.absolutePath}",
-                "--tag=v2.7.0",
-                "--version=2.7.0",
-                "--version-code=20700",
+                "--tag=v2.8.0",
+                "--version=2.8.0",
+                "--version-code=20800",
                 "--expected-repo=fabushiandroid/fabushi-android",
                 "--json",
             )

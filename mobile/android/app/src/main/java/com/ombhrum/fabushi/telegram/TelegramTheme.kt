@@ -1,10 +1,17 @@
 package com.ombhrum.fabushi.telegram
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,17 +20,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -38,10 +49,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cbrt
@@ -780,7 +796,7 @@ data class TelegramThemeSettings(
     // OpenBot Mobile Appearance Studio (`DESIGN.md` & `appearance-settings-screen.tsx`)
     val backdropScene: OpenBotBackdropScene = OpenBotBackdropScene.NONE,
     val backdropStrength: Float = 0.55f,
-    val messageColorMode: MessageColorMode = MessageColorMode.AGENT,
+    val messageColorMode: MessageColorMode = MessageColorMode.NONE,
     val customMessageColorArgb: Long = 0xFF126FD4L,
     val chatDetails: ChatDetailPreferences = ChatDetailPreferences(),
     // Custom 12-slot JSON Theme overlay (Desktop v2.2.6 `F02`/`E01`)
@@ -802,6 +818,64 @@ data class TelegramThemeSettings(
                 TelegramThemePreset.CUSTOM_ACCENT -> customDark
             }
         }
+}
+
+/**
+ * Unified Telegram iOS typography scale (`v2.8.0` Spec §8.3).
+ * Uses tabular numerals (`tnum`) for aligned chat timestamps and counters.
+ */
+@Immutable
+object TelegramTypography {
+    val largeTitle: TextStyle = TextStyle(
+        fontSize = 34.sp,
+        lineHeight = 40.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.4).sp,
+    )
+    val navTitle: TextStyle = TextStyle(
+        fontSize = 17.sp,
+        lineHeight = 22.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.2).sp,
+    )
+    val navSubtitle: TextStyle = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.Normal,
+    )
+    val rowTitle: TextStyle = TextStyle(
+        fontSize = 16.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.15).sp,
+    )
+    val rowPreview: TextStyle = TextStyle(
+        fontSize = 14.5.sp,
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.Normal,
+    )
+    val messageBody: TextStyle = TextStyle(
+        fontSize = 15.5.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.Normal,
+    )
+    val metaTimestamp: TextStyle = TextStyle(
+        fontSize = 11.5.sp,
+        lineHeight = 14.sp,
+        fontWeight = FontWeight.Normal,
+        fontFeatureSettings = "tnum",
+    )
+    val sectionHeader: TextStyle = TextStyle(
+        fontSize = 13.sp,
+        lineHeight = 17.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.2.sp,
+    )
+    val tabLabel: TextStyle = TextStyle(
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        fontWeight = FontWeight.Medium,
+    )
 }
 
 @Immutable
@@ -892,6 +966,25 @@ data class TelegramPalette(
     val sleepVioletColor: Color = Color(0xFF8E75B2),
     val successSoftBg: Color = if (isDark) Color(0x1F31CF76) else Color(0x1F32A85D),
     val openBotTokens: OpenBotTokenSet = resolveOpenBotTokens(isDark = isDark),
+    // v2.8.0 Telegram iOS additive surface & chrome tokens (Spec §8.3)
+    val frostedBarBg: Color = if (isDark) Color(0xE614181E) else Color(0xECFCFCFC),
+    val frostedBarDivider: Color = if (isDark) Color(0x2EFFFFFF) else Color(0x1F000000),
+    val chatCanvasBg: Color = if (isDark) Color(0xFF0E1621) else Color(0xFFE7EFF7),
+    val chatWallpaperPatternTint: Color = if (isDark) Color(0x1493B4D8) else Color(0x165A85B0),
+    val chatIncomingCardBg: Color = if (isDark) Color(0xFF1E2936) else Color(0xFFFFFFFF),
+    val chatIncomingCardShadow: Color = if (isDark) Color(0x33000000) else Color(0x14000000),
+    val pinnedRowBg: Color = if (isDark) Color(0xFF1A2029) else Color(0xFFF6F8FA),
+    val insetCardBg: Color = if (isDark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF),
+    val insetGroupedCanvasBg: Color = if (isDark) Color(0xFF000000) else Color(0xFFF2F2F7),
+    val datePillBg: Color = if (isDark) Color(0xAA1C242F) else Color(0x883A5268),
+    val datePillFg: Color = Color.White,
+    val mediaTimePillBg: Color = Color(0x78000000),
+    val mediaTimePillFg: Color = Color.White,
+    val swipeMuteBg: Color = Color(0xFFFF9500),
+    val swipeArchiveBg: Color = Color(0xFF8E8E93),
+    val swipeDeleteBg: Color = Color(0xFFFF3B30),
+    val swipeReadBg: Color = Color(0xFF007AFF),
+    val swipePinBg: Color = Color(0xFF34C759),
 ) {
     val outgoingBubbleBrush: Brush
         get() = Brush.verticalGradient(listOf(outgoingBubbleTop, outgoingBubbleBottom))
@@ -975,6 +1068,15 @@ fun resolveTelegramPalette(
             warningSoftBg = tokens.colors["--openbot-warning-soft"] ?: tokens.warning.copy(alpha = 0.14f),
             successSoftBg = tokens.colors["--openbot-success-soft"] ?: tokens.success.copy(alpha = 0.14f),
             openBotTokens = tokens,
+            frostedBarBg = tokens.bgFrame.copy(alpha = 0.92f),
+            frostedBarDivider = tokens.borderGrouped.copy(alpha = 0.55f),
+            chatCanvasBg = tokens.bgCanvas,
+            chatWallpaperPatternTint = accent.copy(alpha = if (isDark) 0.08f else 0.09f),
+            chatIncomingCardBg = tokens.bgSurface,
+            pinnedRowBg = tokens.bgSurfaceRaised,
+            insetCardBg = tokens.bgSurface,
+            insetGroupedCanvasBg = tokens.bgFrame,
+            datePillBg = if (isDark) Color(0xBD1C242F) else Color(0xB832495E),
         )
     }
 
@@ -1043,6 +1145,7 @@ fun resolveTelegramPalette(
             approveActionBg = Color(0xFF1A7F37),
             approveActionContent = Color.White,
             statusGreenText = Color(0xFF0E7C47),
+            datePillBg = Color(0xB832495E),
         )
 
         TelegramThemePreset.APPLE_NIGHT -> TelegramPalette(
@@ -1109,6 +1212,11 @@ fun resolveTelegramPalette(
             approveActionBg = Color(0xFF1A7F37),
             approveActionContent = Color.White,
             statusGreenText = Color(0xFF00BA69),
+            frostedBarBg = Color(0xE8121214),
+            chatCanvasBg = Color(0xFF0D1117),
+            chatIncomingCardBg = Color(0xFF1E1F24),
+            pinnedRowBg = Color(0xFF19191C),
+            datePillBg = Color(0xBD1B2028),
         )
 
         TelegramThemePreset.APPLE_TINTED -> TelegramPalette(
@@ -1496,20 +1604,168 @@ fun ProvideTelegramTheme(
             )
         }
     }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val activity = view.context.findActivityOrNull()
+            val window = activity?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !palette.isDark
+                controller.isAppearanceLightNavigationBars = !palette.isDark
+            }
+        }
+    }
     CompositionLocalProvider(LocalTelegramPalette provides palette) {
         MaterialTheme(colorScheme = m3Scheme, content = content)
     }
 }
 
+private tailrec fun Context.findActivityOrNull(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.findActivityOrNull()
+    else -> null
+}
+
 @Composable
-fun TelegramHairlineDivider(modifier: Modifier = Modifier) {
-    val palette = LocalTelegramPalette.current
+fun TelegramHairlineDivider(
+    modifier: Modifier = Modifier,
+    color: Color = LocalTelegramPalette.current.dividerColor,
+) {
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(0.5.dp)
-            .background(palette.dividerColor),
+            .background(color),
     )
+}
+
+/**
+ * Unified Telegram iOS translucent navigation header (`v2.8.0` Spec §8.3).
+ * Renders a 52dp frosted bar with borderless `< Back` (+ optional unread pill),
+ * centered bold title + optional subtitle, optional custom slots, and hairline bottom divider.
+ */
+@Composable
+fun TelegramNavHeader(
+    title: String,
+    onBack: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    backLabel: String? = null,
+    backBadgeCount: Int = 0,
+    leadingContent: (@Composable () -> Unit)? = null,
+    trailingContent: (@Composable RowScope.() -> Unit)? = null,
+    centerContent: (@Composable () -> Unit)? = null,
+    showBottomDivider: Boolean = true,
+) {
+    val palette = LocalTelegramPalette.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(palette.frostedBarBg)
+            .statusBarsPadding(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .padding(horizontal = 8.dp),
+        ) {
+            // Leading slot
+            Box(
+                modifier = Modifier.align(Alignment.CenterStart),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (leadingContent != null) {
+                    leadingContent()
+                } else if (onBack != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onBack)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        TelegramIcon(
+                            glyph = TelegramGlyph.CHEVRON_LEFT,
+                            tint = palette.topBarActionColor,
+                            size = 20.dp,
+                        )
+                        if (backBadgeCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(palette.unreadBadgeActive)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (backBadgeCount > 99) "99+" else backBadgeCount.toString(),
+                                    color = palette.unreadBadgeContent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        } else if (!backLabel.isNullOrBlank()) {
+                            Text(
+                                text = backLabel,
+                                color = palette.topBarActionColor,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Center title / custom content
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 84.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (centerContent != null) {
+                    centerContent()
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = title,
+                            style = TelegramTypography.navTitle,
+                            color = palette.topBarContent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = TelegramTypography.navSubtitle,
+                                color = palette.topBarSubtitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Trailing slot
+            if (trailingContent != null) {
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    content = trailingContent,
+                )
+            }
+        }
+        if (showBottomDivider) {
+            TelegramHairlineDivider(color = palette.frostedBarDivider)
+        }
+    }
 }
 
 /**
@@ -1557,8 +1813,13 @@ fun TelegramChatWallpaperBackground(
                 Triple(Color(0xFFD5E8D4), Color(0xFFBCD8C1), Color(0x243A784C))
             }
             TelegramWallpaperStyle.SOLID_MINIMAL -> {
-                val bg = if (palette.isAppleStyle) palette.wallpaperStart else palette.appBackground
-                Triple(bg, bg, Color.Transparent)
+                if (palette.isAppleStyle) {
+                    val top = palette.chatCanvasBg
+                    val bottom = if (palette.isDark) palette.chatCanvasBg else Color(0xFFDFEAF5)
+                    Triple(top, bottom, palette.chatWallpaperPatternTint)
+                } else {
+                    Triple(palette.appBackground, palette.appBackground, Color.Transparent)
+                }
             }
         }
     }
@@ -1566,7 +1827,7 @@ fun TelegramChatWallpaperBackground(
     Box(modifier = modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawRect(brush = Brush.verticalGradient(listOf(gradTop, gradBottom)))
-            if (style != TelegramWallpaperStyle.SOLID_MINIMAL) {
+            if (motifTint.alpha > 0f) {
                 val cell = 96.dp.toPx().coerceAtLeast(64f)
                 val cols = (size.width / cell).toInt() + 2
                 val rows = (size.height / cell).toInt() + 2

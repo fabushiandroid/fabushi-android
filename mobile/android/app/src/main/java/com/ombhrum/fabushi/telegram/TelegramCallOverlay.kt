@@ -343,7 +343,7 @@ fun TelegramPasscodeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.appBackground)
+            .background(palette.insetGroupedCanvasBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .testTag("telegram-passcode-screen"),
@@ -355,7 +355,7 @@ fun TelegramPasscodeScreen(
         ) {
             Box(
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(66.dp)
                     .clip(CircleShape)
                     .background(palette.primaryAccent.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center,
@@ -366,7 +366,8 @@ fun TelegramPasscodeScreen(
             Text(
                 text = if (strings.isEnglish) "Enter Passcode" else "输入应用锁密码",
                 color = palette.primaryText,
-                fontSize = 20.sp,
+                style = TelegramTypography.navTitle,
+                fontSize = 21.sp,
                 fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
@@ -378,10 +379,10 @@ fun TelegramPasscodeScreen(
                     else -> "解锁消息、TON 钱包与远程控制权限"
                 },
                 color = if (!verifying && errorMessage != null) palette.destructiveRed else palette.secondaryText,
-                fontSize = 13.sp,
+                fontSize = 13.5.sp,
             )
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(26.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 repeat(4) { index ->
@@ -391,12 +392,12 @@ fun TelegramPasscodeScreen(
                             .size(14.dp)
                             .clip(CircleShape)
                             .background(if (filled) palette.primaryAccent else Color.Transparent)
-                            .border(2.dp, palette.primaryAccent, CircleShape),
+                            .border(1.75.dp, palette.primaryAccent, CircleShape),
                     )
                 }
             }
 
-            Spacer(Modifier.height(32.dp))
+            Spacer(Modifier.height(34.dp))
 
             val rows = listOf(
                 listOf("1", "2", "3"),
@@ -406,14 +407,17 @@ fun TelegramPasscodeScreen(
             )
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 rows.forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                         row.forEach { key ->
                             val isBio = key == "生物" || key == "Bio"
-                            Box(
+                            val isDigit = key.length == 1 && key[0].isDigit()
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isDigit) palette.insetCardBg else Color.Transparent,
+                                shadowElevation = if (isDigit && !palette.isDark) 1.dp else 0.dp,
                                 modifier = Modifier
-                                    .size(70.dp)
+                                    .size(74.dp)
                                     .clip(CircleShape)
-                                    .background(palette.inputBg)
                                     .clickable(enabled = !verifying) {
                                         if (verifying) return@clickable
                                         when {
@@ -440,14 +444,15 @@ fun TelegramPasscodeScreen(
                                             }
                                         }
                                     },
-                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = key,
-                                    color = if (isBio) palette.primaryAccent else palette.primaryText,
-                                    fontSize = if (isBio) 14.sp else 24.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = key,
+                                        color = if (isBio) palette.primaryAccent else palette.primaryText,
+                                        fontSize = if (isBio) 14.sp else 26.sp,
+                                        fontWeight = if (isBio) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                }
                             }
                         }
                     }

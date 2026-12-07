@@ -10,6 +10,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_CODING_AGENT, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS coding_agent_bots (
             bot_id TEXT PRIMARY KEY,

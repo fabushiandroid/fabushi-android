@@ -622,3 +622,47 @@ internal fun reconcileActiveTopicAfterRefresh(
     return null
 }
 
+/**
+ * Localizes built-in Telegram folder tabs (`all`, `personal`, `unread`, `bots`, `groups`, `channels`)
+ * while preserving user-defined custom folder titles verbatim.
+ */
+internal fun localizeFolderTabTitle(folder: TelegramFolderTab, isEnglish: Boolean): String {
+    if (!folder.isBuiltIn) return folder.title
+    return when (folder.id.trim().lowercase(Locale.ROOT)) {
+        "all" -> if (isEnglish) "All" else "全部"
+        "personal" -> if (isEnglish) "Personal" else "私聊"
+        "unread" -> if (isEnglish) "Unread" else "未读"
+        "bots" -> if (isEnglish) "Bots" else "机器人"
+        "groups" -> if (isEnglish) "Groups" else "群组"
+        "channels" -> if (isEnglish) "Channels" else "频道"
+        else -> folder.title
+    }
+}
+
+internal enum class ChatRowReceiptKind {
+    NONE,
+    SENDING,
+    SENT,
+    READ,
+}
+
+/**
+ * Resolves the Telegram iOS chat-list delivery checkmark shown immediately before the timestamp
+ * when the latest message in a conversation was sent by the current user.
+ */
+internal fun resolveChatRowReceiptKind(
+    chat: TelegramChatItem,
+    lastMessage: TelegramMessageItem?,
+): ChatRowReceiptKind {
+    if (chat.draftText.isNotBlank()) return ChatRowReceiptKind.NONE
+    val msg = lastMessage ?: return ChatRowReceiptKind.NONE
+    if (!msg.outgoing || msg.contentType == "service") return ChatRowReceiptKind.NONE
+    return when (msg.deliveryState.trim().lowercase(Locale.ROOT)) {
+        "sending", "queued" -> ChatRowReceiptKind.SENDING
+        "read" -> ChatRowReceiptKind.READ
+        "failed" -> ChatRowReceiptKind.NONE
+        else -> ChatRowReceiptKind.SENT
+    }
+}
+
+

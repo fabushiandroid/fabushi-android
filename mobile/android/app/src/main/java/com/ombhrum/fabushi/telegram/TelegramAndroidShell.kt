@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -544,16 +546,24 @@ fun TelegramAndroidShell(
                         AnimatedContent(
                             targetState = shellPaneKey,
                             transitionSpec = {
+                                val rootKeys = setOf(
+                                    TelegramSubScreen.HOME.name,
+                                    TelegramSubScreen.CONTACTS.name,
+                                    TelegramSubScreen.BOTFATHER.name,
+                                    TelegramSubScreen.SETTINGS.name,
+                                )
+                                val isPushingDetail = initialState in rootKeys && targetState !in rootKeys
+                                val isPoppingToRoot = initialState !in rootKeys && targetState in rootKeys
                                 if (reducedMotion || layoutSpec.isTablet) {
                                     fadeIn(snap(0)) togetherWith fadeOut(snap(0))
-                                } else if (targetState == TelegramSubScreen.CHAT.name) {
-                                    (slideInHorizontally(tween(240)) { it / 3 } + fadeIn(tween(180))) togetherWith
-                                        (slideOutHorizontally(tween(220)) { -it / 6 } + fadeOut(tween(160)))
-                                } else if (initialState == TelegramSubScreen.CHAT.name) {
-                                    (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(180))) togetherWith
-                                        (slideOutHorizontally(tween(240)) { it / 3 } + fadeOut(tween(160)))
+                                } else if (isPushingDetail) {
+                                    (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(120))) togetherWith
+                                        (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } + fadeOut(tween(180)))
+                                } else if (isPoppingToRoot) {
+                                    (slideInHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 4 } + fadeIn(tween(160))) togetherWith
+                                        (slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(140)))
                                 } else {
-                                    fadeIn(tween(160)) togetherWith fadeOut(tween(120))
+                                    fadeIn(tween(130)) togetherWith fadeOut(tween(90))
                                 }
                             },
                             label = "shellPaneTransition",
@@ -1345,11 +1355,11 @@ private fun ApplePersistentBottomTabBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.topBarBackground.copy(alpha = 0.96f))
+            .background(palette.frostedBarBg)
             .navigationBarsPadding()
             .testTag("apple-bottom-nav-bar"),
     ) {
-        TelegramHairlineDivider()
+        TelegramHairlineDivider(color = palette.frostedBarDivider)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1376,30 +1386,38 @@ private fun ApplePersistentBottomTabBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Box {
-                        TelegramIcon(glyph = glyph, tint = tint, size = 22.dp)
+                    Box(contentAlignment = Alignment.Center) {
+                        TelegramIcon(
+                            glyph = glyph,
+                            tint = tint,
+                            size = 23.dp,
+                            filled = selected,
+                        )
                         if (tab == AppleShellTab.MESSAGES && unreadMessagesCount > 0) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
+                                    .offset(x = 9.dp, y = (-3).dp)
                                     .clip(CircleShape)
                                     .background(palette.unreadBadgeActive)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = if (unreadMessagesCount > 99) "99+" else "$unreadMessagesCount",
                                     color = palette.unreadBadgeContent,
-                                    fontSize = 9.sp,
+                                    fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
                                 )
                             }
                         }
                     }
                     Text(
                         text = label,
+                        style = TelegramTypography.tabLabel,
                         color = tint,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1431,7 +1449,7 @@ private fun AppleTabletNavigationRail(
     val items = listOf(
         Triple(AppleShellTab.MESSAGES, TelegramGlyph.CHAT_BUBBLE, strings.tabMessages),
         Triple(AppleShellTab.CONTACTS, TelegramGlyph.CONTACTS, strings.tabContacts),
-        Triple(AppleShellTab.AGENTS, TelegramGlyph.HERMES_SPARK, strings.tabAgents),
+        Triple(AppleShellTab.AGENTS, TelegramGlyph.BOT_ROBOT, strings.tabAgents),
         Triple(AppleShellTab.SETTINGS, TelegramGlyph.SETTINGS_GEAR, strings.tabSettings),
     )
 
@@ -1439,7 +1457,7 @@ private fun AppleTabletNavigationRail(
         modifier = Modifier
             .fillMaxHeight()
             .width(76.dp)
-            .background(palette.topBarBackground)
+            .background(palette.frostedBarBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(vertical = 12.dp, horizontal = 6.dp)
@@ -1509,11 +1527,17 @@ private fun AppleTabletNavigationRail(
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        TelegramIcon(glyph = glyph, tint = tint, size = 21.dp)
+                        TelegramIcon(
+                            glyph = glyph,
+                            tint = tint,
+                            size = 22.dp,
+                            filled = selected,
+                        )
                         if (tab == AppleShellTab.MESSAGES && unreadMessagesCount > 0) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
+                                    .offset(x = 8.dp, y = (-3).dp)
                                     .clip(CircleShape)
                                     .background(palette.unreadBadgeActive)
                                     .padding(horizontal = 4.dp, vertical = 1.dp),
@@ -1521,7 +1545,7 @@ private fun AppleTabletNavigationRail(
                                 Text(
                                     text = if (unreadMessagesCount > 99) "99+" else "$unreadMessagesCount",
                                     color = palette.unreadBadgeContent,
-                                    fontSize = 8.sp,
+                                    fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
@@ -1529,9 +1553,9 @@ private fun AppleTabletNavigationRail(
                     }
                     Text(
                         text = label,
+                        style = TelegramTypography.tabLabel,
                         color = tint,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1578,132 +1602,149 @@ private fun TelegramContactsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.groupedBackground)
+            .background(palette.insetGroupedCanvasBg)
             .testTag("telegram-contacts-screen"),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.topBarBackground)
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        TelegramNavHeader(
+            title = strings.tabContacts,
+            leadingContent = {
                 Text(
-                    text = strings.tabContacts,
-                    color = palette.topBarContent,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = if (strings.isEnglish) "Refresh" else "刷新",
+                    color = palette.topBarActionColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Normal,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onRefreshContacts)
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onRefreshContacts) {
-                        Text(if (strings.isEnglish) "Refresh" else "刷新", color = palette.topBarActionColor)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable { showAddDialog = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TelegramIcon(TelegramGlyph.PLUS, tint = palette.topBarActionColor, size = 20.dp)
-                    }
+            },
+            trailingContent = {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { showAddDialog = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TelegramIcon(TelegramGlyph.PLUS, tint = palette.topBarActionColor, size = 21.dp)
                 }
-            }
-        }
-        TelegramHairlineDivider()
+            },
+        )
 
         LazyColumn(
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             item {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = palette.modalBg,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.5.dp, palette.borderColor, RoundedCornerShape(12.dp)),
+                    color = palette.insetCardBg,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column {
                         ContactQuickActionRow(TelegramGlyph.PLUS, palette.primaryAccent, strings.addContactAction) { showAddDialog = true }
-                        TelegramHairlineDivider(Modifier.padding(start = 52.dp))
+                        TelegramHairlineDivider(Modifier.padding(start = 56.dp))
                         ContactQuickActionRow(TelegramGlyph.CONTACTS, Color(0xFF34C759), strings.newGroupAction, onNewGroup)
-                        TelegramHairlineDivider(Modifier.padding(start = 52.dp))
+                        TelegramHairlineDivider(Modifier.padding(start = 56.dp))
                         ContactQuickActionRow(TelegramGlyph.SECRET_SHIELD, Color(0xFF30B0C7), strings.newSecretChatAction, onNewSecret)
                     }
                 }
+                Spacer(Modifier.height(16.dp))
             }
 
             if (contacts.isEmpty()) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.modalBg,
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.insetCardBg,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
-                            modifier = Modifier.padding(24.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = if (isAuthenticated) {
-                                    if (strings.isEnglish) "No contacts yet" else "暂无联系人"
+                                    if (strings.isEnglish) "No Contacts Yet" else "暂无联系人"
                                 } else {
                                     if (strings.isEnglish) "Sign in to sync contacts" else "登录服务器账号后同步联系人"
                                 },
+                                style = TelegramTypography.rowTitle,
                                 color = palette.primaryText,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
                             )
                             Text(
-                                text = if (strings.isEnglish) "Tap + above to add someone by @username." else "点击右上角「+」通过 @用户名添加联系人并发起私聊。",
+                                text = if (strings.isEnglish) {
+                                    "Tap + in the top right to add someone by @username."
+                                } else {
+                                    "点击右上角「+」通过 @用户名添加联系人并发起私聊。"
+                                },
+                                style = TelegramTypography.rowPreview,
                                 color = palette.secondaryText,
-                                fontSize = 12.sp,
                             )
                         }
                     }
                 }
             } else {
-                itemsIndexed(contacts, key = { index, c -> "contact_${index}_${c.userId}" }) { _, c ->
+                itemsIndexed(contacts, key = { index, c -> "contact_${index}_${c.userId}" }) { index, c ->
+                    val isFirst = index == 0
+                    val isLast = index == contacts.lastIndex
+                    val shape = RoundedCornerShape(
+                        topStart = if (isFirst) 12.dp else 0.dp,
+                        topEnd = if (isFirst) 12.dp else 0.dp,
+                        bottomStart = if (isLast) 12.dp else 0.dp,
+                        bottomEnd = if (isLast) 12.dp else 0.dp,
+                    )
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.modalBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(12.dp)),
+                        shape = shape,
+                        color = palette.insetCardBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenContact(c) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            TelegramAvatar(
-                                idSeed = c.userId.toString(),
-                                title = c.displayName.ifBlank { c.username },
-                                size = 42.dp,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(c.displayName.ifBlank { c.username }, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                val sub = listOfNotNull(
-                                    c.username.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" },
-                                    c.bio.takeIf { it.isNotBlank() },
-                                ).joinToString(" · ")
-                                if (sub.isNotBlank()) {
-                                    Text(sub, color = palette.secondaryText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenContact(c) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TelegramAvatar(
+                                    idSeed = c.userId.toString(),
+                                    title = c.displayName.ifBlank { c.username },
+                                    size = 44.dp,
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = c.displayName.ifBlank { c.username },
+                                        style = TelegramTypography.rowTitle,
+                                        color = palette.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val sub = listOfNotNull(
+                                        c.username.takeIf { it.isNotBlank() }?.let { if (it.startsWith("@")) it else "@$it" },
+                                        c.bio.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · ")
+                                    if (sub.isNotBlank()) {
+                                        Text(
+                                            text = sub,
+                                            style = TelegramTypography.navSubtitle,
+                                            color = palette.secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = { onDeleteContact(c.userId.toString()) }) {
+                                    Text(strings.delete, color = palette.destructiveRed, fontSize = 13.sp)
                                 }
                             }
-                            TextButton(onClick = { onDeleteContact(c.userId.toString()) }) {
-                                Text(strings.delete, color = palette.destructiveRed, fontSize = 12.sp)
+                            if (!isLast) {
+                                TelegramHairlineDivider(Modifier.padding(start = 70.dp))
                             }
                         }
                     }

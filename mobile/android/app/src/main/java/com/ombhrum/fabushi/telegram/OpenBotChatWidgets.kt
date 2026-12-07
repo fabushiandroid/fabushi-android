@@ -680,8 +680,9 @@ fun ChatPlanCard(
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = RoundedCornerShape(16.dp),
-        color = palette.groupedRowBg,
-        border = BorderStroke(0.75.dp, palette.groupedBorder),
+        color = palette.insetCardBg.copy(alpha = 0.96f),
+        shadowElevation = if (palette.isDark) 0.dp else 2.dp,
+        border = if (palette.isDark) BorderStroke(0.5.dp, palette.frostedBarDivider) else null,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Header row
@@ -876,8 +877,8 @@ fun ChatTurnStepsRow(
             .clip(RoundedCornerShape(999.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(999.dp),
-        color = palette.groupedRowBg,
-        border = BorderStroke(0.5.dp, palette.groupedBorder),
+        color = palette.frostedBarBg,
+        border = BorderStroke(0.5.dp, palette.frostedBarDivider),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -1498,8 +1499,8 @@ fun StreamingSessionHudPill(
             .clip(RoundedCornerShape(999.dp))
             .testTag("streaming-session-hud-${hud.chatId}"),
         shape = RoundedCornerShape(999.dp),
-        color = palette.groupedRowBg.copy(alpha = 0.94f),
-        border = BorderStroke(0.5.dp, palette.groupedBorder),
+        color = palette.frostedBarBg,
+        border = BorderStroke(0.5.dp, palette.frostedBarDivider),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -2613,8 +2614,9 @@ fun AskUiInteractiveCard(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = palette.groupedRowBg,
-        border = BorderStroke(0.75.dp, palette.groupedBorder),
+        color = palette.insetCardBg.copy(alpha = 0.96f),
+        shadowElevation = if (palette.isDark) 0.dp else 2.dp,
+        border = if (palette.isDark) BorderStroke(0.5.dp, palette.frostedBarDivider) else null,
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -2916,11 +2918,13 @@ fun LocalBotAssistCard(
             .padding(vertical = 4.dp)
             .testTag("local-assist-card-${card.cardKind}"),
         shape = RoundedCornerShape(16.dp),
-        color = if (isError) palette.destructiveRed.copy(alpha = 0.09f) else palette.groupedRowBg,
-        border = BorderStroke(
-            0.75.dp,
-            if (isError) palette.destructiveRed.copy(alpha = 0.45f) else palette.groupedBorder,
-        ),
+        color = if (isError) palette.destructiveRed.copy(alpha = 0.09f) else palette.insetCardBg.copy(alpha = 0.96f),
+        shadowElevation = if (palette.isDark || isError) 0.dp else 2.dp,
+        border = when {
+            isError -> BorderStroke(0.75.dp, palette.destructiveRed.copy(alpha = 0.45f))
+            palette.isDark -> BorderStroke(0.5.dp, palette.frostedBarDivider)
+            else -> null
+        },
     ) {
         Column(
             modifier = Modifier.padding(12.dp),

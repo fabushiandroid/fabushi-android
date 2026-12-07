@@ -34,6 +34,10 @@ pub const SPLIT_KEY_VAULT_INFO: &[u8] = b"gpui-telegram/vault-kek/v2";
 const DEVICE_SYNC_TTL_SECS: i64 = 300;
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_USER_VAULT, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS user_vault_envelopes (
             user_id TEXT PRIMARY KEY,

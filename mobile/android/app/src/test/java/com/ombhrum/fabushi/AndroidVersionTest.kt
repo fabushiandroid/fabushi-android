@@ -22,4 +22,11 @@ class AndroidVersionTest {
         assertTrue(AndroidVersion.compare("2.0.0", "2.0.0-beta.4") > 0)
         assertTrue(AndroidVersion.compare("2.0.0-beta.10", "2.0.0-beta.2") > 0)
     }
+
+    @Test
+    fun v280MonotonicallySupersedesV270() {
+        assertTrue(AndroidVersion.isNewer("2.8.0", 20800L, "2.7.0", 20700L))
+        assertTrue(AndroidVersion.isNewer("v2.8.0", 20800L, "v2.7.0", 20700L))
+        assertFalse(AndroidVersion.isNewer("2.7.0", 20700L, "2.8.0", 20800L))
+    }
 }

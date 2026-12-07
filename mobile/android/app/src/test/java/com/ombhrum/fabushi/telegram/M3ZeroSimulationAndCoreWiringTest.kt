@@ -593,14 +593,14 @@ class M3ZeroSimulationAndCoreWiringTest {
                     it.customThemes.any { t -> t.name == "M3 Midnight" }
                 }
 
-                // 7. Media viewer zoom & pan math + What's New v2.7.0
+                // 7. Media viewer zoom & pan math + What's New v2.8.0
                 assertEquals(1f, clampMediaZoomScale(0.2f), 0.001f)
                 assertEquals(5f, clampMediaZoomScale(9.0f), 0.001f)
                 assertEquals(Offset.Zero, clampMediaPanOffset(Offset(999f, 999f), 1f, 1000, 1000))
                 val clampedPan = clampMediaPanOffset(Offset(5000f, -5000f), 2f, 1000, 800)
                 assertEquals(500f, clampedPan.x, 0.01f)
                 assertEquals(-400f, clampedPan.y, 0.01f)
-                assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+                assertEquals("2.8.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
 
                 // 8. Atomic multi-account switch wipes previous account in-memory caches
                 fix.vm.addAccount("First Account", "", "first_user")

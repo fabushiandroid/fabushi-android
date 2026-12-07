@@ -64,6 +64,62 @@ pub(crate) fn with_db<T>(
     f(&conn)
 }
 
+pub(crate) const SCHEMA_BIT_TELEGRAM_EXT: i32 = 1 << 0;
+pub(crate) const SCHEMA_BIT_MESSAGING: i32 = 1 << 1;
+pub(crate) const SCHEMA_BIT_E2EE: i32 = 1 << 2;
+pub(crate) const SCHEMA_BIT_WALLET: i32 = 1 << 3;
+pub(crate) const SCHEMA_BIT_MINIAPP: i32 = 1 << 4;
+pub(crate) const SCHEMA_BIT_HERMES: i32 = 1 << 5;
+pub(crate) const SCHEMA_BIT_MAGPIE: i32 = 1 << 6;
+pub(crate) const SCHEMA_BIT_COMPUTER: i32 = 1 << 7;
+pub(crate) const SCHEMA_BIT_USER_VAULT: i32 = 1 << 8;
+pub(crate) const SCHEMA_BIT_CODING_AGENT: i32 = 1 << 9;
+pub(crate) const SCHEMA_BIT_RESILIENCE: i32 = 1 << 10;
+pub(crate) const SCHEMA_BIT_LOCAL_CARDS: i32 = 1 << 11;
+
+/// Per-`Connection` schema-ready fast path backed by SQLite's in-memory `temp.user_version`.
+/// Runs `init(conn)` exactly once per opened `Connection` (including cold reopens of existing
+/// files so startup migrations still execute), then returns in ~2µs on all subsequent RPCs.
+pub(crate) fn ensure_schema_bit(
+    conn: &Connection,
+    bit: i32,
+    init: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    let current: i32 = conn
+        .pragma_query_value(Some(rusqlite::DatabaseName::Temp), "user_version", |r| r.get(0))
+        .unwrap_or(0);
+    if (current & bit) != 0 {
+        return Ok(());
+    }
+    init(conn)?;
+    let next = current | bit;
+    let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Temp), "user_version", next);
+    Ok(())
+}
+
+/// Executes a batch of SQLite writes inside a single atomic `SAVEPOINT` transaction.
+pub(crate) fn with_savepoint<T>(
+    conn: &Connection,
+    name: &str,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(|e| format!("Failed starting SQLite savepoint {name}: {e}"))?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(|e| format!("Failed releasing SQLite savepoint {name}: {e}"))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(err)
+        }
+    }
+}
+
 impl MahayanaAndroidHost {
     pub fn new(app_data_dir: impl AsRef<Path>, test_mode: bool) -> Result<Self, String> {
         let root = app_data_dir.as_ref().to_path_buf();
@@ -173,7 +229,7 @@ impl MahayanaAndroidHost {
                 return Ok(json!({
                     "platform": "android",
                     "protocolVersion": "2",
-                    "runtimeVersion": if self.test_mode { "2.7.0-test" } else { "2.7.0" },
+                    "runtimeVersion": if self.test_mode { "2.8.0-test" } else { "2.8.0" },
                     "desktopParityVersion": "2.7.1",
                     "desktopParityCommit": "f4dbe5462d",
                     "engine": "mahayana-gpui-telegram-mika",

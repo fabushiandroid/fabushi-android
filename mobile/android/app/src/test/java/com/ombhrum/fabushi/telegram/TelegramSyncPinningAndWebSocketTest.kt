@@ -99,8 +99,16 @@ class TelegramSyncPinningAndWebSocketTest {
                     }
                     req.path == "/api/v1/messages/send" -> {
                         val body = req.bodyJsonOrNull()
-                        val nonce = body?.optString("client_nonce").orEmpty()
-                        if (nonce.isNotBlank()) sentNonces.add(nonce)
+                        if (body != null && body.has("client_nonce") && !body.isNull("client_nonce")) {
+                            val numNonce = body.opt("client_nonce") as? Number
+                            if (numNonce == null || numNonce.toLong() <= 0L || (numNonce !is Int && numNonce !is Long)) {
+                                return@LoopbackTelegramTestServer MockHttpResponse(
+                                    status = 400,
+                                    body = """{"error":"invalid_nonce","message":"client_nonce must be a positive integer"}""",
+                                )
+                            }
+                            sentNonces.add(numNonce.toLong().toString())
+                        }
                         if (failNextSend.getAndSet(false)) {
                             MockHttpResponse(status = 500, body = """{"error":"send_failed","message":"transient"}""")
                         } else {

@@ -715,6 +715,14 @@ fn test_pinning_chat_lifecycle_media_sync_401_wipe_and_device_agent_bridge() {
                 json!({ "messages": [{ "id": 500, "chat_id": 101, "text": "", "content": { "type": "Photo" } }], "has_more": false }),
             ),
             ("POST", "/api/v1/messages/send") => {
+                if let Some(raw_nonce) = body.get("client_nonce").filter(|v| !v.is_null()) {
+                    if raw_nonce.as_i64().filter(|&n| n > 0).is_none() {
+                        return json_resp(
+                            "400 Bad Request",
+                            json!({ "error": "invalid_nonce", "message": "client_nonce must be a positive integer" }),
+                        );
+                    }
+                }
                 json_resp("200 OK", json!({ "message_id": 502, "pts": 9, "ok": true }))
             }
             ("PUT", "/api/v1/chats/101/messages/502") => {

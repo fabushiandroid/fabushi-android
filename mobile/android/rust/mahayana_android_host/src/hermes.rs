@@ -305,6 +305,10 @@ fn parse_cron_field(field: &str, min_v: usize, max_v: usize, out: &mut [bool]) -
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_HERMES, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hermes_sessions (
             session_id TEXT PRIMARY KEY,

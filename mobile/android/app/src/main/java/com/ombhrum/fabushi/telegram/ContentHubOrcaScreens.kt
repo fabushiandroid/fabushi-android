@@ -18,11 +18,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -39,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -712,44 +711,27 @@ fun ContentHubScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding()
             .testTag("content-hub-screen"),
     ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 20.dp)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isZh) "内容与创作中心" else "Content Hub",
-                    color = palette.primaryText,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = if (isZh) "图书 · 音乐 · 游戏 · 应用 · 我的创作" else "Books · Music · Games · Apps · Creations",
-                    color = palette.groupedSecondaryText,
-                    fontSize = 11.sp,
-                )
-            }
-            IconButton(
-                onClick = {
-                    if (activeTab == ContentHubTab.CREATIONS) onRefreshCreations()
-                    else onLoadCatalog(activeTab.wire, searchDraft.ifBlank { null })
-                },
-            ) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+        TelegramNavHeader(
+            title = if (isZh) "内容与创作中心" else "Content Hub",
+            subtitle = if (isZh) "图书 · 音乐 · 游戏 · 应用 · 创作" else "Books · Music · Games · Apps",
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                IconButton(
+                    onClick = {
+                        if (activeTab == ContentHubTab.CREATIONS) onRefreshCreations()
+                        else onLoadCatalog(activeTab.wire, searchDraft.ifBlank { null })
+                    },
+                ) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
+        Spacer(Modifier.height(4.dp))
 
         // 5-Tab Switcher
         Row(
@@ -977,8 +959,7 @@ fun ContentHubScreen(
                         }
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1046,8 +1027,7 @@ fun ContentHubScreen(
                         val isPlayingThis = hub.nowPlaying?.itemId == item.id && hub.nowPlaying.isPlaying
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1352,43 +1332,49 @@ private fun NativeBookReaderView(
             ?: book.subtitle.ifBlank { book.title }
     }
 
+    val basePalette = LocalTelegramPalette.current
+    val readerHeaderPalette = remember(basePalette, colors, readerTheme) {
+        basePalette.copy(
+            isDark = readerTheme == BookReaderTheme.DARK,
+            frostedBarBg = colors.surface,
+            frostedBarDivider = colors.textSecondary.copy(alpha = 0.16f),
+            topBarBackground = colors.surface,
+            topBarContent = colors.textPrimary,
+            topBarSubtitle = colors.textSecondary,
+            topBarActionColor = colors.accent,
+            primaryAccent = colors.accent,
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
-            .statusBarsPadding()
             .navigationBarsPadding()
             .testTag("native-book-reader"),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surface)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            IconButton(onClick = onClose) {
-                TelegramIcon(TelegramGlyph.BACK, tint = colors.textPrimary, size = 20.dp)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(book.title, color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (book.author.isNotBlank()) {
-                    Text(book.author, color = colors.textSecondary, fontSize = 11.sp, maxLines = 1)
-                }
-            }
-            IconButton(
-                onClick = {
-                    bookmarked = !bookmarked
-                    onUpdateProgress(progressPct, bookmarked)
+        CompositionLocalProvider(LocalTelegramPalette provides readerHeaderPalette) {
+            TelegramNavHeader(
+                title = book.title,
+                subtitle = book.author.takeIf { it.isNotBlank() },
+                backLabel = if (isZh) "返回" else "Back",
+                onBack = onClose,
+                trailingContent = {
+                    IconButton(
+                        onClick = {
+                            bookmarked = !bookmarked
+                            onUpdateProgress(progressPct, bookmarked)
+                        },
+                    ) {
+                        TelegramIcon(
+                            TelegramGlyph.BOOKMARK_SAVED,
+                            tint = if (bookmarked) colors.accent else colors.textSecondary,
+                            size = 18.dp,
+                            filled = bookmarked,
+                        )
+                    }
                 },
-            ) {
-                TelegramIcon(
-                    TelegramGlyph.BOOKMARK_SAVED,
-                    tint = if (bookmarked) colors.accent else colors.textSecondary,
-                    size = 18.dp,
-                )
-            }
+            )
         }
 
         // Theme & Font Size Controls
@@ -1588,9 +1574,8 @@ fun UnifiedBackgroundTasksBar(
     val originLabel = if (top.kind == BackgroundTaskKind.MIKA_PHONE) "Mika" else "Hermes"
 
     Surface(
-        color = palette.cardBg,
-        shadowElevation = 4.dp,
-        border = BorderStroke(0.5.dp, palette.groupedBorder),
+        color = palette.frostedBarBg,
+        shadowElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
             .then(if (applyNavBarsPadding) Modifier.navigationBarsPadding() else Modifier)
@@ -1721,39 +1706,22 @@ fun OrcaWorkspaceScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding()
             .testTag("orca-workspace-screen"),
     ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 20.dp)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isZh) "Orca 收件箱与智能体画廊" else "Orca Inbox & Bot Gallery",
-                    color = palette.primaryText,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = if (isZh) "${partition.visibleNeedsYou.size} 项需立即处理 · 24 个精选模板" else "${partition.visibleNeedsYou.size} Needs You · 24 Curated Templates",
-                    color = if (partition.visibleNeedsYou.isNotEmpty()) palette.warningTextColor else palette.groupedSecondaryText,
-                    fontSize = 11.sp,
-                )
-            }
-            IconButton(onClick = onRefresh) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+        TelegramNavHeader(
+            title = if (isZh) "Orca 收件箱与画廊" else "Orca Inbox & Gallery",
+            subtitle = if (isZh) "${partition.visibleNeedsYou.size} 项需处理 · 24 个模板" else "${partition.visibleNeedsYou.size} Needs You · 24 Templates",
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                IconButton(onClick = onRefresh) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
+        Spacer(Modifier.height(4.dp))
 
         // Section Tabs
         Row(
@@ -1914,8 +1882,7 @@ fun OrcaWorkspaceScreen(
                     items(partition.visibleFyi, key = { "fyi-${it.id}" }) { fyi ->
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.5.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable(enabled = !fyi.chatId.isNullOrBlank()) { fyi.chatId?.let(onOpenChat) },
@@ -1991,8 +1958,7 @@ fun OrcaWorkspaceScreen(
                         items(filteredTemplates, key = { it.id }) { tpl ->
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                                color = palette.insetCardBg,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -2509,8 +2475,7 @@ fun FappCatalogAndInstalledSection(
                 val isSyncing = fappState.syncingAppId == rec.appId
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = palette.groupedRowBg,
-                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    color = palette.insetCardBg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("fapp-installed-${rec.appId}"),
@@ -2576,8 +2541,7 @@ fun FappCatalogAndInstalledSection(
                 val needsUpgrade = isInstalled && entry.installedVersion != entry.version
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = palette.groupedRowBg,
-                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    color = palette.insetCardBg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("fapp-catalog-${entry.appId}"),

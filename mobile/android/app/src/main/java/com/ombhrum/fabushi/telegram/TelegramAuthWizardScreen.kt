@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,16 +21,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,10 +46,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,11 +60,11 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
 /**
- * Desktop v1.6.9 aligned onboarding & login wizard (`R4 / AC-4`):
- * - Top bar Day/Night + 中文/EN quick switches
- * - Server endpoint pill with status indicator + inline Edit & Reset Default
- * - 3 Desktop tabs: Password (with inline Sign In <-> Sign Up toggle), Alipay QR (auto-start & auto-poll), Email Register (60s resend cooldown)
- * - Dedicated Two-Step Verification (2FA cloud password) step when `requires_2fa` is returned
+ * Airy Telegram iOS-style onboarding & login wizard (`v2.8.0` Spec R12):
+ * - Top bar: subtle Server endpoint pill on the left (opens bottom sheet) + Day/Night & 中文/EN pills on the right
+ * - Centered Telegram iOS brand hero emblem & clean typography
+ * - Borderless iOS Inset Grouped input cards with hairline dividers + full-width 50dp primary CTA
+ * - Preserves all 3 auth flows (Password Sign In/Up, Alipay QR, Email OTP), 2FA step, Offline mode, and testTags
  */
 @Composable
 fun TelegramAuthWizardScreen(
@@ -91,10 +93,9 @@ fun TelegramAuthWizardScreen(
     val strings = LocalAppleUiStrings.current
     val context = LocalContext.current
 
-    // Desktop v1.6.9 3-tab structure: 0 = Password (Sign In / Sign Up), 1 = Alipay QR, 2 = Email Register
     var selectedTab by remember { mutableIntStateOf(0) }
     var passwordRegisterMode by remember { mutableStateOf(false) }
-    var editingServer by remember { mutableStateOf(false) }
+    var showServerSheet by remember { mutableStateOf(false) }
     var serverDraft by remember(serverEndpoint) { mutableStateOf(serverEndpoint) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -105,7 +106,14 @@ fun TelegramAuthWizardScreen(
     var twoFactorPassword by remember { mutableStateOf("") }
     var copiedAlipayLink by remember { mutableStateOf(false) }
 
-    // 60s email resend cooldown timer
+    val serverHostLabel = remember(serverEndpoint) {
+        serverEndpoint
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .ifBlank { serverEndpoint }
+    }
+
     LaunchedEffect(emailResendCooldown) {
         if (emailResendCooldown > 0) {
             delay(1000L)
@@ -113,260 +121,170 @@ fun TelegramAuthWizardScreen(
         }
     }
 
-    // Auto-start Alipay QR flow on entering the Alipay tab (matching Desktop)
     LaunchedEffect(selectedTab) {
         if (selectedTab == 1 && alipayLoginUrl.isNullOrBlank() && !isAuthenticating) {
             onStartAlipayLogin()
         }
     }
 
-    val inputColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = palette.primaryText,
-        unfocusedTextColor = palette.primaryText,
-        cursorColor = palette.searchCursorColor,
-        focusedBorderColor = palette.primaryAccent,
-        unfocusedBorderColor = palette.borderColor,
-        focusedContainerColor = palette.inputBg,
-        unfocusedContainerColor = palette.inputBg,
-        focusedLabelColor = palette.primaryAccent,
-        unfocusedLabelColor = palette.secondaryText,
-    )
-
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.groupedBackground)
+            .background(palette.insetGroupedCanvasBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
             .testTag("telegram-auth-wizard"),
     ) {
-        // Desktop-aligned top utility bar: Theme toggle + Language toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = palette.modalBg,
-                modifier = Modifier
-                    .border(0.5.dp, palette.borderColor, RoundedCornerShape(16.dp))
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable(onClick = onToggleTheme)
-                    .testTag("auth-toggle-theme"),
-            ) {
-                Text(
-                    text = if (palette.isDark) {
-                        if (strings.isEnglish) "Light" else "日间"
-                    } else {
-                        if (strings.isEnglish) "Dark" else "深色"
-                    },
-                    color = palette.primaryText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = palette.modalBg,
-                modifier = Modifier
-                    .border(0.5.dp, palette.borderColor, RoundedCornerShape(16.dp))
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable(onClick = onToggleLanguage)
-                    .testTag("auth-toggle-language"),
-            ) {
-                Text(
-                    text = if (strings.isEnglish) "中文" else "EN",
-                    color = palette.primaryText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Utility Bar: subtle Server pill (left) + Theme & Language pills (right)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Brand emblem matching Desktop v1.6.9
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(palette.outgoingBubbleTop, palette.outgoingBubbleBottom),
-                            ),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TelegramIcon(TelegramGlyph.CHAT_BUBBLE, tint = Color.White, size = 30.dp)
-                }
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "Fabushi",
-                    color = palette.primaryText,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = strings.authSubtitle,
-                    color = palette.secondaryText,
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center,
-                )
-
-                Spacer(Modifier.height(14.dp))
-
-                // Server Endpoint Pill with status dot
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.modalBg,
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.insetCardBg,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.5.dp, palette.borderColor, RoundedCornerShape(12.dp))
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { editingServer = !editingServer },
+                        .widthIn(max = 188.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            serverDraft = serverEndpoint
+                            showServerSheet = true
+                        }
+                        .testTag("auth-server-pill"),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.secretGreen),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = serverEndpoint,
-                                color = palette.secondaryText,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(palette.secretGreen),
+                        )
                         Text(
-                            text = if (editingServer) strings.done else if (strings.isEnglish) "Edit" else "修改",
-                            color = palette.topBarActionColor,
+                            text = serverHostLabel,
+                            color = palette.secondaryText,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
 
-                if (editingServer) {
-                    Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.modalBg,
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.insetCardBg,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(14.dp)),
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onToggleTheme)
+                            .testTag("auth-toggle-theme"),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = serverDraft,
-                                onValueChange = { serverDraft = it },
-                                label = { Text(if (strings.isEnglish) "Server Endpoint URL" else "服务器地址") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = inputColors,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        serverDraft = DEFAULT_DESKTOP_SERVER_URL
-                                        onUpdateServerEndpoint(DEFAULT_DESKTOP_SERVER_URL)
-                                        editingServer = false
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(strings.resetDefaultServer, color = palette.primaryAccent, fontSize = 13.sp)
-                                }
-                                Button(
-                                    onClick = {
-                                        val clean = serverDraft.trim().ifBlank { DEFAULT_DESKTOP_SERVER_URL }
-                                        onUpdateServerEndpoint(clean)
-                                        editingServer = false
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.primaryAccent,
-                                        contentColor = Color.White,
-                                    ),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(strings.save, fontSize = 13.sp)
-                                }
-                            }
-                        }
+                        Text(
+                            text = if (palette.isDark) {
+                                if (strings.isEnglish) "Light" else "日间"
+                            } else {
+                                if (strings.isEnglish) "Dark" else "深色"
+                            },
+                            color = palette.primaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.insetCardBg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onToggleLanguage)
+                            .testTag("auth-toggle-language"),
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "中文" else "EN",
+                            color = palette.primaryText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
                     }
                 }
+            }
 
-                Spacer(Modifier.height(14.dp))
-
-                // Main Auth Card
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = palette.modalBg,
-                    shadowElevation = if (palette.isDark) 0.dp else 2.dp,
+            // Centered Airy Telegram iOS Onboarding Canvas
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(0.5.dp, palette.borderColor, RoundedCornerShape(18.dp)),
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    // Crisp Telegram iOS Hero Emblem
+                    Box(
+                        modifier = Modifier
+                            .size(78.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(palette.outgoingBubbleTop, palette.outgoingBubbleBottom),
+                                ),
+                            ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        if (hasPendingTwoFactor) {
-                            // Dedicated 2FA Cloud Password Step
-                            Text(
-                                text = strings.authTwoFactorTitle,
-                                color = palette.primaryText,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = strings.authTwoFactorSubtitle,
-                                color = palette.secondaryText,
-                                fontSize = 13.sp,
-                            )
+                        TelegramIcon(
+                            glyph = TelegramGlyph.CHAT_BUBBLE,
+                            tint = Color.White,
+                            size = 38.dp,
+                            filled = true,
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = if (hasPendingTwoFactor) strings.authTwoFactorTitle else "Fabushi",
+                        color = palette.primaryText,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (hasPendingTwoFactor) strings.authTwoFactorSubtitle else strings.authSubtitle,
+                        color = palette.secondaryText,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
+
+                    Spacer(Modifier.height(24.dp))
+
+                    if (hasPendingTwoFactor) {
+                        // Dedicated Two-Step Verification Step
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
                             if (!pendingTwoFactorHint.isNullOrBlank()) {
                                 Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = palette.inputBg,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.insetCardBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
@@ -376,26 +294,27 @@ fun TelegramAuthWizardScreen(
                                             "密码提示：$pendingTwoFactorHint"
                                         },
                                         color = palette.secondaryText,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                     )
                                 }
                             }
                             if (!authError.isNullOrBlank()) {
                                 AuthErrorBanner(authError, palette)
                             }
-                            OutlinedTextField(
-                                value = twoFactorPassword,
-                                onValueChange = { twoFactorPassword = it },
-                                label = { Text(if (strings.isEnglish) "Cloud Password" else "两步验证云密码") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = inputColors,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("auth-2fa-password-input"),
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.insetCardBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                IosGroupedInputRow(
+                                    value = twoFactorPassword,
+                                    onValueChange = { twoFactorPassword = it },
+                                    placeholder = if (strings.isEnglish) "Cloud Password" else "两步验证云密码",
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.testTag("auth-2fa-password-input"),
+                                )
+                            }
                             Button(
                                 enabled = !isAuthenticating && twoFactorPassword.isNotBlank(),
                                 onClick = { onSubmitTwoFactor(twoFactorPassword) },
@@ -403,10 +322,10 @@ fun TelegramAuthWizardScreen(
                                     containerColor = palette.primaryAccent,
                                     contentColor = Color.White,
                                 ),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(48.dp)
+                                    .height(50.dp)
                                     .testTag("auth-submit-2fa"),
                             ) {
                                 if (isAuthenticating) {
@@ -418,7 +337,7 @@ fun TelegramAuthWizardScreen(
                                 } else {
                                     Text(
                                         if (strings.isEnglish) "Verify & Sign In" else "验证并登录",
-                                        fontSize = 15.sp,
+                                        fontSize = 16.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
@@ -432,168 +351,178 @@ fun TelegramAuthWizardScreen(
                             ) {
                                 Text(
                                     if (strings.isEnglish) "Back to Sign In" else "返回账号登录",
-                                    color = palette.secondaryText,
-                                    fontSize = 13.sp,
+                                    color = palette.topBarActionColor,
+                                    fontSize = 14.sp,
                                 )
                             }
+                        }
+                    } else {
+                        // Clean iOS Segmented Mode Switcher
+                        val tabs = if (strings.isEnglish) {
+                            listOf("Password", "Alipay", "Email")
                         } else {
-                            // Desktop v1.6.9 3-Tab Segmented Switcher
-                            val tabs = if (strings.isEnglish) {
-                                listOf("Password", "Alipay", "Email")
-                            } else {
-                                listOf("密码登录", "支付宝扫码", "邮箱注册")
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = palette.inputBg,
-                                modifier = Modifier.fillMaxWidth(),
+                            listOf("密码登录", "支付宝", "邮箱注册")
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(11.dp),
+                            color = palette.inputBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(3.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    tabs.forEachIndexed { idx, label ->
-                                        val selected = selectedTab == idx
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = if (selected) palette.modalBg else Color.Transparent,
-                                            shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable { selectedTab = idx }
-                                                .testTag("auth-tab-$idx"),
-                                        ) {
-                                            Text(
-                                                text = label,
-                                                color = if (selected) palette.primaryText else palette.secondaryText,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                textAlign = TextAlign.Center,
-                                                maxLines = 1,
-                                                modifier = Modifier.padding(vertical = 8.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!authError.isNullOrBlank()) {
-                                AuthErrorBanner(authError, palette)
-                            }
-
-                            when (selectedTab) {
-                                0 -> {
-                                    if (passwordRegisterMode) {
-                                        OutlinedTextField(
-                                            value = firstName,
-                                            onValueChange = { firstName = it },
-                                            label = { Text(if (strings.isEnglish) "Display Name" else "昵称") },
-                                            singleLine = true,
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = inputColors,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
-                                    OutlinedTextField(
-                                        value = username,
-                                        onValueChange = { username = it },
-                                        label = {
-                                            Text(
-                                                if (passwordRegisterMode) {
-                                                    if (strings.isEnglish) "Username" else "用户名"
-                                                } else {
-                                                    strings.authIdentifierLabel
-                                                },
-                                            )
-                                        },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
+                                tabs.forEachIndexed { idx, label ->
+                                    val selected = selectedTab == idx
+                                    Surface(
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = if (selected) palette.insetCardBg else Color.Transparent,
+                                        shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("auth-username-input"),
-                                    )
-                                    OutlinedTextField(
-                                        value = password,
-                                        onValueChange = { password = it },
-                                        label = { Text(if (strings.isEnglish) "Password" else "密码") },
-                                        singleLine = true,
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("auth-password-input"),
-                                    )
-                                    Button(
-                                        enabled = !isAuthenticating && username.isNotBlank() && password.isNotBlank(),
-                                        onClick = {
-                                            if (passwordRegisterMode) {
-                                                onPasswordRegister(
-                                                    username.trim(),
-                                                    password,
-                                                    firstName.trim().ifBlank { username.trim() },
-                                                )
-                                            } else {
-                                                onPasswordLogin(username.trim(), password)
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = palette.primaryAccent,
-                                            contentColor = Color.White,
-                                        ),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(48.dp)
-                                            .testTag("auth-submit-login"),
-                                    ) {
-                                        if (isAuthenticating) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(18.dp),
-                                                color = Color.White,
-                                                strokeWidth = 2.dp,
-                                            )
-                                        } else {
-                                            Text(
-                                                if (passwordRegisterMode) strings.authSignUpAction else strings.signIn,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    }
-                                    TextButton(
-                                        onClick = { passwordRegisterMode = !passwordRegisterMode },
-                                        modifier = Modifier
-                                            .align(Alignment.CenterHorizontally)
-                                            .testTag("auth-toggle-register-mode"),
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .clickable { selectedTab = idx }
+                                            .testTag("auth-tab-$idx"),
                                     ) {
                                         Text(
-                                            text = if (passwordRegisterMode) {
-                                                strings.authSwitchToSignIn
-                                            } else {
-                                                strings.authSwitchToSignUp
-                                            },
-                                            color = palette.primaryAccent,
+                                            text = label,
+                                            color = if (selected) palette.primaryText else palette.secondaryText,
                                             fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!authError.isNullOrBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            AuthErrorBanner(authError, palette)
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+
+                        when (selectedTab) {
+                            0 -> {
+                                // Borderless iOS Inset Grouped Input Card with hairline dividers
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.insetCardBg,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        if (passwordRegisterMode) {
+                                            IosGroupedInputRow(
+                                                value = firstName,
+                                                onValueChange = { firstName = it },
+                                                placeholder = if (strings.isEnglish) "Display Name" else "昵称",
+                                            )
+                                            TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        }
+                                        IosGroupedInputRow(
+                                            value = username,
+                                            onValueChange = { username = it },
+                                            placeholder = if (passwordRegisterMode) {
+                                                if (strings.isEnglish) "Username" else "用户名"
+                                            } else {
+                                                strings.authIdentifierLabel
+                                            },
+                                            modifier = Modifier.testTag("auth-username-input"),
+                                        )
+                                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        IosGroupedInputRow(
+                                            value = password,
+                                            onValueChange = { password = it },
+                                            placeholder = if (strings.isEnglish) "Password" else "密码",
+                                            visualTransformation = PasswordVisualTransformation(),
+                                            modifier = Modifier.testTag("auth-password-input"),
                                         )
                                     }
                                 }
 
-                                1 -> {
+                                Spacer(Modifier.height(18.dp))
+
+                                Button(
+                                    enabled = !isAuthenticating && username.isNotBlank() && password.isNotBlank(),
+                                    onClick = {
+                                        if (passwordRegisterMode) {
+                                            onPasswordRegister(
+                                                username.trim(),
+                                                password,
+                                                firstName.trim().ifBlank { username.trim() },
+                                            )
+                                        } else {
+                                            onPasswordLogin(username.trim(), password)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primaryAccent,
+                                        contentColor = Color.White,
+                                    ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp)
+                                        .testTag("auth-submit-login"),
+                                ) {
+                                    if (isAuthenticating) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (passwordRegisterMode) strings.authSignUpAction else strings.signIn,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.height(8.dp))
+
+                                TextButton(
+                                    onClick = { passwordRegisterMode = !passwordRegisterMode },
+                                    modifier = Modifier.testTag("auth-toggle-register-mode"),
+                                ) {
+                                    Text(
+                                        text = if (passwordRegisterMode) {
+                                            strings.authSwitchToSignIn
+                                        } else {
+                                            strings.authSwitchToSignUp
+                                        },
+                                        color = palette.topBarActionColor,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+
+                            1 -> {
+                                // Clean Borderless Alipay QR Card
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.insetCardBg,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
                                     Column(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(18.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
                                         Text(
                                             text = if (strings.isEnglish) {
                                                 "Authorize with Alipay on this device or scan the QR code below."
                                             } else {
-                                                "点击下方链接跳转支付宝授权登录，或使用另一台设备扫码完成验证。"
+                                                "点击跳转支付宝授权登录，或使用另一台设备扫码完成验证。"
                                             },
                                             color = palette.secondaryText,
                                             fontSize = 13.sp,
@@ -603,7 +532,7 @@ fun TelegramAuthWizardScreen(
                                         if (!alipayLoginUrl.isNullOrBlank()) {
                                             QrCodeCanvas(
                                                 payload = alipayLoginUrl,
-                                                size = 184.dp,
+                                                size = 188.dp,
                                                 modifier = Modifier.testTag("auth-alipay-qr"),
                                             )
                                             Surface(
@@ -617,7 +546,7 @@ fun TelegramAuthWizardScreen(
                                             ) {
                                                 Column(
                                                     modifier = Modifier.padding(12.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                                 ) {
                                                     Text(
                                                         text = strings.openInAlipay,
@@ -644,8 +573,10 @@ fun TelegramAuthWizardScreen(
                                                         containerColor = palette.primaryAccent,
                                                         contentColor = Color.White,
                                                     ),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier.weight(1f),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(46.dp),
                                                 ) {
                                                     Text(strings.openInAlipay, fontSize = 13.sp, maxLines = 1)
                                                 }
@@ -655,7 +586,8 @@ fun TelegramAuthWizardScreen(
                                                         cm?.setPrimaryClip(ClipData.newPlainText("alipay_login", alipayLoginUrl))
                                                         copiedAlipayLink = true
                                                     },
-                                                    shape = RoundedCornerShape(10.dp),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.height(46.dp),
                                                 ) {
                                                     Text(
                                                         if (copiedAlipayLink) strings.copied else strings.copy,
@@ -687,7 +619,9 @@ fun TelegramAuthWizardScreen(
                                                     contentColor = Color.White,
                                                 ),
                                                 shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier.weight(1f),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(46.dp),
                                             ) {
                                                 Text(
                                                     if (alipayLoginUrl.isNullOrBlank()) {
@@ -703,7 +637,9 @@ fun TelegramAuthWizardScreen(
                                                     enabled = !isAuthenticating,
                                                     onClick = onPollAlipayLogin,
                                                     shape = RoundedCornerShape(12.dp),
-                                                    modifier = Modifier.weight(1f),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(46.dp),
                                                 ) {
                                                     Text(
                                                         if (strings.isEnglish) "Check Now" else "立即检查",
@@ -715,134 +651,200 @@ fun TelegramAuthWizardScreen(
                                         }
                                     }
                                 }
+                            }
 
-                                else -> {
-                                    OutlinedTextField(
-                                        value = email,
-                                        onValueChange = { email = it },
-                                        label = { Text(if (strings.isEnglish) "Email Address" else "电子邮箱") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        OutlinedTextField(
-                                            value = emailCode,
-                                            onValueChange = { emailCode = it },
-                                            label = { Text(if (strings.isEnglish) "Code" else "验证码") },
-                                            singleLine = true,
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = inputColors,
-                                            modifier = Modifier.weight(1f),
+                            else -> {
+                                // Borderless iOS Inset Grouped Email Registration Card
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.insetCardBg,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        IosGroupedInputRow(
+                                            value = email,
+                                            onValueChange = { email = it },
+                                            placeholder = if (strings.isEnglish) "Email Address" else "电子邮箱",
                                         )
-                                        OutlinedButton(
-                                            enabled = !isAuthenticating && email.isNotBlank() && emailResendCooldown == 0,
-                                            onClick = {
-                                                emailResendCooldown = 60
-                                                onSendEmailCode(email.trim())
-                                            },
-                                            shape = RoundedCornerShape(12.dp),
+                                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(
-                                                if (emailResendCooldown > 0) {
-                                                    "${emailResendCooldown}s"
-                                                } else if (strings.isEnglish) {
-                                                    "Send Code"
-                                                } else {
-                                                    "发送验证码"
+                                            IosGroupedInputRow(
+                                                value = emailCode,
+                                                onValueChange = { emailCode = it },
+                                                placeholder = if (strings.isEnglish) "Verification Code" else "验证码",
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            TextButton(
+                                                enabled = !isAuthenticating && email.isNotBlank() && emailResendCooldown == 0,
+                                                onClick = {
+                                                    emailResendCooldown = 60
+                                                    onSendEmailCode(email.trim())
                                                 },
-                                                color = palette.primaryAccent,
-                                                fontSize = 13.sp,
-                                            )
+                                                modifier = Modifier.padding(end = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (emailResendCooldown > 0) {
+                                                        "${emailResendCooldown}s"
+                                                    } else if (strings.isEnglish) {
+                                                        "Send Code"
+                                                    } else {
+                                                        "发送验证码"
+                                                    },
+                                                    color = palette.topBarActionColor,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
                                         }
+                                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        IosGroupedInputRow(
+                                            value = firstName,
+                                            onValueChange = { firstName = it },
+                                            placeholder = if (strings.isEnglish) "Display Name (optional)" else "昵称（可选）",
+                                        )
+                                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        IosGroupedInputRow(
+                                            value = username,
+                                            onValueChange = { username = it },
+                                            placeholder = if (strings.isEnglish) "Username" else "用户名",
+                                        )
+                                        TelegramHairlineDivider(Modifier.padding(start = 16.dp))
+                                        IosGroupedInputRow(
+                                            value = password,
+                                            onValueChange = { password = it },
+                                            placeholder = if (strings.isEnglish) "Password (min 8 chars)" else "设置密码（至少 8 位）",
+                                            visualTransformation = PasswordVisualTransformation(),
+                                        )
                                     }
-                                    if (!emailCodeSentNotice.isNullOrBlank()) {
-                                        Text(emailCodeSentNotice, color = palette.statusGreenText, fontSize = 12.sp)
-                                    }
-                                    OutlinedTextField(
-                                        value = firstName,
-                                        onValueChange = { firstName = it },
-                                        label = { Text(if (strings.isEnglish) "Display Name (optional)" else "昵称（可选）") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
-                                        modifier = Modifier.fillMaxWidth(),
+                                }
+
+                                if (!emailCodeSentNotice.isNullOrBlank()) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = emailCodeSentNotice,
+                                        color = palette.statusGreenText,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     )
-                                    OutlinedTextField(
-                                        value = username,
-                                        onValueChange = { username = it },
-                                        label = { Text(if (strings.isEnglish) "Username" else "用户名") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    OutlinedTextField(
-                                        value = password,
-                                        onValueChange = { password = it },
-                                        label = { Text(if (strings.isEnglish) "Password (min 8 chars)" else "设置密码（至少 8 位）") },
-                                        singleLine = true,
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = inputColors,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    Button(
-                                        enabled = !isAuthenticating && email.isNotBlank() && emailCode.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
-                                        onClick = {
-                                            onEmailRegister(
-                                                email.trim(),
-                                                emailCode.trim(),
-                                                username.trim(),
-                                                password,
-                                                firstName.trim().ifBlank { username.trim() },
-                                            )
-                                        },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = palette.primaryAccent,
-                                            contentColor = Color.White,
-                                        ),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(48.dp),
-                                    ) {
-                                        if (isAuthenticating) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(18.dp),
-                                                color = Color.White,
-                                                strokeWidth = 2.dp,
-                                            )
-                                        } else {
-                                            Text(
-                                                if (strings.isEnglish) "Verify & Create Account" else "验证邮箱并注册登录",
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
+                                }
+
+                                Spacer(Modifier.height(18.dp))
+
+                                Button(
+                                    enabled = !isAuthenticating && email.isNotBlank() && emailCode.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+                                    onClick = {
+                                        onEmailRegister(
+                                            email.trim(),
+                                            emailCode.trim(),
+                                            username.trim(),
+                                            password,
+                                            firstName.trim().ifBlank { username.trim() },
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primaryAccent,
+                                        contentColor = Color.White,
+                                    ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp),
+                                ) {
+                                    if (isAuthenticating) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    } else {
+                                        Text(
+                                            if (strings.isEnglish) "Verify & Create Account" else "验证邮箱并注册登录",
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    TextButton(
+                        onClick = onEnterOfflineLocalMode,
+                        modifier = Modifier.testTag("auth-enter-offline-mode"),
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "Continue in Offline Local Mode" else "进入离线本地模式",
+                            color = palette.secondaryText,
+                            fontSize = 13.sp,
+                        )
+                    }
                 }
+            }
+        }
 
-                Spacer(Modifier.height(12.dp))
-
-                TextButton(
-                    onClick = onEnterOfflineLocalMode,
-                    modifier = Modifier.testTag("auth-enter-offline-mode"),
+        // Server Endpoint Configuration Bottom Sheet (keeps onboarding screen calm & uncluttered!)
+        TelegramBottomSheet(visible = showServerSheet, onDismiss = { showServerSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (strings.isEnglish) "Server Endpoint" else "服务器地址设置",
+                    style = TelegramTypography.navTitle,
+                    color = palette.primaryText,
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.inputBg,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = if (strings.isEnglish) "Continue in Offline Local Mode" else "进入离线本地模式",
-                        color = palette.secondaryText,
-                        fontSize = 13.sp,
+                    IosGroupedInputRow(
+                        value = serverDraft,
+                        onValueChange = { serverDraft = it },
+                        placeholder = DEFAULT_DESKTOP_SERVER_URL,
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            serverDraft = DEFAULT_DESKTOP_SERVER_URL
+                            onUpdateServerEndpoint(DEFAULT_DESKTOP_SERVER_URL)
+                            showServerSheet = false
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                    ) {
+                        Text(strings.resetDefaultServer, color = palette.primaryAccent, fontSize = 14.sp)
+                    }
+                    Button(
+                        onClick = {
+                            val clean = serverDraft.trim().ifBlank { DEFAULT_DESKTOP_SERVER_URL }
+                            onUpdateServerEndpoint(clean)
+                            showServerSheet = false
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.primaryAccent,
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                    ) {
+                        Text(strings.save, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
@@ -850,17 +852,57 @@ fun TelegramAuthWizardScreen(
 }
 
 @Composable
+private fun IosGroupedInputRow(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+) {
+    val palette = LocalTelegramPalette.current
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(
+                text = placeholder,
+                color = palette.hintText,
+                fontSize = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            visualTransformation = visualTransformation,
+            textStyle = TextStyle(
+                color = palette.primaryText,
+                fontSize = 16.sp,
+            ),
+            cursorBrush = SolidColor(palette.searchCursorColor),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
 private fun AuthErrorBanner(authError: String, palette: TelegramPalette) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = palette.destructiveRed.copy(alpha = 0.12f),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
             text = authError,
             color = palette.destructiveRed,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
         )
     }
 }

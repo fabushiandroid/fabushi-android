@@ -767,6 +767,10 @@ pub fn compute_safety_fingerprint(identity_a: &[u8; 32], identity_b: &[u8; 32]) 
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_E2EE, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS e2ee_devices (
             device_id TEXT PRIMARY KEY,

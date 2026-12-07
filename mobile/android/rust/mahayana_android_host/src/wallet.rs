@@ -713,6 +713,10 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_WALLET, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS wallet_accounts (
             account_id TEXT PRIMARY KEY,
@@ -790,12 +794,10 @@ fn call_ton_json_rpc(
     method: &str,
     rpc_params: Value,
 ) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(15))
-        .build();
+    let agent = crate::telegram_ext::shared_http_agent();
     let mut req = agent
         .post(rpc_endpoint)
+        .timeout(std::time::Duration::from_secs(15))
         .set("Content-Type", "application/json");
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.set("X-API-Key", key);
@@ -838,11 +840,12 @@ fn call_ton_json_rpc(
 }
 
 fn fetch_live_ton_usd_quote(quote_endpoint: &str) -> Result<f64, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(12))
-        .build();
-    let resp = match agent.get(quote_endpoint).call() {
+    let agent = crate::telegram_ext::shared_http_agent();
+    let resp = match agent
+        .get(quote_endpoint)
+        .timeout(std::time::Duration::from_secs(12))
+        .call()
+    {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();

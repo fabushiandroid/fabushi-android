@@ -220,14 +220,14 @@ fn test_r1_feature_info_v270_and_desktop_v271_parity() {
     let dir = TempDirGuard::new("r1_info");
     let prod = dir.host();
     let info = ok(&prod, "feature.info", json!({}));
-    assert_eq!(info["runtimeVersion"], "2.7.0");
+    assert_eq!(info["runtimeVersion"], "2.8.0");
     assert_eq!(info["desktopParityVersion"], "2.7.1");
     assert_eq!(info["desktopParityCommit"], "f4dbe5462d");
     assert_eq!(info["engine"], "mahayana-gpui-telegram-mika");
 
     let test = dir.test_host();
     let t_info = ok(&test, "feature.info", json!({}));
-    assert_eq!(t_info["runtimeVersion"], "2.7.0-test");
+    assert_eq!(t_info["runtimeVersion"], "2.8.0-test");
     assert_eq!(t_info["desktopParityVersion"], "2.7.1");
     assert_eq!(t_info["desktopParityCommit"], "f4dbe5462d");
 }
@@ -525,7 +525,7 @@ fn test_r7_r11_r12_r13_r14_fapp_im_parity_billing_integrations_community_and_ext
         ("POST", "/api/v1/stories/st1/reply") => MockResp::json(200, json!({ "sent": true })),
         ("POST", "/api/v1/media/webpage-preview") => MockResp::json(200, json!({ "title": "Fabushi", "url": "https://example.com" })),
         ("POST", "/api/v1/chats/42/callback") => MockResp::json(200, json!({ "ok": true, "text": "Done!" })),
-        ("POST", "/api/v1/bots/inline-query") => MockResp::json(200, json!({ "results": [{ "id": "r1", "title": "Search Result" }] })),
+        ("GET", p) if p.starts_with("/api/v1/bots/inline-query?") => MockResp::json(200, json!({ "results": [{ "id": "r1", "title": "Search Result" }] })),
         // R12 billing + integrations + sessions
         ("POST", "/api/v1/billing/portal") => MockResp::json(200, json!({ "url": "https://billing.example/portal" })),
         ("GET", "/api/v1/inference/go/v1/usage") => MockResp::json(200, json!({ "usage": { "five_hour": { "used_ppm": 10000 } } })),

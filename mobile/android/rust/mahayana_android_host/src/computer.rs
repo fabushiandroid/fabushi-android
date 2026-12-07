@@ -145,6 +145,10 @@ pub fn lookup_action_risk(action_id: &str) -> ActionRiskTier {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_COMPUTER, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS computer_nodes (
             node_id TEXT PRIMARY KEY,

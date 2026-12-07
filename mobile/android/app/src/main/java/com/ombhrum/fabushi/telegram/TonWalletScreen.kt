@@ -6,22 +6,17 @@ import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -56,8 +51,8 @@ import androidx.compose.ui.unit.sp
 
 /**
  * Self-custody TON v4R2 Wallet screen backed by real Rust Ed25519 keys, real ISO/IEC 18004 QR
- * codes (`QrCodeCanvas`), fixed APPLE_DAY top-bar contrast, and zero fabricated USD rates,
- * demo addresses, or fake swap/stake/TonConnect previews.
+ * codes (`QrCodeCanvas`), unified `TelegramNavHeader`, borderless iOS Inset Grouped cards, and
+ * zero fabricated USD rates, demo addresses, or fake swap/stake/TonConnect previews.
  */
 @Composable
 fun TonWalletScreen(
@@ -91,58 +86,25 @@ fun TonWalletScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.groupedBackground)
+            .background(palette.insetGroupedCanvasBg)
             .testTag("telegram-ton-wallet-screen"),
     ) {
-        // Apple iOS Top Bar (fixed APPLE_DAY contrast: topBarContent + topBarActionColor)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.topBarBackground)
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onBack)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TelegramIcon(TelegramGlyph.CHEVRON_LEFT, tint = palette.topBarActionColor, size = 18.dp)
-                Spacer(Modifier.width(2.dp))
-                Text(
-                    text = if (strings.isEnglish) "Back" else "返回",
-                    color = palette.topBarActionColor,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = strings.settingsTonWallet,
-                    color = palette.topBarContent,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 17.sp,
-                )
-                Text(
-                    text = "v4R2 · TON",
-                    color = palette.secondaryText,
-                    fontSize = 11.sp,
-                )
-            }
-            TextButton(onClick = { showImportDialog = true }) {
-                Text(
-                    text = if (strings.isEnglish) "Import" else "导入助记词",
-                    color = palette.topBarActionColor,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-        TelegramHairlineDivider()
+        TelegramNavHeader(
+            title = strings.settingsTonWallet,
+            subtitle = "v4R2 · TON",
+            backLabel = if (strings.isEnglish) "Back" else "返回",
+            onBack = onBack,
+            trailingContent = {
+                TextButton(onClick = { showImportDialog = true }) {
+                    Text(
+                        text = if (strings.isEnglish) "Import" else "导入助记词",
+                        color = palette.topBarActionColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            },
+        )
 
         LazyColumn(
             modifier = Modifier
@@ -155,11 +117,9 @@ fun TonWalletScreen(
             if (billingState != null || onOpenBilling != null) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = palette.modalBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(16.dp)),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.insetCardBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             modifier = Modifier.padding(14.dp),
@@ -197,11 +157,9 @@ fun TonWalletScreen(
             if (!hasAddress) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = palette.modalBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(18.dp)),
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.insetCardBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
                             modifier = Modifier.padding(20.dp),
@@ -432,11 +390,9 @@ fun TonWalletScreen(
                 // Honest TonConnect Status Card (no pre-filled fake URI)
                 item {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.modalBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.5.dp, palette.borderColor, RoundedCornerShape(14.dp)),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.insetCardBg,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
@@ -489,7 +445,7 @@ fun TonWalletScreen(
                             walletState.pendingTonConnect?.let { pending ->
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = palette.cardBg,
+                                    color = palette.inputBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Column(
@@ -533,7 +489,8 @@ fun TonWalletScreen(
                                 val selected = activeSection == idx
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = if (selected) palette.modalBg else Color.Transparent,
+                                    color = if (selected) palette.insetCardBg else Color.Transparent,
+                                    shadowElevation = if (selected && !palette.isDark) 1.dp else 0.dp,
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(8.dp))
@@ -566,7 +523,7 @@ fun TonWalletScreen(
                             items(walletState.transactions, key = { it.id }) { tx ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = palette.modalBg,
+                                    color = palette.insetCardBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Row(
@@ -606,7 +563,7 @@ fun TonWalletScreen(
                             items(walletState.collectibles, key = { it.id }) { item ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = palette.modalBg,
+                                    color = palette.insetCardBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Row(
@@ -632,8 +589,8 @@ fun TonWalletScreen(
                                 )
                             } else {
                                 Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = palette.modalBg,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.insetCardBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Column(
@@ -684,7 +641,7 @@ fun TonWalletScreen(
         val tonUri = "ton://transfer/${walletState.addressFriendly}"
         AlertDialog(
             onDismissRequest = { showReceiveQrDialog = false },
-            containerColor = palette.modalBg,
+            containerColor = palette.insetCardBg,
             titleContentColor = palette.primaryText,
             textContentColor = palette.primaryText,
             title = { Text(if (strings.isEnglish) "Receive TON" else "TON 收款二维码") },
@@ -737,7 +694,7 @@ fun TonWalletScreen(
 
         AlertDialog(
             onDismissRequest = { showSendDialog = false },
-            containerColor = palette.modalBg,
+            containerColor = palette.insetCardBg,
             titleContentColor = palette.primaryText,
             textContentColor = palette.primaryText,
             title = { Text(if (strings.isEnglish) "Send TON" else "发送 TON") },
@@ -806,7 +763,7 @@ fun TonWalletScreen(
         var wordsDraft by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
-            containerColor = palette.modalBg,
+            containerColor = palette.insetCardBg,
             titleContentColor = palette.primaryText,
             textContentColor = palette.primaryText,
             title = { Text(if (strings.isEnglish) "Import 24-Word Mnemonic" else "导入 24 词助记词") },
@@ -847,7 +804,7 @@ fun TonWalletScreen(
     showUnavailableInfo?.let { msg ->
         AlertDialog(
             onDismissRequest = { showUnavailableInfo = null },
-            containerColor = palette.modalBg,
+            containerColor = palette.insetCardBg,
             titleContentColor = palette.primaryText,
             textContentColor = palette.secondaryText,
             title = { Text(if (strings.isEnglish) "Feature Unavailable" else "功能暂未开放") },
@@ -890,8 +847,8 @@ private fun WalletActionButton(
 private fun HonestWalletEmptyCard(message: String) {
     val palette = LocalTelegramPalette.current
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = palette.modalBg,
+        shape = RoundedCornerShape(12.dp),
+        color = palette.insetCardBg,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Box(

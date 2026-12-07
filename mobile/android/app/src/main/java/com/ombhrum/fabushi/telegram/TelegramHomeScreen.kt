@@ -1,6 +1,16 @@
 package com.ombhrum.fabushi.telegram
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +25,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +37,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,8 +44,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -44,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,22 +68,35 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ombhrum.fabushi.ConversationKind
 import kotlin.math.roundToInt
 
+private val HOME_BUSY_BOT_STATES = setOf(
+    "thinking", "writing", "running", "tool", "tool_running", "running_tool",
+    "streaming", "routine_running", "searching", "browsing", "coding",
+    "generating", "working", "executing", "planning", "compacting",
+)
+
 /**
- * Apple iOS Messages + Desktop v2.2.6 Attention-First Home Screen (`F13`, `F05`, `F11`, `R16`):
- * - Material 3 `PullToRefreshBox` wired to `refreshAllFromHost()`
- * - Strict Attention-First section order: `Pinned` -> `Waiting for you` (amber) -> `Unread` (lilac) -> `Regular` -> `Archived` (bottom)
- * - Flower & Fruit angora plush avatars with cutout rings & inline `Working3BallsSidebarBadge`
- * - Inline search highlight & media-type pills + Account Plush Switcher sheet
+ * Authentic Telegram iOS Home Screen (`v2.8.0` Spec R10):
+ * - Calm 3-row frosted header: 48dp centered nav bar (`Edit` | `Chats`/live sync | `Compose`),
+ *   36dp rounded iOS search pill, and horizontal underline folder tabs (extra filters tucked cleanly)
+ * - Unified chronological chat list: crisp pinned rows at top (`pinnedRowBg` + angled pin icon)
+ *   followed by regular chats in recency order and collapsible Archived at bottom
+ * - 74dp Telegram iOS rows: 56dp avatar, outgoing `✓/✓✓` before tabular timestamp, muted glyph
+ *   beside title, single right-aligned unread pill, 78dp text-aligned hairline divider, and smooth
+ *   Telegram iOS swipe-to-reveal action buttons (Left: Mute/Delete/Archive; Right: Read/Pin)
+ * - Calm skeleton loading state while initial sync hydrates (`isRefreshingChats && chats.isEmpty()`)
  */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -106,16 +129,16 @@ fun TelegramHomeScreen(
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
-    val density = LocalDensity.current
     val reducedMotion = state.themeSettings.chatDetails.reducedMotion
 
     var editMode by remember { mutableStateOf(false) }
     var showComposeSheet by remember { mutableStateOf(false) }
+    var showFiltersSheet by remember { mutableStateOf(false) }
     var showAccountSwitcher by remember { mutableStateOf(false) }
     var showAddContactDialog by remember { mutableStateOf(false) }
     var addContactInput by remember { mutableStateOf("") }
-    var pinnedContextChatId by remember { mutableStateOf<String?>(null) }
     var attentionFilter by remember { mutableStateOf("all") } // "all" | "waiting" | "running"
+    var openSwipeChatId by remember { mutableStateOf<String?>(null) }
 
     val selectedTab = remember(state.folderTabs, state.selectedFolderId) {
         state.folderTabs.firstOrNull { it.id == state.selectedFolderId } ?: state.folderTabs.firstOrNull()
@@ -128,30 +151,16 @@ fun TelegramHomeScreen(
             val st = ch.botExecutionState.trim().lowercase()
             when (attentionFilter) {
                 "waiting" -> st in setOf("awaiting_approval", "blocked", "needs_action")
-                "running" -> st.isNotEmpty() && st != "idle"
+                "running" -> st in HOME_BUSY_BOT_STATES
                 else -> true
             }
         }
     }
     val archivedChats = remember(state.chats) { state.chats.filter { it.isArchived } }
-    val pinnedLayout = remember(nonArchivedChats) { partitionPinnedChatsGrid(nonArchivedChats) }
-    val waitingForYouChats = remember(nonArchivedChats) {
-        nonArchivedChats.filter { ch ->
-            !ch.isPinned && ch.botExecutionState.trim().lowercase() in setOf("awaiting_approval", "blocked", "needs_action")
-        }
-    }
-    val unreadChats = remember(nonArchivedChats, waitingForYouChats) {
-        val waitIds = waitingForYouChats.map { it.id }.toSet()
-        nonArchivedChats.filter { ch ->
-            !ch.isPinned && ch.id !in waitIds && (ch.unreadCount > 0 || ch.markedUnread)
-        }
-    }
-    val unpinnedChats = remember(nonArchivedChats, waitingForYouChats, unreadChats) {
-        val excluded = (waitingForYouChats.map { it.id } + unreadChats.map { it.id }).toSet()
-        nonArchivedChats.filter { !it.isPinned && it.id !in excluded }
-    }
+    val pinnedChats = remember(nonArchivedChats) { nonArchivedChats.filter { it.isPinned } }
+    val regularChats = remember(nonArchivedChats) { nonArchivedChats.filterNot { it.isPinned } }
 
-    // Search results merging local chats + real serverSearchResults + local cached messages filtered by GlobalSearchFilter
+    // Search results merging local chats + server search results + cached messages
     val searchQuery = state.globalSearchQuery.trim()
     val matchedChats = remember(state.chats, searchQuery, state.globalSearchFilter) {
         if (searchQuery.isBlank() || state.globalSearchFilter != GlobalSearchFilter.CHATS) emptyList()
@@ -178,6 +187,27 @@ fun TelegramHomeScreen(
 
     val isSelecting = editMode || state.selectedChatIds.isNotEmpty()
     val hasActiveBackdrop = state.themeSettings.hasActiveBackdrop
+    val hasBots = remember(state.chats) { state.chats.any { it.isBot && !it.isArchived } }
+    val hasExtraFilters = hasBots || state.savedTags.isNotEmpty() || onOpenFappCatalog != null
+    val hasActiveFilterPill = attentionFilter != "all" || !state.activeSavedTagFilter.isNullOrBlank()
+
+    // Live Telegram iOS nav title status (Updating… / Connecting… / Offline)
+    val navSyncStatus = remember(
+        state.syncBannerText,
+        state.isRefreshingChats,
+        state.offlineLocalMode,
+        state.serverWsConnected,
+        state.isAuthenticated,
+        strings.isEnglish,
+    ) {
+        when {
+            !state.syncBannerText.isNullOrBlank() -> state.syncBannerText
+            state.isRefreshingChats -> if (strings.isEnglish) "Updating…" else "同步中…"
+            state.offlineLocalMode -> if (strings.isEnglish) "Offline Mode" else "离线模式"
+            state.isAuthenticated && !state.serverWsConnected -> if (strings.isEnglish) "Connecting…" else "连接中…"
+            else -> null
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -190,43 +220,48 @@ fun TelegramHomeScreen(
                 scene = state.themeSettings.backdropScene,
                 isDark = palette.isDark,
                 strength = state.themeSettings.boundedBackdropStrength,
-                animated = state.themeSettings.animationsEnabled && !state.themeSettings.chatDetails.reducedMotion,
+                animated = state.themeSettings.animationsEnabled && !reducedMotion,
             )
         }
+
         Column(modifier = Modifier.fillMaxSize()) {
-            // Apple iOS + OpenBot Top Navigation Bar (Drawer + Edit | Lock? + Compose)
+            // =================================================================
+            // Calm 3-Row Telegram iOS Translucent Header
+            // =================================================================
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(if (hasActiveBackdrop) Color.Transparent else palette.topBarBackground)
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .background(if (hasActiveBackdrop) Color.Transparent else palette.frostedBarBg)
+                    .statusBarsPadding(),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                // Row 1: 48dp Centered Telegram iOS Navigation Bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(horizontal = 10.dp),
                 ) {
+                    // Left: Compact Workspace Drawer + Borderless Edit
                     Row(
+                        modifier = Modifier.align(Alignment.CenterStart),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .background(palette.inputBg.copy(alpha = 0.85f))
                                 .clickable(onClick = onOpenWorkspaceDrawer)
                                 .testTag("home-workspace-drawer-button"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TelegramIcon(TelegramGlyph.HAMBURGER, tint = palette.primaryText, size = 16.dp)
+                            TelegramIcon(TelegramGlyph.HAMBURGER, tint = palette.topBarActionColor, size = 19.dp)
                         }
                         Text(
                             text = if (isSelecting) strings.done else strings.edit,
                             color = palette.topBarActionColor,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.Normal,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
@@ -234,46 +269,80 @@ fun TelegramHomeScreen(
                                         editMode = false
                                         onClearSelection()
                                     } else {
+                                        openSwipeChatId = null
                                         editMode = true
                                     }
                                 }
-                                .padding(horizontal = 4.dp, vertical = 4.dp)
-                                .testTag("home-edit-button"),
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
                         )
                     }
 
+                    // Center: Bold "Chats" / "信息" or Animated Live Sync Status
                     Row(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 96.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (state.accounts.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .clickable { showAccountSwitcher = true }
-                                    .testTag("home-account-switcher-button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                FlowerFruitPlushAvatar(
-                                    seed = state.activeAccount?.id ?: "default-acct",
-                                    size = 28.dp,
-                                    ringKind = SidebarPlushRingKind.DEFAULT,
-                                    isDark = palette.isDark,
-                                    reducedMotion = reducedMotion,
-                                )
-                            }
+                        if (navSyncStatus != null && (state.isRefreshingChats || (state.isAuthenticated && !state.serverWsConnected))) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                color = palette.topBarActionColor,
+                                strokeWidth = 1.8.dp,
+                            )
                         }
+                        Text(
+                            text = navSyncStatus ?: if (strings.isEnglish) "Chats" else strings.tabMessages,
+                            style = TelegramTypography.navTitle,
+                            color = palette.topBarContent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    // Right: Optional Lock + Compact Filter/Apps + Compose
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         if (state.passcodeConfigured) {
                             Box(
                                 modifier = Modifier
-                                    .size(32.dp)
+                                    .size(34.dp)
                                     .clip(CircleShape)
-                                    .clickable(onClick = onLockAppNow)
-                                    .testTag("telegram-passcode-lock-button"),
+                                    .clickable(onClick = onLockAppNow),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                TelegramIcon(TelegramGlyph.LOCK_CLOSED, tint = palette.topBarActionColor, size = 18.dp)
+                                TelegramIcon(TelegramGlyph.LOCK_OPEN, tint = palette.topBarActionColor, size = 18.dp)
+                            }
+                        }
+                        if (hasExtraFilters) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showFiltersSheet = true }
+                                    .testTag("home-filters-button"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TelegramIcon(
+                                    glyph = TelegramGlyph.MINI_APP_GRID,
+                                    tint = if (hasActiveFilterPill) palette.primaryAccent else palette.topBarActionColor,
+                                    size = 18.dp,
+                                    filled = hasActiveFilterPill,
+                                )
+                                if (hasActiveFilterPill) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = (-5).dp, y = 5.dp)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.primaryAccent),
+                                    )
+                                }
                             }
                         }
                         Box(
@@ -284,267 +353,155 @@ fun TelegramHomeScreen(
                                 .testTag("home-compose-button"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TelegramIcon(TelegramGlyph.COMPOSE_SQUARE_PEN, tint = palette.topBarActionColor, size = 21.dp)
+                            TelegramIcon(TelegramGlyph.COMPOSE_SQUARE_PEN, tint = palette.topBarActionColor, size = 20.dp)
                         }
                     }
                 }
 
-                Spacer(Modifier.height(4.dp))
-
-                // Large iOS Title + subtle real sync status pill
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = strings.tabMessages,
-                        color = palette.topBarContent,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (state.syncStatusLabel == "同步中…" || !state.serverWsConnected && state.isAuthenticated) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.inputBg,
-                            modifier = Modifier.clickable(onClick = onRefreshChats),
-                        ) {
-                            Text(
-                                text = state.syncStatusLabel.ifBlank { if (strings.isEnglish) "Syncing" else "连接中" },
-                                color = palette.secondaryText,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Single Inline Rounded Pill Search Bar (10dp radius, contrast-safe cursor!)
+                // Row 2: Compact 36dp Telegram iOS Search Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.inputBg)
-                        .padding(horizontal = 10.dp)
-                        .testTag("apple-inline-search-pill"),
+                        .padding(horizontal = 14.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TelegramIcon(TelegramGlyph.SEARCH, tint = palette.secondaryText, size = 16.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (state.globalSearchQuery.isEmpty()) {
-                            Text(
-                                text = strings.searchPlaceholder,
-                                color = palette.secondaryText,
-                                fontSize = 15.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.inputBg)
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            TelegramIcon(TelegramGlyph.SEARCH, tint = palette.hintText, size = 15.dp)
+                            Spacer(Modifier.width(7.dp))
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (state.globalSearchQuery.isEmpty()) {
+                                    Text(
+                                        text = strings.searchPlaceholder,
+                                        color = palette.hintText,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = state.globalSearchQuery,
+                                    onValueChange = { q ->
+                                        onGlobalSearchChange(q.isNotBlank() || state.globalSearchActive, q, state.globalSearchFilter)
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(color = palette.primaryText, fontSize = 15.sp),
+                                    cursorBrush = SolidColor(palette.searchCursorColor),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (state.globalSearchQuery.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.hintText.copy(alpha = 0.25f))
+                                        .clickable { onGlobalSearchChange(true, "", state.globalSearchFilter) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TelegramIcon(TelegramGlyph.CLOSE, tint = palette.primaryText, size = 11.dp)
+                                }
+                            }
                         }
-                        BasicTextField(
-                            value = state.globalSearchQuery,
-                            onValueChange = { q ->
-                                onGlobalSearchChange(q.isNotEmpty(), q, state.globalSearchFilter)
-                            },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                color = palette.primaryText,
-                                fontSize = 15.sp,
-                            ),
-                            cursorBrush = SolidColor(palette.searchCursorColor),
+                    }
+                    AnimatedVisibility(visible = state.globalSearchActive || state.globalSearchQuery.isNotEmpty()) {
+                        Text(
+                            text = strings.cancel,
+                            color = palette.topBarActionColor,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Normal,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("telegram-global-search-input"),
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onGlobalSearchChange(false, "", GlobalSearchFilter.CHATS) }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
                         )
                     }
-                    if (state.globalSearchQuery.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(palette.hintText.copy(alpha = 0.35f))
-                                .clickable { onGlobalSearchChange(false, "", GlobalSearchFilter.CHATS) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            TelegramIcon(TelegramGlyph.CLOSE, tint = palette.primaryText, size = 12.dp)
-                        }
-                    }
                 }
 
-                // Folder Filter Pills (only when not searching and >1 tabs exist)
-                if (!state.globalSearchActive && state.folderTabs.size > 1) {
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(state.folderTabs, key = { index, tab -> "folder_${index}_${tab.id}" }) { _, tab ->
-                            val selected = tab.id == state.selectedFolderId
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (selected) palette.selectedPillBackground else palette.inputBg,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable { onSelectFolder(tab.id) },
-                            ) {
-                                Text(
-                                    text = tab.title,
-                                    color = if (selected) palette.selectedPillContent else palette.primaryText,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    // R11: Saved Messages Tag Filter Bar & R7 `.fapp` Catalog quick chip
-                    if (state.savedTags.isNotEmpty() || onOpenFappCatalog != null) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .testTag("saved-tags-filter-bar"),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (onOpenFappCatalog != null) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = palette.primaryAccent.copy(alpha = 0.14f),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable(onClick = onOpenFappCatalog)
-                                        .testTag("home-fapp-catalog-chip"),
-                                ) {
-                                    Text(
-                                        text = if (strings.isEnglish) ".fapp Apps" else ".fapp 小程序",
-                                        color = palette.primaryAccent,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
-                            if (state.savedTags.isNotEmpty()) {
-                                val allSelected = state.activeSavedTagFilter.isNullOrBlank()
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = if (allSelected) palette.selectedPillBackground else palette.inputBg,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable { onSelectSavedTagFilter(null) },
-                                ) {
-                                    Text(
-                                        text = if (strings.isEnglish) "All Tags" else "全部标签",
-                                        color = if (allSelected) palette.selectedPillContent else palette.primaryText,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                    )
-                                }
-                                state.savedTags.forEach { tagItem ->
-                                    val active = state.activeSavedTagFilter == tagItem.tag
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (active) palette.primaryAccent else palette.inputBg,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .combinedClickable(
-                                                onClick = {
-                                                    onSelectSavedTagFilter(if (active) null else tagItem.tag)
-                                                },
-                                                onLongClick = { onDeleteSavedTag(tagItem.tag) },
-                                            )
-                                            .testTag("saved-tag-chip-${tagItem.tag}"),
-                                    ) {
-                                        Text(
-                                            text = buildString {
-                                                append("#")
-                                                append(tagItem.title.ifBlank { tagItem.tag })
-                                                if (tagItem.count > 0) append(" (${tagItem.count})")
-                                            },
-                                            color = if (active) Color.White else palette.primaryText,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Quick Status Filter Pills (OpenBot attention-first home filtering)
-                    if (state.chats.any { it.isBot }) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            listOf(
-                                "all" to (if (strings.isEnglish) "All Status" else "全部状态"),
-                                "waiting" to (if (strings.isEnglish) "Waiting for you" else "等你处理"),
-                                "running" to (if (strings.isEnglish) "Active" else "执行中"),
-                            ).forEach { (key, label) ->
-                                val active = attentionFilter == key
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = when {
-                                        active && key == "waiting" -> palette.warningSoftBg
-                                        active -> palette.selectedPillBackground
-                                        else -> palette.inputBg
-                                    },
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable { attentionFilter = key },
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = when {
-                                            active && key == "waiting" -> palette.warningTextColor
-                                            active -> palette.selectedPillContent
-                                            else -> palette.secondaryText
-                                        },
-                                        fontSize = 11.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Search Filter Pills when searching (fixed APPLE_DAY contrast!)
+                // Row 3: Authentic Telegram iOS Horizontal Underline Folder Tabs (or Search Filter Tabs)
                 if (state.globalSearchActive) {
-                    Spacer(Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         items(GlobalSearchFilter.entries) { filter ->
                             val selected = filter == state.globalSearchFilter
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (selected) palette.selectedPillBackground else palette.inputBg,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable { onGlobalSearchChange(true, state.globalSearchQuery, filter) },
-                            ) {
-                                Text(
-                                    text = if (strings.isEnglish) filter.labelEn else filter.label,
-                                    color = if (selected) palette.selectedPillContent else palette.primaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                )
+                            TelegramUnderlineTab(
+                                label = if (strings.isEnglish) filter.labelEn else filter.label,
+                                badgeCount = 0,
+                                selected = selected,
+                                onClick = { onGlobalSearchChange(true, state.globalSearchQuery, filter) },
+                            )
+                        }
+                    }
+                } else if (state.folderTabs.size > 1) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        items(state.folderTabs, key = { it.id }) { folder ->
+                            val selected = folder.id == state.selectedFolderId
+                            val unreadInFolder = remember(state.chats, folder) {
+                                state.chats.count { ch ->
+                                    !ch.isArchived &&
+                                        TelegramFolderFilter.matches(folder, ch) &&
+                                        (ch.unreadCount > 0 || ch.markedUnread)
+                                }
                             }
+                            TelegramUnderlineTab(
+                                label = localizeFolderTabTitle(folder, strings.isEnglish),
+                                badgeCount = if (folder.id == "all") 0 else unreadInFolder,
+                                selected = selected,
+                                onClick = { onSelectFolder(folder.id) },
+                            )
+                        }
+                    }
+                }
+
+                // Single unobtrusive active-filter pill ONLY when user explicitly enabled a filter
+                if (hasActiveFilterPill && !state.globalSearchActive) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (attentionFilter != "all") {
+                            ActiveFilterChip(
+                                label = if (attentionFilter == "waiting") {
+                                    if (strings.isEnglish) "Waiting for you" else "等你处理"
+                                } else {
+                                    if (strings.isEnglish) "Active Bots" else "执行中"
+                                },
+                                onClear = { attentionFilter = "all" },
+                            )
+                        }
+                        if (!state.activeSavedTagFilter.isNullOrBlank()) {
+                            ActiveFilterChip(
+                                label = "#${state.activeSavedTagFilter}",
+                                onClear = { onSelectSavedTagFilter(null) },
+                            )
                         }
                     }
                 }
             }
 
-            // Bulk Selection Action Bar (operates on ALL selectedChatIds; scrollable & compact for 360dp screens)
+            // Bulk Selection Action Bar (clean frosted Telegram iOS edit toolbar)
             if (state.selectedChatIds.isNotEmpty()) {
                 val selectedChats = state.selectedChatIds.mapNotNull { id ->
                     state.chats.firstOrNull { it.id == id }
@@ -561,13 +518,13 @@ fun TelegramHomeScreen(
                 val compactButtonMod = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 36.dp)
 
                 Surface(
-                    color = palette.cardBg,
+                    color = palette.frostedBarBg,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -637,10 +594,10 @@ fun TelegramHomeScreen(
             }
 
             if (!hasActiveBackdrop) {
-                TelegramHairlineDivider()
+                TelegramHairlineDivider(color = palette.frostedBarDivider)
             }
 
-            // OpenBot 28dp top-rounded Home Backdrop Card when an ambient backdrop is active
+            // Main Content Surface
             Surface(
                 modifier = Modifier
                     .weight(1f)
@@ -648,43 +605,43 @@ fun TelegramHomeScreen(
                 shape = if (hasActiveBackdrop) RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) else RoundedCornerShape(0.dp),
                 color = if (hasActiveBackdrop) palette.sheetBg.copy(alpha = 0.94f) else palette.appBackground,
             ) {
-                // Main Content: Global Search Results OR Pull-to-Refresh Attention-First Conversation List
                 if (state.globalSearchActive && searchQuery.isNotBlank()) {
+                    // Global Search Results
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 8.dp),
+                        contentPadding = PaddingValues(vertical = 6.dp),
                     ) {
                         if (matchedChats.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = if (strings.isEnglish) "Conversations (${matchedChats.size})" else "匹配的对话 (${matchedChats.size})",
+                                    text = if (strings.isEnglish) "CHATS (${matchedChats.size})" else "匹配的对话 (${matchedChats.size})",
+                                    style = TelegramTypography.sectionHeader,
                                     color = palette.secondaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                                 )
                             }
                             items(matchedChats, key = { "search-chat-${it.id}" }) { chat ->
-                                AppleChatListRow(
+                                TelegramChatListRow(
                                     chat = chat,
+                                    lastMessage = state.messagesByChat[chat.id]?.lastOrNull(),
                                     isEditMode = false,
                                     isSelected = false,
+                                    isPinnedStyle = false,
                                     searchHighlight = searchQuery,
                                     reducedMotion = reducedMotion,
                                     onClick = { onOpenChat(chat.id) },
                                     onLongClick = {},
                                 )
-                                TelegramHairlineDivider(Modifier.padding(start = 80.dp))
+                                TelegramHairlineDivider(Modifier.padding(start = 78.dp))
                             }
                         }
 
                         if (matchedMessages.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = if (strings.isEnglish) "Messages (${matchedMessages.size})" else "服务端与本地消息 (${matchedMessages.size})",
+                                    text = if (strings.isEnglish) "MESSAGES (${matchedMessages.size})" else "消息 (${matchedMessages.size})",
+                                    style = TelegramTypography.sectionHeader,
                                     color = palette.secondaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                                 )
                             }
@@ -708,9 +665,8 @@ fun TelegramHomeScreen(
                                         ) {
                                             Text(
                                                 text = chatTitle,
+                                                style = TelegramTypography.rowTitle,
                                                 color = palette.primaryText,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 14.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f),
@@ -730,12 +686,16 @@ fun TelegramHomeScreen(
                                                     )
                                                 }
                                             }
-                                            Text(msg.time, color = palette.secondaryText, fontSize = 12.sp)
+                                            Text(
+                                                text = msg.time,
+                                                style = TelegramTypography.metaTimestamp,
+                                                color = palette.secondaryText,
+                                            )
                                         }
                                         Text(
                                             text = highlightedMsgText,
+                                            style = TelegramTypography.rowPreview,
                                             color = palette.secondaryText,
-                                            fontSize = 13.sp,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -754,14 +714,13 @@ fun TelegramHomeScreen(
                                 ) {
                                     Text(
                                         text = if (strings.isEnglish) "No results for \"$searchQuery\"" else "未找到与“$searchQuery”匹配的对话或消息",
+                                        style = TelegramTypography.rowTitle,
                                         color = palette.primaryText,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 14.sp,
                                     )
                                     Text(
                                         text = if (strings.isEnglish) "Try switching the filter tab above or searching a shorter keyword." else "可尝试切换上方筛选标签或缩短关键词",
+                                        style = TelegramTypography.rowPreview,
                                         color = palette.secondaryText,
-                                        fontSize = 12.sp,
                                         textAlign = TextAlign.Center,
                                     )
                                 }
@@ -769,6 +728,7 @@ fun TelegramHomeScreen(
                         }
                     }
                 } else {
+                    // Unified Chronological Telegram iOS Conversation List
                     PullToRefreshBox(
                         isRefreshing = state.isRefreshingChats,
                         onRefresh = onRefreshChats,
@@ -779,11 +739,11 @@ fun TelegramHomeScreen(
                                 .fillMaxSize()
                                 .testTag("telegram-chat-list"),
                         ) {
-                            // 0. Server-Backed Stories Strip (strictly hidden when state.stories is empty — zero fake stories!)
+                            // 0. Server-Backed Stories Strip (only when stories exist — zero fake stories)
                             if (state.stories.isNotEmpty()) {
                                 item(key = "home-stories-strip") {
                                     LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -801,7 +761,7 @@ fun TelegramHomeScreen(
                                             ) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .size(54.dp)
+                                                        .size(56.dp)
                                                         .clip(CircleShape)
                                                         .border(
                                                             width = 2.dp,
@@ -813,7 +773,7 @@ fun TelegramHomeScreen(
                                                 ) {
                                                     FlowerFruitPlushAvatar(
                                                         seed = story.avatarSeed.ifBlank { story.authorId },
-                                                        size = 46.dp,
+                                                        size = 48.dp,
                                                         isDark = palette.isDark,
                                                         reducedMotion = reducedMotion,
                                                     )
@@ -832,227 +792,51 @@ fun TelegramHomeScreen(
                                 }
                             }
 
-                            // 1. Pinned Chats Grid (`partitionPinnedChatsGrid`)
-                            if (pinnedLayout.rows.isNotEmpty()) {
-                                item(key = "apple-pinned-grid") {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                                            .testTag("apple-pinned-chats-grid"),
-                                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                                    ) {
-                                        pinnedLayout.rows.forEach { rowChats ->
-                                            if (pinnedLayout.centeredSingleRow) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
-                                                ) {
-                                                    rowChats.forEach { chat ->
-                                                        PinnedAvatarCell(
-                                                            chat = chat,
-                                                            avatarSize = 82.dp,
-                                                            reducedMotion = reducedMotion,
-                                                            menuExpanded = pinnedContextChatId == chat.id,
-                                                            onDismissMenu = { pinnedContextChatId = null },
-                                                            onClick = {
-                                                                if (isSelecting) onToggleSelectChat(chat.id)
-                                                                else onOpenChat(chat.id)
-                                                            },
-                                                            onLongClick = { pinnedContextChatId = chat.id },
-                                                            onUnpin = {
-                                                                pinnedContextChatId = null
-                                                                onTogglePinChat(chat.id)
-                                                            },
-                                                            onMute = {
-                                                                pinnedContextChatId = null
-                                                                onToggleMuteChat(chat.id)
-                                                            },
-                                                            onArchive = {
-                                                                pinnedContextChatId = null
-                                                                onToggleArchiveChat(chat.id)
-                                                            },
-                                                            onDelete = {
-                                                                pinnedContextChatId = null
-                                                                onDeleteChat(chat.id)
-                                                            },
-                                                        )
-                                                    }
-                                                }
-                                            } else {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                ) {
-                                                    rowChats.forEach { chat ->
-                                                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                                                            PinnedAvatarCell(
-                                                                chat = chat,
-                                                                avatarSize = 72.dp,
-                                                                reducedMotion = reducedMotion,
-                                                                menuExpanded = pinnedContextChatId == chat.id,
-                                                                onDismissMenu = { pinnedContextChatId = null },
-                                                                onClick = {
-                                                                    if (isSelecting) onToggleSelectChat(chat.id)
-                                                                    else onOpenChat(chat.id)
-                                                                },
-                                                                onLongClick = { pinnedContextChatId = chat.id },
-                                                                onUnpin = {
-                                                                    pinnedContextChatId = null
-                                                                    onTogglePinChat(chat.id)
-                                                                },
-                                                                onMute = {
-                                                                    pinnedContextChatId = null
-                                                                    onToggleMuteChat(chat.id)
-                                                                },
-                                                                onArchive = {
-                                                                    pinnedContextChatId = null
-                                                                    onToggleArchiveChat(chat.id)
-                                                                },
-                                                                onDelete = {
-                                                                    pinnedContextChatId = null
-                                                                    onDeleteChat(chat.id)
-                                                                },
-                                                            )
-                                                        }
-                                                    }
-                                                    repeat(3 - rowChats.size) {
-                                                        Spacer(Modifier.weight(1f))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    TelegramHairlineDivider()
-                                }
-                            }
-
-                            // 2. Attention-First "Waiting for you" Amber Group
-                            if (waitingForYouChats.isNotEmpty()) {
-                                item(key = "openbot-waiting-header") {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(palette.warningSoftBg)
-                                            .padding(horizontal = 16.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(palette.warningColor),
-                                        )
-                                        Text(
-                                            text = if (strings.isEnglish) {
-                                                "Waiting for you (${waitingForYouChats.size})"
-                                            } else {
-                                                "等你处理 (${waitingForYouChats.size})"
-                                            },
-                                            color = palette.warningTextColor,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
+                            // 1. Calm Shimmer Loading Skeleton while initial sync hydrates
+                            if (state.isRefreshingChats && nonArchivedChats.isEmpty() && archivedChats.isEmpty()) {
+                                items(7, key = { "skeleton-row-$it" }) { idx ->
+                                    TelegramChatRowSkeleton(reducedMotion = reducedMotion)
+                                    if (idx < 6) {
+                                        TelegramHairlineDivider(Modifier.padding(start = 78.dp))
                                     }
                                 }
-                                items(waitingForYouChats, key = { "wait-${it.id}" }) { chat ->
-                                    SwipeableAppleChatRow(
-                                        chat = chat,
-                                        densityPxThreshold = with(density) { 64.dp.toPx() },
-                                        isEditMode = isSelecting,
-                                        isSelected = chat.id in state.selectedChatIds,
-                                        reducedMotion = reducedMotion,
-                                        onClick = {
-                                            if (isSelecting) onToggleSelectChat(chat.id) else onOpenChat(chat.id)
-                                        },
-                                        onLongClick = { onToggleSelectChat(chat.id) },
-                                        onPin = { onTogglePinChat(chat.id) },
-                                        onArchive = { onToggleArchiveChat(chat.id) },
-                                    )
-                                    TelegramHairlineDivider(Modifier.padding(start = 80.dp))
-                                }
-                            }
-
-                            // 3. Attention-First "Unread" Lilac Group
-                            if (unreadChats.isNotEmpty()) {
-                                item(key = "openbot-unread-header") {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(palette.sleepVioletColor.copy(alpha = 0.14f))
-                                            .padding(horizontal = 16.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(palette.sleepVioletColor),
-                                        )
-                                        Text(
-                                            text = if (strings.isEnglish) {
-                                                "Unread (${unreadChats.size})"
-                                            } else {
-                                                "未读消息 (${unreadChats.size})"
-                                            },
-                                            color = palette.sleepVioletColor,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                    }
-                                }
-                                items(unreadChats, key = { "unread-${it.id}" }) { chat ->
-                                    SwipeableAppleChatRow(
-                                        chat = chat,
-                                        densityPxThreshold = with(density) { 64.dp.toPx() },
-                                        isEditMode = isSelecting,
-                                        isSelected = chat.id in state.selectedChatIds,
-                                        reducedMotion = reducedMotion,
-                                        onClick = {
-                                            if (isSelecting) onToggleSelectChat(chat.id) else onOpenChat(chat.id)
-                                        },
-                                        onLongClick = { onToggleSelectChat(chat.id) },
-                                        onPin = { onTogglePinChat(chat.id) },
-                                        onArchive = { onToggleArchiveChat(chat.id) },
-                                    )
-                                    TelegramHairlineDivider(Modifier.padding(start = 80.dp))
-                                }
-                            }
-
-                            // 4. Regular Conversations List (or Empty State)
-                            if (nonArchivedChats.isEmpty() && archivedChats.isEmpty()) {
+                            } else if (nonArchivedChats.isEmpty() && archivedChats.isEmpty()) {
+                                // 2. Empty Chats State (only shown once sync is settled!)
                                 item(key = "empty-chats") {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 32.dp, vertical = 64.dp)
+                                            .padding(horizontal = 32.dp, vertical = 72.dp)
                                             .testTag("telegram-empty-chats-state"),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(64.dp)
+                                                .size(68.dp)
                                                 .clip(CircleShape)
-                                                .background(palette.inputBg),
+                                                .background(palette.primaryAccent.copy(alpha = 0.12f)),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            TelegramIcon(TelegramGlyph.CHAT_BUBBLE, tint = palette.primaryAccent, size = 30.dp)
+                                            TelegramIcon(
+                                                glyph = TelegramGlyph.CHAT_BUBBLE,
+                                                tint = palette.primaryAccent,
+                                                size = 32.dp,
+                                                filled = true,
+                                            )
                                         }
                                         Text(
                                             text = strings.noChatsTitle,
+                                            style = TelegramTypography.navTitle,
                                             color = palette.primaryText,
-                                            fontSize = 18.sp,
-                                            fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
                                             text = strings.noChatsSubtitle,
+                                            style = TelegramTypography.rowPreview,
                                             color = palette.secondaryText,
-                                            fontSize = 13.sp,
                                             textAlign = TextAlign.Center,
                                         )
+                                        Spacer(Modifier.height(4.dp))
                                         Button(
                                             onClick = { showComposeSheet = true },
                                             colors = ButtonDefaults.buttonColors(
@@ -1061,80 +845,189 @@ fun TelegramHomeScreen(
                                             ),
                                             shape = RoundedCornerShape(12.dp),
                                         ) {
-                                            Text(strings.composeTitle)
+                                            Text(strings.composeTitle, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
                                 }
                             } else {
-                                items(unpinnedChats, key = { it.id }) { chat ->
-                                    SwipeableAppleChatRow(
+                                // 3. Pinned Chat Rows (crisp Telegram iOS pinned rows at top with subtle tint)
+                                if (pinnedChats.isNotEmpty()) {
+                                    items(pinnedChats, key = { "pin-${it.id}" }) { chat ->
+                                        val isLastPinned = chat.id == pinnedChats.last().id
+                                        SwipeableTelegramChatRow(
+                                            chat = chat,
+                                            lastMessage = state.messagesByChat[chat.id]?.lastOrNull(),
+                                            isEditMode = isSelecting,
+                                            isSelected = chat.id in state.selectedChatIds,
+                                            isPinnedStyle = true,
+                                            isSwipeOpen = openSwipeChatId == chat.id,
+                                            reducedMotion = reducedMotion,
+                                            onDragStarted = {
+                                                if (openSwipeChatId != null && openSwipeChatId != chat.id) {
+                                                    openSwipeChatId = null
+                                                }
+                                            },
+                                            onSwipeStateChange = { open ->
+                                                openSwipeChatId = if (open) chat.id else if (openSwipeChatId == chat.id) null else openSwipeChatId
+                                            },
+                                            onClick = {
+                                                if (openSwipeChatId != null) {
+                                                    openSwipeChatId = null
+                                                } else if (isSelecting) {
+                                                    onToggleSelectChat(chat.id)
+                                                } else {
+                                                    onOpenChat(chat.id)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                openSwipeChatId = null
+                                                onToggleSelectChat(chat.id)
+                                            },
+                                            onToggleRead = { onToggleUnreadChat(chat.id) },
+                                            onTogglePin = { onTogglePinChat(chat.id) },
+                                            onToggleMute = { onToggleMuteChat(chat.id) },
+                                            onToggleArchive = { onToggleArchiveChat(chat.id) },
+                                            onDelete = { onDeleteChat(chat.id) },
+                                        )
+                                        TelegramHairlineDivider(
+                                            modifier = if (isLastPinned && regularChats.isNotEmpty()) Modifier else Modifier.padding(start = 78.dp),
+                                        )
+                                    }
+                                }
+
+                                // 4. Regular Chronological Chat Rows
+                                items(regularChats, key = { it.id }) { chat ->
+                                    SwipeableTelegramChatRow(
                                         chat = chat,
-                                        densityPxThreshold = with(density) { 64.dp.toPx() },
+                                        lastMessage = state.messagesByChat[chat.id]?.lastOrNull(),
                                         isEditMode = isSelecting,
                                         isSelected = chat.id in state.selectedChatIds,
+                                        isPinnedStyle = false,
+                                        isSwipeOpen = openSwipeChatId == chat.id,
                                         reducedMotion = reducedMotion,
-                                        onClick = {
-                                            if (isSelecting) onToggleSelectChat(chat.id) else onOpenChat(chat.id)
+                                        onDragStarted = {
+                                            if (openSwipeChatId != null && openSwipeChatId != chat.id) {
+                                                openSwipeChatId = null
+                                            }
                                         },
-                                        onLongClick = { onToggleSelectChat(chat.id) },
-                                        onPin = { onTogglePinChat(chat.id) },
-                                        onArchive = { onToggleArchiveChat(chat.id) },
+                                        onSwipeStateChange = { open ->
+                                            openSwipeChatId = if (open) chat.id else if (openSwipeChatId == chat.id) null else openSwipeChatId
+                                        },
+                                        onClick = {
+                                            if (openSwipeChatId != null) {
+                                                openSwipeChatId = null
+                                            } else if (isSelecting) {
+                                                onToggleSelectChat(chat.id)
+                                            } else {
+                                                onOpenChat(chat.id)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            openSwipeChatId = null
+                                            onToggleSelectChat(chat.id)
+                                        },
+                                        onToggleRead = { onToggleUnreadChat(chat.id) },
+                                        onTogglePin = { onTogglePinChat(chat.id) },
+                                        onToggleMute = { onToggleMuteChat(chat.id) },
+                                        onToggleArchive = { onToggleArchiveChat(chat.id) },
+                                        onDelete = { onDeleteChat(chat.id) },
                                     )
-                                    TelegramHairlineDivider(Modifier.padding(start = 80.dp))
+                                    TelegramHairlineDivider(Modifier.padding(start = 78.dp))
                                 }
                             }
 
-                            // 5. Archived chats collapsible row strictly at the BOTTOM (`F11`)
+                            // 5. Collapsible Archived Chats at Bottom
                             if (archivedChats.isNotEmpty()) {
                                 item(key = "archived-header") {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .height(64.dp)
                                             .clickable(onClick = onToggleArchiveExpanded)
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            .padding(horizontal = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(44.dp)
+                                                .size(50.dp)
                                                 .clip(CircleShape)
-                                                .background(palette.inputBg),
+                                                .background(palette.swipeArchiveBg.copy(alpha = 0.22f)),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            TelegramIcon(TelegramGlyph.ARCHIVE, tint = palette.secondaryText, size = 20.dp)
+                                            TelegramIcon(
+                                                glyph = TelegramGlyph.ARCHIVE,
+                                                tint = palette.secondaryText,
+                                                size = 22.dp,
+                                                filled = true,
+                                            )
                                         }
                                         Spacer(Modifier.width(12.dp))
                                         Text(
-                                            text = if (strings.isEnglish) "Archived (${archivedChats.size})" else "已归档对话 (${archivedChats.size})",
+                                            text = if (strings.isEnglish) "Archived Chats" else "已归档对话",
+                                            style = TelegramTypography.rowTitle,
                                             color = palette.primaryText,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 15.sp,
                                             modifier = Modifier.weight(1f),
                                         )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(palette.unreadBadgeMuted)
+                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                        ) {
+                                            Text(
+                                                text = archivedChats.size.toString(),
+                                                color = palette.unreadBadgeMutedContent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
                                         TelegramIcon(
                                             glyph = if (state.archiveExpanded) TelegramGlyph.CHEVRON_DOWN else TelegramGlyph.CHEVRON_RIGHT,
                                             tint = palette.hintText,
-                                            size = 15.dp,
+                                            size = 14.dp,
                                         )
                                     }
-                                    TelegramHairlineDivider(Modifier.padding(start = 72.dp))
+                                    TelegramHairlineDivider(Modifier.padding(start = 74.dp))
                                 }
                                 if (state.archiveExpanded) {
                                     items(archivedChats, key = { "arch-${it.id}" }) { chat ->
-                                        SwipeableAppleChatRow(
+                                        SwipeableTelegramChatRow(
                                             chat = chat,
-                                            densityPxThreshold = with(density) { 64.dp.toPx() },
+                                            lastMessage = state.messagesByChat[chat.id]?.lastOrNull(),
                                             isEditMode = isSelecting,
                                             isSelected = chat.id in state.selectedChatIds,
+                                            isPinnedStyle = false,
+                                            isSwipeOpen = openSwipeChatId == chat.id,
                                             reducedMotion = reducedMotion,
-                                            onClick = {
-                                                if (isSelecting) onToggleSelectChat(chat.id) else onOpenChat(chat.id)
+                                            onDragStarted = {
+                                                if (openSwipeChatId != null && openSwipeChatId != chat.id) {
+                                                    openSwipeChatId = null
+                                                }
                                             },
-                                            onLongClick = { onToggleSelectChat(chat.id) },
-                                            onPin = { onTogglePinChat(chat.id) },
-                                            onArchive = { onToggleArchiveChat(chat.id) },
+                                            onSwipeStateChange = { open ->
+                                                openSwipeChatId = if (open) chat.id else if (openSwipeChatId == chat.id) null else openSwipeChatId
+                                            },
+                                            onClick = {
+                                                if (openSwipeChatId != null) {
+                                                    openSwipeChatId = null
+                                                } else if (isSelecting) {
+                                                    onToggleSelectChat(chat.id)
+                                                } else {
+                                                    onOpenChat(chat.id)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                openSwipeChatId = null
+                                                onToggleSelectChat(chat.id)
+                                            },
+                                            onToggleRead = { onToggleUnreadChat(chat.id) },
+                                            onTogglePin = { onTogglePinChat(chat.id) },
+                                            onToggleMute = { onToggleMuteChat(chat.id) },
+                                            onToggleArchive = { onToggleArchiveChat(chat.id) },
+                                            onDelete = { onDeleteChat(chat.id) },
                                         )
-                                        TelegramHairlineDivider(Modifier.padding(start = 80.dp))
+                                        TelegramHairlineDivider(Modifier.padding(start = 78.dp))
                                     }
                                 }
                             }
@@ -1144,7 +1037,7 @@ fun TelegramHomeScreen(
             }
         }
 
-        // Apple Compose Bottom Sheet (always accessible from top-right Compose button!)
+        // Compose Bottom Sheet
         TelegramBottomSheet(visible = showComposeSheet, onDismiss = { showComposeSheet = false }) {
             Column(
                 modifier = Modifier
@@ -1154,9 +1047,8 @@ fun TelegramHomeScreen(
             ) {
                 Text(
                     text = strings.composeTitle,
+                    style = TelegramTypography.navTitle,
                     color = palette.primaryText,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                 )
                 ComposeSheetRow(
@@ -1204,6 +1096,146 @@ fun TelegramHomeScreen(
                         onOpenBotFather()
                     },
                 )
+                if (state.accounts.isNotEmpty()) {
+                    TelegramHairlineDivider(Modifier.padding(vertical = 4.dp))
+                    ComposeSheetRow(
+                        glyph = TelegramGlyph.CONTACTS,
+                        badgeColor = Color(0xFF5856D6),
+                        title = if (strings.isEnglish) "Switch Account (${state.accounts.size})" else "切换账号 (${state.accounts.size})",
+                        onClick = {
+                            showComposeSheet = false
+                            showAccountSwitcher = true
+                        },
+                    )
+                }
+            }
+        }
+
+        // Collapsible Filters & Mini Apps Sheet (replaces 2 permanently stacked Home header rows!)
+        TelegramBottomSheet(visible = showFiltersSheet, onDismiss = { showFiltersSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (strings.isEnglish) "Filters & Mini Apps" else "筛选与小程序",
+                    style = TelegramTypography.navTitle,
+                    color = palette.primaryText,
+                )
+
+                if (onOpenFappCatalog != null) {
+                    ComposeSheetRow(
+                        glyph = TelegramGlyph.MINI_APP_GRID,
+                        badgeColor = palette.primaryAccent,
+                        title = if (strings.isEnglish) {
+                            "Mini Apps (${state.fappCatalogState.installedApps.size} installed)"
+                        } else {
+                            ".fapp 小程序 (${state.fappCatalogState.installedApps.size} 已安装)"
+                        },
+                        onClick = {
+                            showFiltersSheet = false
+                            onOpenFappCatalog()
+                        },
+                    )
+                }
+
+                if (hasBots) {
+                    Text(
+                        text = if (strings.isEnglish) "BOT STATUS" else "智能体状态筛选",
+                        style = TelegramTypography.sectionHeader,
+                        color = palette.secondaryText,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val options = listOf(
+                            "all" to (if (strings.isEnglish) "All" else "全部"),
+                            "waiting" to (if (strings.isEnglish) "Needs You" else "等你处理"),
+                            "running" to (if (strings.isEnglish) "Active" else "执行中"),
+                        )
+                        options.forEach { (key, label) ->
+                            val sel = attentionFilter == key
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sel) palette.selectedPillBackground else palette.inputBg,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        attentionFilter = key
+                                        showFiltersSheet = false
+                                    },
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (sel) palette.selectedPillContent else palette.primaryText,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (state.savedTags.isNotEmpty()) {
+                    Text(
+                        text = if (strings.isEnglish) "SAVED TAGS (LONG PRESS TO DELETE)" else "收藏标签（长按可删除）",
+                        style = TelegramTypography.sectionHeader,
+                        color = palette.secondaryText,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item(key = "tag-all") {
+                            val sel = state.activeSavedTagFilter.isNullOrBlank()
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) palette.selectedPillBackground else palette.inputBg,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        onSelectSavedTagFilter(null)
+                                        showFiltersSheet = false
+                                    },
+                            ) {
+                                Text(
+                                    text = if (strings.isEnglish) "All Tags" else "全部标签",
+                                    color = if (sel) palette.selectedPillContent else palette.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        items(state.savedTags, key = { "sheet-tag-${it.tag}" }) { savedTag ->
+                            val sel = state.activeSavedTagFilter == savedTag.tag
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) palette.selectedPillBackground else palette.inputBg,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .combinedClickable(
+                                        onClick = {
+                                            onSelectSavedTagFilter(if (sel) null else savedTag.tag)
+                                            showFiltersSheet = false
+                                        },
+                                        onLongClick = { onDeleteSavedTag(savedTag.tag) },
+                                    ),
+                            ) {
+                                Text(
+                                    text = "#${savedTag.tag} (${savedTag.count})",
+                                    color = if (sel) palette.selectedPillContent else palette.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1249,6 +1281,7 @@ fun TelegramHomeScreen(
                 },
             )
         }
+
         // Multi-Account Plush Switcher Sheet (`F10`)
         if (showAccountSwitcher) {
             MultiAccountPlushSwitcherSheet(
@@ -1265,177 +1298,347 @@ fun TelegramHomeScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PinnedAvatarCell(
-    chat: TelegramChatItem,
-    avatarSize: androidx.compose.ui.unit.Dp,
-    reducedMotion: Boolean = false,
-    menuExpanded: Boolean,
-    onDismissMenu: () -> Unit,
+private fun TelegramUnderlineTab(
+    label: String,
+    badgeCount: Int,
+    selected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onUnpin: () -> Unit,
-    onMute: () -> Unit,
-    onArchive: () -> Unit,
-    onDelete: () -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
-    val strings = LocalAppleUiStrings.current
-    val liveBotStatus = formatBotActivitySubtitle(
-        chat.botExecutionState,
-        chat.botActivityDetail,
-        if (strings.isEnglish) "en-US" else "zh-CN",
-    )
-
     Column(
         modifier = Modifier
-            .width(92.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(vertical = 4.dp),
+            .height(38.dp)
+            .clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Box {
-            TelegramAvatar(
-                idSeed = chat.id,
-                title = chat.title,
-                size = avatarSize,
-                kind = chat.kind,
-                online = chat.online,
-                isSecret = chat.isSecretChat,
-                isCompanionGhost = chat.isCompanionGhost && !chat.isBot,
-                avatarShape = chat.avatarShape,
-                avatarColor = chat.avatarColor,
-                avatarExpression = chat.avatarExpression,
-                isBot = chat.isBot,
-                botActivityActive = liveBotStatus != null,
-                botExecutionState = chat.botExecutionState,
-                ringKind = SidebarPlushRingKind.DEFAULT,
-                reducedMotion = reducedMotion,
+        Spacer(Modifier.height(2.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(horizontal = 2.dp),
+        ) {
+            Text(
+                text = label,
+                color = if (selected) palette.primaryAccent else palette.secondaryText,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
             )
-            if (chat.unreadCount > 0 || chat.markedUnread) {
+            if (badgeCount > 0) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
                         .clip(CircleShape)
-                        .background(if (chat.isMuted) palette.unreadBadgeMuted else palette.unreadBadgeActive)
-                        .border(2.dp, palette.appBackground, CircleShape)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .background(if (selected) palette.primaryAccent else palette.unreadBadgeMuted)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (chat.unreadCount > 99) "99+" else if (chat.unreadCount > 0) "${chat.unreadCount}" else "",
-                        color = if (chat.isMuted) palette.unreadBadgeMutedContent else palette.unreadBadgeContent,
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        color = if (selected) palette.unreadBadgeContent else palette.unreadBadgeMutedContent,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
             }
-
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = onDismissMenu,
-            ) {
-                DropdownMenuItem(text = { Text(strings.unpinAction) }, onClick = onUnpin)
-                DropdownMenuItem(
-                    text = { Text(if (chat.isMuted) strings.unmuteAction else strings.muteAction) },
-                    onClick = onMute,
-                )
-                DropdownMenuItem(text = { Text(strings.archiveAction) }, onClick = onArchive)
-                DropdownMenuItem(
-                    text = { Text(strings.delete, color = palette.destructiveRed) },
-                    onClick = onDelete,
-                )
-            }
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = chat.title,
-            color = palette.primaryText,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
+        Box(
+            modifier = Modifier
+                .width(if (selected) 28.dp else 0.dp)
+                .height(2.5.dp)
+                .clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
+                .background(if (selected) palette.primaryAccent else Color.Transparent),
         )
     }
 }
 
 @Composable
-private fun SwipeableAppleChatRow(
+private fun ActiveFilterChip(
+    label: String,
+    onClear: () -> Unit,
+) {
+    val palette = LocalTelegramPalette.current
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = palette.primaryAccent.copy(alpha = 0.14f),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClear),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = label,
+                color = palette.primaryAccent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            TelegramIcon(TelegramGlyph.CLOSE, tint = palette.primaryAccent, size = 11.dp)
+        }
+    }
+}
+
+@Composable
+private fun TelegramChatRowSkeleton(reducedMotion: Boolean) {
+    val palette = LocalTelegramPalette.current
+    val pulseAlpha = if (reducedMotion) {
+        0.10f
+    } else {
+        val transition = rememberInfiniteTransition(label = "chat-skeleton")
+        transition.animateFloat(
+            initialValue = 0.06f,
+            targetValue = 0.15f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeleton-alpha",
+        ).value
+    }
+    val fill = palette.primaryText.copy(alpha = pulseAlpha)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(74.dp)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(fill),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(128.dp)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(fill),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(11.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(fill),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.76f)
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(fill),
+            )
+        }
+    }
+}
+
+/**
+ * Telegram iOS Swipe-to-Reveal Chat Row:
+ * - Swipe Right reveals Read/Unread (`swipeReadBg`) + Pin/Unpin (`swipePinBg`)
+ * - Swipe Left reveals Mute/Unmute (`swipeMuteBg`) + Delete (`swipeDeleteBg`) + Archive/Unarchive (`swipeArchiveBg`)
+ */
+@Composable
+private fun SwipeableTelegramChatRow(
     chat: TelegramChatItem,
-    densityPxThreshold: Float,
+    lastMessage: TelegramMessageItem?,
     isEditMode: Boolean,
     isSelected: Boolean,
-    reducedMotion: Boolean = false,
+    isPinnedStyle: Boolean,
+    isSwipeOpen: Boolean,
+    reducedMotion: Boolean,
+    onDragStarted: () -> Unit,
+    onSwipeStateChange: (Boolean) -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onPin: () -> Unit,
-    onArchive: () -> Unit,
+    onToggleRead: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleArchive: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
-    var rawOffset by remember(chat.id) { mutableFloatStateOf(0f) }
-    val animatedOffset by animateFloatAsState(targetValue = rawOffset, label = "swipeRowOffset")
-    val clampMax = densityPxThreshold * 1.45f
+    val density = LocalDensity.current
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        if (animatedOffset > 4f) {
-            Box(
+    val actionWidthDp = 70.dp
+    val rightRevealPx = with(density) { (actionWidthDp * 2).toPx() } // Read + Pin
+    val leftRevealPx = with(density) { (actionWidthDp * 3).toPx() } // Mute + Delete + Archive
+
+    var rawOffset by remember(chat.id) { mutableFloatStateOf(0f) }
+    var isDragging by remember(chat.id) { mutableStateOf(false) }
+
+    LaunchedEffect(isSwipeOpen) {
+        if (!isSwipeOpen && !isDragging) {
+            rawOffset = 0f
+        }
+    }
+    LaunchedEffect(isEditMode) {
+        if (isEditMode) {
+            isDragging = false
+            rawOffset = 0f
+        }
+    }
+
+    val animatedOffset by animateFloatAsState(
+        targetValue = rawOffset,
+        animationSpec = if (reducedMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.85f),
+        label = "tgSwipeRowOffset",
+    )
+    val displayOffset = if (isDragging) rawOffset else animatedOffset
+
+    val rowBg = when {
+        isSelected -> palette.hoverBg
+        isPinnedStyle -> palette.pinnedRowBg
+        else -> palette.appBackground
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(74.dp),
+    ) {
+        // Right-swipe revealed actions (Left side: Read + Pin)
+        if (displayOffset > 2f) {
+            Row(
                 modifier = Modifier
-                    .matchParentSize()
-                    .background(palette.primaryAccent)
-                    .padding(start = 20.dp),
-                contentAlignment = Alignment.CenterStart,
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight(),
             ) {
-                Text(
-                    text = if (chat.isPinned) strings.unpinAction else strings.pinAction,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                val hasUnread = chat.unreadCount > 0 || chat.markedUnread
+                SwipeRevealActionTile(
+                    width = actionWidthDp,
+                    background = palette.swipeReadBg,
+                    glyph = TelegramGlyph.CHAT_BUBBLE,
+                    label = if (hasUnread) strings.markReadAction else strings.markUnreadAction,
+                    onClick = {
+                        isDragging = false
+                        rawOffset = 0f
+                        onSwipeStateChange(false)
+                        onToggleRead()
+                    },
                 )
-            }
-        } else if (animatedOffset < -4f) {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(Color(0xFF8E8E93))
-                    .padding(end = 20.dp),
-                contentAlignment = Alignment.CenterEnd,
-            ) {
-                Text(
-                    text = if (chat.isArchived) strings.unarchiveAction else strings.archiveAction,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                SwipeRevealActionTile(
+                    width = actionWidthDp,
+                    background = palette.swipePinBg,
+                    glyph = TelegramGlyph.PIN,
+                    label = if (chat.isPinned) strings.unpinAction else strings.pinAction,
+                    onClick = {
+                        isDragging = false
+                        rawOffset = 0f
+                        onSwipeStateChange(false)
+                        onTogglePin()
+                    },
                 )
             }
         }
 
+        // Left-swipe revealed actions (Right side: Mute + Delete + Archive)
+        if (displayOffset < -2f) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight(),
+            ) {
+                SwipeRevealActionTile(
+                    width = actionWidthDp,
+                    background = palette.swipeMuteBg,
+                    glyph = if (chat.isMuted) TelegramGlyph.BELL else TelegramGlyph.BELL_SLASH,
+                    label = if (chat.isMuted) strings.unmuteAction else strings.muteAction,
+                    onClick = {
+                        isDragging = false
+                        rawOffset = 0f
+                        onSwipeStateChange(false)
+                        onToggleMute()
+                    },
+                )
+                SwipeRevealActionTile(
+                    width = actionWidthDp,
+                    background = palette.swipeDeleteBg,
+                    glyph = TelegramGlyph.TRASH,
+                    label = strings.delete,
+                    onClick = {
+                        isDragging = false
+                        rawOffset = 0f
+                        onSwipeStateChange(false)
+                        onDelete()
+                    },
+                )
+                SwipeRevealActionTile(
+                    width = actionWidthDp,
+                    background = palette.swipeArchiveBg,
+                    glyph = TelegramGlyph.ARCHIVE,
+                    label = if (chat.isArchived) strings.unarchiveAction else strings.archiveAction,
+                    onClick = {
+                        isDragging = false
+                        rawOffset = 0f
+                        onSwipeStateChange(false)
+                        onToggleArchive()
+                    },
+                )
+            }
+        }
+
+        // Foreground Telegram iOS Chat Row
         Box(
             modifier = Modifier
-                .offset { IntOffset(animatedOffset.roundToInt(), 0) }
-                .background(if (isSelected) palette.hoverBg else palette.appBackground)
+                .fillMaxSize()
+                .offset { IntOffset(displayOffset.roundToInt(), 0) }
+                .background(rowBg)
                 .pointerInput(chat.id, isEditMode) {
                     if (isEditMode) return@pointerInput
                     detectHorizontalDragGestures(
-                        onDragEnd = {
-                            if (rawOffset >= densityPxThreshold) onPin()
-                            else if (rawOffset <= -densityPxThreshold) onArchive()
-                            rawOffset = 0f
+                        onDragStart = {
+                            isDragging = true
+                            onDragStarted()
                         },
-                        onDragCancel = { rawOffset = 0f },
+                        onDragEnd = {
+                            isDragging = false
+                            rawOffset = when {
+                                rawOffset > rightRevealPx * 0.42f -> {
+                                    onSwipeStateChange(true)
+                                    rightRevealPx
+                                }
+                                rawOffset < -leftRevealPx * 0.35f -> {
+                                    onSwipeStateChange(true)
+                                    -leftRevealPx
+                                }
+                                else -> {
+                                    onSwipeStateChange(false)
+                                    0f
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            rawOffset = 0f
+                            onSwipeStateChange(false)
+                        },
                         onHorizontalDrag = { _, dragAmount ->
-                            rawOffset = (rawOffset + dragAmount).coerceIn(-clampMax, clampMax)
+                            rawOffset = (rawOffset + dragAmount).coerceIn(-leftRevealPx, rightRevealPx)
                         },
                     )
                 },
         ) {
-            AppleChatListRow(
+            TelegramChatListRow(
                 chat = chat,
+                lastMessage = lastMessage,
                 isEditMode = isEditMode,
                 isSelected = isSelected,
+                isPinnedStyle = isPinnedStyle,
                 reducedMotion = reducedMotion,
                 onClick = onClick,
                 onLongClick = onLongClick,
@@ -1444,12 +1647,45 @@ private fun SwipeableAppleChatRow(
     }
 }
 
+@Composable
+private fun SwipeRevealActionTile(
+    width: androidx.compose.ui.unit.Dp,
+    background: Color,
+    glyph: TelegramGlyph,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .width(width)
+            .fillMaxHeight()
+            .background(background)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        TelegramIcon(glyph = glyph, tint = Color.White, size = 19.dp, filled = true)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AppleChatListRow(
+private fun TelegramChatListRow(
     chat: TelegramChatItem,
+    lastMessage: TelegramMessageItem?,
     isEditMode: Boolean,
     isSelected: Boolean,
+    isPinnedStyle: Boolean,
     searchHighlight: String = "",
     reducedMotion: Boolean = false,
     onClick: () -> Unit,
@@ -1463,14 +1699,19 @@ private fun AppleChatListRow(
         if (strings.isEnglish) "en-US" else "zh-CN",
     )
     val execLower = chat.botExecutionState.trim().lowercase()
-    val botWorkingActive = chat.isBot && execLower in setOf("thinking", "tool", "running_tool", "writing", "working", "running", "routine_running")
+    val botWorkingActive = chat.isBot && execLower in setOf(
+        "thinking", "tool", "running_tool", "writing", "working", "running", "routine_running",
+    )
+    val receiptKind = remember(chat.draftText, lastMessage) {
+        resolveChatRowReceiptKind(chat, lastMessage)
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .height(74.dp)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (isEditMode) {
@@ -1480,24 +1721,13 @@ private fun AppleChatListRow(
                 size = 22.dp,
             )
             Spacer(Modifier.width(10.dp))
-        } else {
-            // Unread blue dot (iOS Messages signature indicator)
-            Box(modifier = Modifier.width(12.dp), contentAlignment = Alignment.CenterStart) {
-                if (chat.unreadCount > 0 || chat.markedUnread) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(if (chat.isMuted) palette.unreadBadgeMuted else palette.unreadBadgeActive),
-                    )
-                }
-            }
         }
 
+        // 56dp Telegram iOS Avatar
         TelegramAvatar(
             idSeed = chat.id,
             title = chat.title,
-            size = 50.dp,
+            size = 56.dp,
             kind = chat.kind,
             online = chat.online,
             isSecret = chat.isSecretChat,
@@ -1514,108 +1744,167 @@ private fun AppleChatListRow(
 
         Spacer(Modifier.width(12.dp))
 
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            // Top Row: [Lock?] Title [Verified?] [Muted?] --- [✓/✓✓?] Timestamp
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val highlightedTitle = remember(chat.title, searchHighlight, palette.isDark) {
-                    applySearchHighlight(AnnotatedString(chat.title), searchHighlight, palette.isDark)
-                }
-                Text(
-                    text = highlightedTitle,
-                    color = palette.primaryText,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier.weight(1f),
-                )
-                if (botWorkingActive) {
-                    Spacer(Modifier.width(6.dp))
-                    Working3BallsSidebarBadge(
-                        isDark = palette.isDark,
-                        reducedMotion = reducedMotion,
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (chat.isSecretChat) {
+                        TelegramIcon(
+                            glyph = TelegramGlyph.LOCK_CLOSED,
+                            tint = palette.secretGreen,
+                            size = 13.dp,
+                            filled = true,
+                        )
+                    }
+                    val highlightedTitle = remember(chat.title, searchHighlight, palette.isDark) {
+                        applySearchHighlight(AnnotatedString(chat.title), searchHighlight, palette.isDark)
+                    }
+                    Text(
+                        text = highlightedTitle,
+                        style = TelegramTypography.rowTitle,
+                        color = if (chat.isSecretChat) palette.secretGreen else palette.primaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (chat.isVerified) {
+                        TelegramIcon(TelegramGlyph.VERIFIED, tint = palette.primaryAccent, size = 14.dp)
+                    }
+                    if (chat.isMuted) {
+                        TelegramIcon(TelegramGlyph.MUTE, tint = palette.hintText, size = 13.dp, filled = true)
+                    }
+                    if (botWorkingActive) {
+                        Working3BallsSidebarBadge(
+                            isDark = palette.isDark,
+                            reducedMotion = reducedMotion,
+                        )
+                    }
                 }
-                if (chat.isMuted) {
-                    Spacer(Modifier.width(4.dp))
-                    TelegramIcon(TelegramGlyph.BELL_SLASH, tint = palette.hintText, size = 13.dp)
+
+                Spacer(Modifier.width(8.dp))
+
+                // Outgoing delivery receipt right before timestamp
+                when (receiptKind) {
+                    ChatRowReceiptKind.SENDING -> {
+                        TelegramIcon(TelegramGlyph.CLOCK_SENDING, tint = palette.hintText, size = 13.dp)
+                        Spacer(Modifier.width(3.dp))
+                    }
+                    ChatRowReceiptKind.SENT -> {
+                        TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = palette.checkMarkColor, size = 14.dp)
+                        Spacer(Modifier.width(3.dp))
+                    }
+                    ChatRowReceiptKind.READ -> {
+                        TelegramIcon(TelegramGlyph.CHECK_DOUBLE, tint = palette.checkMarkColor, size = 15.dp)
+                        Spacer(Modifier.width(3.dp))
+                    }
+                    ChatRowReceiptKind.NONE -> Unit
                 }
-                Spacer(Modifier.width(6.dp))
+
                 Text(
                     text = chat.time,
+                    style = TelegramTypography.metaTimestamp,
                     color = palette.secondaryText,
                     fontSize = 13.sp,
                     maxLines = 1,
                 )
-                Spacer(Modifier.width(3.dp))
-                TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = palette.hintText, size = 12.dp)
             }
 
+            // Bottom Row: 2-line Preview (with bold Group sender / red Draft: / live bot tint) + Single Right Badge/Pin Slot
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val previewSpec = resolveConversationPreview(chat, strings)
-                val previewText = if (previewSpec.prefix != null) {
-                    previewSpec.prefix + previewSpec.body
-                } else {
-                    previewSpec.body
+                val previewStyled = remember(
+                    previewSpec,
+                    chat.kind,
+                    lastMessage?.senderName,
+                    searchHighlight,
+                    palette.isDark,
+                    palette.primaryText,
+                    palette.secondaryText,
+                    palette.destructiveRed,
+                    palette.warningTextColor,
+                    palette.primaryAccent,
+                    palette.sleepVioletColor,
+                    execLower,
+                ) {
+                    if (searchHighlight.isNotBlank()) {
+                        val full = (previewSpec.prefix ?: "") + previewSpec.body
+                        applySearchHighlight(AnnotatedString(full), searchHighlight, palette.isDark)
+                    } else {
+                        buildAnnotatedString {
+                            when {
+                                previewSpec.tier == ConversationPreviewTier.DRAFT && previewSpec.prefix != null -> {
+                                    withStyle(SpanStyle(color = palette.destructiveRed, fontWeight = FontWeight.Medium)) {
+                                        append(previewSpec.prefix)
+                                    }
+                                    withStyle(SpanStyle(color = palette.secondaryText)) {
+                                        append(previewSpec.body)
+                                    }
+                                }
+                                previewSpec.tier == ConversationPreviewTier.PENDING_ACTION -> {
+                                    withStyle(SpanStyle(color = palette.warningTextColor, fontWeight = FontWeight.Medium)) {
+                                        if (previewSpec.prefix != null) append(previewSpec.prefix)
+                                        append(previewSpec.body)
+                                    }
+                                }
+                                previewSpec.tier == ConversationPreviewTier.LIVE_ACTIVITY -> {
+                                    val tint = if (execLower in setOf("sleeping", "active_sleep")) {
+                                        palette.sleepVioletColor
+                                    } else {
+                                        palette.primaryAccent
+                                    }
+                                    withStyle(SpanStyle(color = tint, fontWeight = FontWeight.Medium)) {
+                                        append(previewSpec.body)
+                                    }
+                                }
+                                chat.kind == ConversationKind.GROUP &&
+                                    lastMessage != null &&
+                                    lastMessage.senderName.isNotBlank() &&
+                                    !previewSpec.body.startsWith("${lastMessage.senderName}:") -> {
+                                    withStyle(SpanStyle(color = palette.primaryText, fontWeight = FontWeight.Medium)) {
+                                        append("${lastMessage.senderName}: ")
+                                    }
+                                    withStyle(SpanStyle(color = palette.secondaryText)) {
+                                        append(previewSpec.body)
+                                    }
+                                }
+                                else -> {
+                                    withStyle(SpanStyle(color = palette.secondaryText)) {
+                                        append(previewSpec.body)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                val highlightedPreview = remember(previewText, searchHighlight, palette.isDark) {
-                    applySearchHighlight(AnnotatedString(previewText), searchHighlight, palette.isDark)
-                }
-                val previewColor = when {
-                    execLower in setOf("sleeping", "active_sleep") -> palette.sleepVioletColor
-                    previewSpec.tier == ConversationPreviewTier.PENDING_ACTION -> palette.warningTextColor
-                    previewSpec.tier == ConversationPreviewTier.DRAFT -> palette.destructiveRed
-                    previewSpec.tier == ConversationPreviewTier.LIVE_ACTIVITY -> palette.primaryAccent
-                    else -> palette.secondaryText
-                }
+
                 Text(
-                    text = highlightedPreview,
-                    color = previewColor,
-                    fontSize = 14.sp,
+                    text = previewStyled,
+                    style = TelegramTypography.rowPreview,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = 18.sp,
                     modifier = Modifier.weight(1f),
                 )
-                if (execLower in setOf("awaiting_approval", "blocked", "needs_action")) {
-                    Spacer(Modifier.width(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.warningSoftBg,
-                    ) {
-                        Text(
-                            text = if (strings.isEnglish) "Approval" else "待确认",
-                            color = palette.warningTextColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-                } else if (execLower in setOf("sleeping", "active_sleep")) {
-                    Spacer(Modifier.width(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.sleepVioletColor.copy(alpha = 0.16f),
-                    ) {
-                        Text(
-                            text = if (strings.isEnglish) "Sleep" else "自动唤醒",
-                            color = palette.sleepVioletColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-                }
+
+                // Single clean bottom-right indicator: Unread pill > Marked Unread dot > Pinned icon
                 if (chat.unreadCount > 0) {
                     Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+                            .clip(CircleShape)
                             .background(if (chat.isMuted) palette.unreadBadgeMuted else palette.unreadBadgeActive)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                         contentAlignment = Alignment.Center,
@@ -1623,10 +1912,27 @@ private fun AppleChatListRow(
                         Text(
                             text = if (chat.unreadCount > 99) "99+" else "${chat.unreadCount}",
                             color = if (chat.isMuted) palette.unreadBadgeMutedContent else palette.unreadBadgeContent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                         )
                     }
+                } else if (chat.markedUnread) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(11.dp)
+                            .clip(CircleShape)
+                            .background(if (chat.isMuted) palette.unreadBadgeMuted else palette.unreadBadgeActive),
+                    )
+                } else if (isPinnedStyle || chat.isPinned) {
+                    Spacer(Modifier.width(8.dp))
+                    TelegramIcon(
+                        glyph = TelegramGlyph.PIN,
+                        tint = palette.hintText,
+                        size = 15.dp,
+                        filled = true,
+                    )
                 }
             }
         }
@@ -1652,11 +1958,11 @@ private fun ComposeSheetRow(
         Box(
             modifier = Modifier
                 .size(34.dp)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(9.dp))
                 .background(badgeColor),
             contentAlignment = Alignment.Center,
         ) {
-            TelegramIcon(glyph = glyph, tint = Color.White, size = 17.dp)
+            TelegramIcon(glyph = glyph, tint = Color.White, size = 18.dp, filled = true)
         }
         Spacer(Modifier.width(12.dp))
         Text(
@@ -1701,9 +2007,8 @@ internal fun MultiAccountPlushSwitcherSheet(
             ) {
                 Text(
                     text = if (strings.isEnglish) "Accounts (${accounts.size}/4)" else "切换账号 (${accounts.size}/4)",
+                    style = TelegramTypography.navTitle,
                     color = palette.primaryText,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
                 )
                 if (accounts.size < 4) {
                     TextButton(onClick = { showAddDialog = true }) {
@@ -1715,7 +2020,7 @@ internal fun MultiAccountPlushSwitcherSheet(
                 val isActive = acc.id == activeAccountId
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = if (isActive) palette.primaryAccent.copy(alpha = 0.14f) else palette.groupedRowBg,
+                    color = if (isActive) palette.primaryAccent.copy(alpha = 0.14f) else palette.insetCardBg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))

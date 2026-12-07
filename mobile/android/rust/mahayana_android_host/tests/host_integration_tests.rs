@@ -155,7 +155,7 @@ fn test_01_feature_info_test_and_prod_modes() {
     let info_prod = prod_host.dispatch("feature.info", &json!({})).unwrap();
     assert_eq!(info_prod["platform"], "android");
     assert_eq!(info_prod["protocolVersion"], "2");
-    assert_eq!(info_prod["runtimeVersion"], "2.7.0");
+    assert_eq!(info_prod["runtimeVersion"], "2.8.0");
 
     let _ = std::fs::remove_dir_all(d1);
     let _ = std::fs::remove_dir_all(d2);

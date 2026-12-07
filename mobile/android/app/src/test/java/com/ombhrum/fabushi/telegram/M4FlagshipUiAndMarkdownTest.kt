@@ -2,6 +2,7 @@ package com.ombhrum.fabushi.telegram
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import com.ombhrum.fabushi.ConversationKind
 import com.ombhrum.fabushi.e2e.harness.E2eViewModelFixture
 import com.ombhrum.fabushi.e2e.harness.MainDispatcherRule
 import com.ombhrum.fabushi.e2e.harness.MockGpuiTelegramServer
@@ -864,5 +865,120 @@ class M4FlagshipUiAndMarkdownTest {
                 assertEquals("heureux", persisted?.avatarExpression)
             }
         }
+    }
+
+    // ========================================================================
+    // 6. v2.8.0 Telegram iOS Chat Stage & Single-Bar Composer Pure-JVM Guards (R11)
+    // ========================================================================
+
+    @Test
+    fun `v280 composer primary action slot keeps RECORD mounted while recording and morphs cleanly across RECORD SEND STOP`() {
+        // Idle empty draft -> RECORD (Mic / Video Note)
+        assertEquals(
+            ComposerPrimaryAction.RECORD,
+            resolveComposerPrimaryAction(canSend = false, isRecording = false, isBotGenerating = false),
+        )
+        // Non-empty draft -> Telegram Blue SEND (even if bot is currently generating so follow-up can queue)
+        assertEquals(
+            ComposerPrimaryAction.SEND,
+            resolveComposerPrimaryAction(canSend = true, isRecording = false, isBotGenerating = false),
+        )
+        assertEquals(
+            ComposerPrimaryAction.SEND,
+            resolveComposerPrimaryAction(canSend = true, isRecording = false, isBotGenerating = true),
+        )
+        // Empty draft while bot generating -> Red STOP
+        assertEquals(
+            ComposerPrimaryAction.STOP,
+            resolveComposerPrimaryAction(canSend = false, isRecording = false, isBotGenerating = true),
+        )
+        // Active recording ALWAYS stays RECORD so drag-to-lock/cancel pointerInput never unmounts
+        assertEquals(
+            ComposerPrimaryAction.RECORD,
+            resolveComposerPrimaryAction(canSend = true, isRecording = true, isBotGenerating = true),
+        )
+
+        // Localized Emoji / Stickers / GIF tabs
+        assertEquals(listOf("Emoji", "Stickers", "GIF"), resolveEmojiPanelTabs(isEnglish = true))
+        assertEquals(listOf("表情", "贴纸", "GIF"), resolveEmojiPanelTabs(isEnglish = false))
+    }
+
+    @Test
+    fun `v280 chat header subtitle priority banner consolidation loading discipline and bot busy-state allowlist`() {
+        val dmOffline = TelegramChatItem(
+            id = "101",
+            title = "Alice",
+            subtitle = "",
+            preview = "",
+            time = "10:00",
+            kind = ConversationKind.DIRECT,
+            online = false,
+        )
+        val offlineSub = resolveChatHeaderSubtitle(dmOffline, liveBotStatus = null, syncBannerText = null, isEnglish = true)
+        assertEquals("last seen recently", offlineSub.text)
+        assertFalse(offlineSub.isAccent)
+        assertFalse(offlineSub.showLiveDots)
+
+        val onlineSub = resolveChatHeaderSubtitle(dmOffline.copy(online = true), liveBotStatus = null, syncBannerText = null, isEnglish = false)
+        assertEquals("在线", onlineSub.text)
+        assertTrue(onlineSub.isAccent)
+        assertFalse(onlineSub.showLiveDots)
+
+        val typingSub = resolveChatHeaderSubtitle(
+            dmOffline.copy(typingLabel = "typing"),
+            liveBotStatus = "Thinking...",
+            syncBannerText = "Syncing...",
+            isEnglish = true,
+        )
+        assertEquals("typing", typingSub.text)
+        assertTrue(typingSub.isAccent)
+        assertTrue(typingSub.showLiveDots)
+
+        val botIdle = dmOffline.copy(isBot = true)
+        assertEquals("bot", resolveChatHeaderSubtitle(botIdle, liveBotStatus = null, syncBannerText = null, isEnglish = true).text)
+        assertEquals("机器人", resolveChatHeaderSubtitle(botIdle, liveBotStatus = null, syncBannerText = null, isEnglish = false).text)
+
+        val groupChat = dmOffline.copy(kind = ConversationKind.GROUP, memberCount = 12)
+        assertEquals("12 members", resolveChatHeaderSubtitle(groupChat, liveBotStatus = null, syncBannerText = null, isEnglish = true).text)
+
+        val channelChat = dmOffline.copy(kind = ConversationKind.CHANNEL, subscriberCount = 420)
+        assertEquals("420 位订阅者", resolveChatHeaderSubtitle(channelChat, liveBotStatus = null, syncBannerText = null, isEnglish = false).text)
+
+        // Single priority banner consolidation
+        val destroyedSecret = dmOffline.copy(isSecretChat = true, secretChatState = "destroyed", activeGroupCallParticipants = 3)
+        assertEquals(
+            ChatPriorityBannerKind.SECRET_DESTROYED,
+            resolveChatPriorityBanner(destroyedSecret, miniAppControlBanner = "ctrl", audioPlaybackActive = true, multiBotFloorActive = true, syncBannerText = "Syncing"),
+        )
+        assertEquals(
+            ChatPriorityBannerKind.AUDIO_PLAYBACK,
+            resolveChatPriorityBanner(dmOffline.copy(activeGroupCallParticipants = 2), miniAppControlBanner = null, audioPlaybackActive = true, multiBotFloorActive = true, syncBannerText = "Syncing"),
+        )
+        assertEquals(
+            ChatPriorityBannerKind.SYNC_STATUS,
+            resolveChatPriorityBanner(dmOffline, miniAppControlBanner = null, audioPlaybackActive = false, multiBotFloorActive = false, syncBannerText = "Updating..."),
+        )
+        assertEquals(
+            ChatPriorityBannerKind.NONE,
+            resolveChatPriorityBanner(dmOffline, miniAppControlBanner = null, audioPlaybackActive = false, multiBotFloorActive = false, syncBannerText = null),
+        )
+
+        // Loading state discipline suppresses false empty / unstarted bot flash
+        assertTrue(shouldSuppressEmptyAndUnstartedBot("101", setOf("101"), messagesEmpty = true))
+        assertFalse(shouldSuppressEmptyAndUnstartedBot("101", setOf("101"), messagesEmpty = false))
+        assertFalse(shouldSuppressEmptyAndUnstartedBot("101", emptySet(), messagesEmpty = true))
+
+        // Bot busy-state allowlist never traps terminal/error states
+        assertTrue(isBotGeneratingState("thinking"))
+        assertTrue(isBotGeneratingState("tool_running"))
+        assertTrue(isBotGeneratingState("streaming"))
+        assertFalse(isBotGeneratingState("idle"))
+        assertFalse(isBotGeneratingState("error"))
+        assertFalse(isBotGeneratingState("failed"))
+        assertFalse(isBotGeneratingState("completed"))
+        assertFalse(isBotGeneratingState("stopped"))
+        assertFalse(isBotGeneratingState("ready"))
+        assertFalse(isBotGeneratingState("online"))
+        assertFalse(isBotGeneratingState(""))
     }
 }

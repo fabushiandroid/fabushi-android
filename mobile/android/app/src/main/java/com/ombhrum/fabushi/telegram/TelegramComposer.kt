@@ -7,6 +7,14 @@ import android.content.pm.PackageManager
 import android.location.LocationManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -348,12 +356,41 @@ fun filterComposerEmojis(categoryIdx: Int, query: String): List<ComposerEmojiEnt
     }.distinctBy { it.emoji }
 }
 
+enum class ComposerPrimaryAction {
+    RECORD,
+    SEND,
+    STOP,
+}
+
 /**
- * Floating Apple iOS Messages Capsule Composer (`F14`, `R14`, `E07`):
- * - `min 46dp` height, `23dp` full pill radius (`>= 250dp` unobstructed text capsule on `360dp` phones!)
- * - Bot `[☰ App]` and `[/]` buttons relocated into Compact Bot Top Strip so capsule never crowds
- * - Automatic `>4,000`-char paste-to-`pasted-text.txt` attachment chips + `100,000`-char & `10`-attachment caps
- * - Multi-pack Sticker tab switcher + 6-category searchable 120+ Emoji picker
+ * Resolves the single right-hand 36dp Telegram iOS composer action slot (`R11`):
+ * - While recording (hold or hands-free), keeps `RECORD` continuously mounted so drag gestures never cancel.
+ * - When text or pending attachments are ready, shows Telegram Blue `↑` `SEND`.
+ * - When a bot is actively streaming and the draft is empty, shows Red `STOP`.
+ * - Otherwise shows Mic / Video Note `RECORD`.
+ */
+fun resolveComposerPrimaryAction(
+    canSend: Boolean,
+    isRecording: Boolean,
+    isBotGenerating: Boolean,
+): ComposerPrimaryAction = when {
+    isRecording -> ComposerPrimaryAction.RECORD
+    canSend -> ComposerPrimaryAction.SEND
+    isBotGenerating -> ComposerPrimaryAction.STOP
+    else -> ComposerPrimaryAction.RECORD
+}
+
+fun resolveEmojiPanelTabs(isEnglish: Boolean): List<String> =
+    if (isEnglish) listOf("Emoji", "Stickers", "GIF") else listOf("表情", "贴纸", "GIF")
+
+/**
+ * Sleek Single-Bar Telegram iOS Translucent Composer (`R11`, `R14`, `E07`):
+ * - Translucent `50dp` frosted bar (`palette.frostedBarBg`) with left Paperclip + optional compact
+ *   Telegram Blue `Menu` pill (bots only), center `20dp` elevated pill input with inside Emoji &
+ *   compact bot `/` / tools trigger, and right single animated `36dp` slot morphing smoothly between
+ *   Mic/Video Note, Telegram Blue `↑` Send, and Red Stop.
+ * - Automatic `>4,000`-char paste-to-`pasted-text.txt` attachment chips + `100,000`-char & `10`-attachment caps.
+ * - Multi-pack Sticker tab switcher + 6-category searchable 120+ Emoji picker with localized tabs.
  */
 @Composable
 fun TelegramComposer(
@@ -407,11 +444,11 @@ fun TelegramComposer(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.appBackground)
+                .background(palette.frostedBarBg)
                 .navigationBarsPadding()
                 .testTag("secret-chat-destroyed-composer-lock"),
         ) {
-            TelegramHairlineDivider()
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(palette.frostedBarDivider))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -443,6 +480,7 @@ fun TelegramComposer(
     var emojiSearchQuery by remember { mutableStateOf("") }
     var selectedStickerPackId by remember(stickerPacks) { mutableStateOf(stickerPacks.firstOrNull()?.id) }
     var pendingHandsFreeAfterPerm by remember { mutableStateOf(false) }
+    var showBotToolsPopover by remember(chat.id) { mutableStateOf(false) }
 
     var tfv by remember(chat.id) { mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length))) }
     LaunchedEffect(draftText) {
@@ -531,121 +569,125 @@ fun TelegramComposer(
     }
 
     val canSend = canSubmitComposer(tfv.text, attachmentCount = pendingAttachments.size)
+    val miniAppId = chat.miniAppPluginId?.takeIf { it.isNotBlank() }
+    val hasBotTools = chat.isBot && (contextUsage != null || !currentModel.isNullOrBlank())
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.appBackground)
+            .background(palette.frostedBarBg)
             .imePadding()
             .navigationBarsPadding(),
     ) {
-        TelegramHairlineDivider()
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(palette.frostedBarDivider))
 
-        // OpenBot + Desktop Compact Bot Strip (Context Ring | Model Chip | [☰ App] | [/] | Stop button)
-        // Relocating App & / here ensures the 23dp text capsule keeps >= 250dp width on 360dp phones!
-        if (chat.isBot && !recordingState.isRecording) {
-            Row(
+        // On-demand Collapsible Bot Tools Popover (tucked cleanly out of permanent composer height!)
+        AnimatedVisibility(visible = showBotToolsPopover && chat.isBot && !recordingState.isRecording) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.insetCardBg,
+                shadowElevation = if (palette.isDark) 0.dp else 3.dp,
+                border = if (palette.isDark) BorderStroke(0.5.dp, palette.frostedBarDivider) else null,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("composer-bot-tools-popover"),
             ) {
-                contextUsage?.let { usage ->
-                    ComposerContextRing(
-                        usage = usage,
-                        palette = palette,
-                        onClick = onOpenContextUsage,
-                    )
-                }
-                val miniAppId = chat.miniAppPluginId?.takeIf { it.isNotBlank() }
-                if (miniAppId != null) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.primaryAccent,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable {
-                                showEmojiPanel = false
-                                onOpenMiniApp(miniAppId)
-                            }
-                            .testTag("composer-bot-menu-button"),
-                    ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    contextUsage?.let { usage ->
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(palette.inputBg)
+                                .clickable {
+                                    showBotToolsPopover = false
+                                    onOpenContextUsage()
+                                }
+                                .padding(end = 9.dp, start = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            TelegramIcon(TelegramGlyph.HAMBURGER, tint = Color.White, size = 12.dp)
+                            ComposerContextRing(
+                                usage = usage,
+                                palette = palette,
+                                onClick = {
+                                    showBotToolsPopover = false
+                                    onOpenContextUsage()
+                                },
+                                sizeDp = 18.dp,
+                            )
                             Text(
-                                text = if (strings.isEnglish) "App" else "应用",
-                                color = Color.White,
-                                fontSize = 11.sp,
+                                text = "${usage.usedPercentRounded}%",
+                                color = palette.primaryText,
+                                style = TelegramTypography.metaTimestamp,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
                             )
                         }
                     }
-                }
-                val slashActive = tfv.text.startsWith("/")
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (slashActive) palette.primaryAccent else palette.groupedRowBg,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            showEmojiPanel = false
-                            val nextText = if (tfv.text.startsWith("/")) "" else "/"
-                            tfv = TextFieldValue(nextText, TextRange(nextText.length))
-                            onDraftChange(nextText)
+                    if (!currentModel.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.inputBg,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    showBotToolsPopover = false
+                                    onOpenModelPicker()
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                TelegramIcon(TelegramGlyph.HERMES_SPARK, tint = palette.primaryAccent, size = 13.dp)
+                                Text(
+                                    text = currentModel,
+                                    color = palette.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        .testTag("composer-bot-slash-button"),
-                ) {
-                    Text(
-                        text = "/",
-                        color = if (slashActive) Color.White else palette.primaryText,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                    )
-                }
-                if (!currentModel.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.groupedRowBg,
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onOpenModelPicker),
-                    ) {
-                        Text(
-                            text = currentModel,
-                            color = palette.primaryText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
                     }
-                }
-                Spacer(Modifier.weight(1f))
-                if (isBotGenerating) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.destructiveRed.copy(alpha = 0.14f),
+                    Spacer(Modifier.weight(1f))
+                    if (isBotGenerating) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.destructiveRed.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    showBotToolsPopover = false
+                                    onStopGeneration()
+                                },
+                        ) {
+                            Text(
+                                text = if (strings.isEnglish) "Stop" else "停止",
+                                color = palette.destructiveRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onStopGeneration),
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable { showBotToolsPopover = false },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = if (strings.isEnglish) "Stop" else "停止生成",
-                            color = palette.destructiveRed,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
+                        TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 13.dp)
                     }
                 }
             }
@@ -914,13 +956,13 @@ fun TelegramComposer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.cardBg)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .background(palette.frostedBarBg)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .width(3.dp)
+                        .width(2.5.dp)
                         .height(30.dp)
                         .clip(RoundedCornerShape(2.dp))
                         .background(palette.primaryAccent),
@@ -938,7 +980,9 @@ fun TelegramComposer(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = target.text.ifBlank { target.mediaFileName ?: "[媒体消息]" },
+                        text = target.text.ifBlank {
+                            target.mediaFileName ?: if (strings.isEnglish) "Media" else "[媒体消息]"
+                        },
                         color = palette.secondaryText,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -947,14 +991,15 @@ fun TelegramComposer(
                 }
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onClearReplyOrEdit),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 14.dp)
+                    TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 15.dp)
                 }
             }
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(palette.frostedBarDivider))
         }
 
         // Unified Hands-Free Voice Recording Strip (click-to-record OR slid-up lock, live 60ms timer + real VU bars)
@@ -962,15 +1007,16 @@ fun TelegramComposer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.cardBg)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .heightIn(min = 50.dp)
+                    .background(palette.frostedBarBg)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
                     .testTag("voice-recording-handsfree-bar"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(9.dp)
                         .clip(CircleShape)
                         .background(palette.destructiveRed),
                 )
@@ -981,9 +1027,9 @@ fun TelegramComposer(
                 Text(
                     text = String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths),
                     color = palette.primaryText,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
+                    style = TelegramTypography.metaTimestamp,
                     fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
                 ComposerLiveVuWaveform(
                     bars = recordingState.vuBars,
@@ -998,45 +1044,53 @@ fun TelegramComposer(
                     onClick = onCancelRecording,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
-                    Text(strings.cancel, color = palette.destructiveRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(strings.cancel, color = palette.destructiveRed, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
-                Button(
-                    onClick = onFinishRecording,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.testTag("voice-recording-send-button"),
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(palette.primaryAccent)
+                        .clickable(onClick = onFinishRecording)
+                        .testTag("voice-recording-send-button"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(if (strings.isEnglish) "Send" else "发送", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    TelegramIcon(TelegramGlyph.ARROW_UP, tint = Color.White, size = 18.dp)
                 }
             }
         } else {
-            // Persistent Apple iOS Messages Composer Row:
-            // Child 0 (weight 1f) swaps between normal input capsule and live recording status pill;
-            // Child 1 (mic gesture host) stays continuously mounted across isRecording false -> true!
+            val primaryAction = resolveComposerPrimaryAction(
+                canSend = canSend,
+                isRecording = recordingState.isRecording,
+                isBotGenerating = isBotGenerating,
+            )
+            // Single sleek translucent 50dp Telegram iOS Composer Bar:
+            // Child 0 (weight 1f) swaps between normal input pill and live recording status pill;
+            // Child 1 (single 36dp animated slot) keeps RECORD mounted across isRecording false -> true!
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .heightIn(min = 50.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
                     .testTag("apple-messages-composer-row"),
                 verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (recordingState.isRecording) {
                         // Active hold-to-record status pill with real VU bars + Lock/Cancel affordances
                         Row(
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 46.dp)
-                                .clip(RoundedCornerShape(23.dp))
-                                .background(palette.cardBg)
-                                .border(0.75.dp, palette.destructiveRed.copy(alpha = 0.50f), RoundedCornerShape(23.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .heightIn(min = 38.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(palette.insetCardBg)
+                                .border(0.75.dp, palette.destructiveRed.copy(alpha = 0.50f), RoundedCornerShape(20.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
                                 .testTag("voice-recording-hold-bar"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1054,9 +1108,9 @@ fun TelegramComposer(
                             Text(
                                 text = String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths),
                                 color = palette.primaryText,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
+                                style = TelegramTypography.metaTimestamp,
                                 fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                             ComposerLiveVuWaveform(
                                 bars = recordingState.vuBars,
@@ -1089,36 +1143,81 @@ fun TelegramComposer(
                             }
                         }
                     } else {
-                        // Left 30dp circular '+' button -> triggers HOISTED root attachment sheet
+                        // Left borderless Telegram iOS Paperclip button -> hoisted root attachment sheet
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 8.dp)
-                                .size(30.dp)
+                                .padding(bottom = 1.dp)
+                                .size(36.dp)
                                 .clip(CircleShape)
-                                .background(palette.inputBg)
                                 .clickable {
                                     showEmojiPanel = false
+                                    showBotToolsPopover = false
                                     onOpenAttachmentSheet()
                                 }
                                 .testTag("telegram-attach-button"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TelegramIcon(TelegramGlyph.PLUS, tint = palette.secondaryText, size = 16.dp)
+                            TelegramIcon(TelegramGlyph.PAPERCLIP, tint = palette.secondaryText, size = 22.dp)
                         }
 
-                        // Floating 23dp Full Pill Capsule Container (>= 250dp wide on 360dp screens!)
+                        // Optional compact Telegram Blue `Menu` pill ONLY when bot has MiniApp or commands
+                        if (chat.isBot && (miniAppId != null || effectiveSlashCommands.isNotEmpty())) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = palette.primaryAccent,
+                                modifier = Modifier
+                                    .padding(bottom = 3.dp)
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        showEmojiPanel = false
+                                        if (miniAppId != null) {
+                                            showBotToolsPopover = false
+                                            onOpenMiniApp(miniAppId)
+                                        } else if (hasBotTools) {
+                                            showBotToolsPopover = !showBotToolsPopover
+                                        } else {
+                                            val nextText = if (tfv.text.startsWith("/")) "" else "/"
+                                            tfv = TextFieldValue(nextText, TextRange(nextText.length))
+                                            onDraftChange(nextText)
+                                        }
+                                    }
+                                    .testTag("composer-bot-menu-button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    TelegramIcon(TelegramGlyph.HAMBURGER, tint = Color.White, size = 12.dp)
+                                    Text(
+                                        text = if (miniAppId != null) {
+                                            if (strings.isEnglish) "App" else "应用"
+                                        } else {
+                                            if (strings.isEnglish) "Menu" else "菜单"
+                                        },
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Center 20dp Telegram iOS Pill Input
                         Row(
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 46.dp)
-                                .clip(RoundedCornerShape(23.dp))
-                                .background(palette.inputBg)
+                                .heightIn(min = 38.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(palette.insetCardBg)
                                 .border(
                                     0.5.dp,
-                                    if (chat.isSecretChat) palette.secretGreen.copy(alpha = 0.55f) else palette.borderColor,
-                                    RoundedCornerShape(23.dp),
+                                    if (chat.isSecretChat) palette.secretGreen.copy(alpha = 0.55f) else palette.frostedBarDivider,
+                                    RoundedCornerShape(20.dp),
                                 )
-                                .padding(start = 14.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                                .padding(start = 13.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (chat.isSecretChat) {
@@ -1128,7 +1227,7 @@ fun TelegramComposer(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = 3.dp),
                                 contentAlignment = Alignment.CenterStart,
                             ) {
                                 if (tfv.text.isEmpty()) {
@@ -1139,7 +1238,9 @@ fun TelegramComposer(
                                             strings.composerPlaceholder
                                         },
                                         color = palette.hintText,
-                                        fontSize = 16.sp,
+                                        fontSize = 15.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 BasicTextField(
@@ -1166,10 +1267,8 @@ fun TelegramComposer(
                                         onDraftChange(finalTfv.text)
                                     },
                                     maxLines = 5,
-                                    textStyle = TextStyle(
+                                    textStyle = TelegramTypography.messageBody.copy(
                                         color = palette.primaryText,
-                                        fontSize = 16.sp,
-                                        lineHeight = 21.sp,
                                     ),
                                     cursorBrush = SolidColor(palette.searchCursorColor),
                                     modifier = Modifier
@@ -1182,43 +1281,110 @@ fun TelegramComposer(
                                 Text(
                                     text = "${tfv.text.length / 1000}K/100K",
                                     color = if (tfv.text.length >= COMPOSER_MAX_MESSAGE_CHARS) palette.destructiveRed else palette.warningTextColor,
+                                    style = TelegramTypography.metaTimestamp,
                                     fontSize = 10.sp,
                                     modifier = Modifier.padding(horizontal = 4.dp),
                                 )
                             }
 
-                            Spacer(Modifier.width(4.dp))
+                            // Subtle `/` bot command icon inside right of input pill (bot chats only)
+                            if (chat.isBot) {
+                                val slashActive = tfv.text.startsWith("/")
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(if (slashActive) palette.primaryAccent.copy(alpha = 0.14f) else Color.Transparent)
+                                        .clickable {
+                                            showEmojiPanel = false
+                                            val nextText = if (tfv.text.startsWith("/")) "" else "/"
+                                            tfv = TextFieldValue(nextText, TextRange(nextText.length))
+                                            onDraftChange(nextText)
+                                        }
+                                        .testTag("composer-bot-slash-button"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "/",
+                                        color = if (slashActive) palette.primaryAccent else palette.secondaryText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                                if (hasBotTools && miniAppId != null) {
+                                    // Compact context/model popover trigger when blue Menu pill launches MiniApp
+                                    if (contextUsage != null) {
+                                        ComposerContextRing(
+                                            usage = contextUsage,
+                                            palette = palette,
+                                            onClick = { showBotToolsPopover = !showBotToolsPopover },
+                                            sizeDp = 17.dp,
+                                            modifier = Modifier.size(28.dp),
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .clickable { showBotToolsPopover = !showBotToolsPopover },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            TelegramIcon(
+                                                glyph = TelegramGlyph.HERMES_SPARK,
+                                                tint = if (showBotToolsPopover) palette.primaryAccent else palette.secondaryText,
+                                                size = 16.dp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
-                            // Emoji / Sticker picker toggle
+                            // Inside-right Emoji / Sticker picker toggle
                             Box(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .clickable { showEmojiPanel = !showEmojiPanel },
+                                    .clickable {
+                                        showBotToolsPopover = false
+                                        showEmojiPanel = !showEmojiPanel
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 TelegramIcon(
                                     glyph = TelegramGlyph.EMOJI_SMILE,
                                     tint = if (showEmojiPanel) palette.primaryAccent else palette.secondaryText,
-                                    size = 19.dp,
+                                    size = 20.dp,
+                                    filled = showEmojiPanel,
                                 )
                             }
+                        }
+                    }
+                }
 
-                            Spacer(Modifier.width(4.dp))
-
-                            // Embedded 30dp circular `#007AFF` `↑` Send Button (driven by canSubmitComposer)
+                // Single Animated 36dp Right Circular Action Slot (Mic/Video Note <-> Blue ↑ Send <-> Red Stop)
+                AnimatedContent(
+                    targetState = primaryAction,
+                    transitionSpec = {
+                        (scaleIn(initialScale = 0.72f, animationSpec = tween(150)) + fadeIn(tween(140)))
+                            .togetherWith(scaleOut(targetScale = 0.72f, animationSpec = tween(120)) + fadeOut(tween(110)))
+                    },
+                    label = "composer-primary-action",
+                    modifier = Modifier.padding(bottom = 1.dp),
+                ) { action ->
+                    when (action) {
+                        ComposerPrimaryAction.SEND -> {
                             Box(
                                 modifier = Modifier
-                                    .size(30.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
-                                    .background(
-                                        if (canSend) palette.primaryAccent else palette.primaryAccent.copy(alpha = 0.28f),
-                                    )
-                                    .clickable(enabled = canSend) {
+                                    .background(palette.primaryAccent)
+                                    .clickable {
                                         val textToSend = tfv.text.trim()
                                         val attachmentsToSend = pendingAttachments
                                         if (canSubmitComposer(textToSend, attachmentsToSend.size)) {
                                             if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showBotToolsPopover = false
                                             attachmentsToSend.forEach { att ->
                                                 onSendMedia(att.fileName, att.mimeType, att.bytes)
                                             }
@@ -1235,122 +1401,149 @@ fun TelegramComposer(
                                 TelegramIcon(
                                     glyph = TelegramGlyph.ARROW_UP,
                                     tint = Color.White,
-                                    size = 16.dp,
+                                    size = 18.dp,
                                 )
                             }
                         }
-                    }
-                }
 
-                // Continuously mounted Unified Click-to-Record + Hold-to-Record Mic Gesture Host (R5)
-                if (!canSend || recordingState.isRecording) {
-                    Box(
-                        modifier = Modifier
-                            .padding(bottom = 5.dp)
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(if (recordingState.isRecording) palette.destructiveRed else palette.inputBg)
-                            .border(
-                                width = if (recordingState.isRecording) 0.dp else 0.5.dp,
-                                color = if (recordingState.isRecording) Color.Transparent else palette.borderColor,
-                                shape = CircleShape,
-                            )
-                            .pointerInput(chat.id, hapticsEnabled) {
-                                var totalDragX = 0f
-                                var totalDragY = 0f
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        totalDragX = 0f
-                                        totalDragY = 0f
+                        ComposerPrimaryAction.STOP -> {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.destructiveRed)
+                                    .clickable {
                                         if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        requestOrStartRecording(handsFree = false)
-                                    },
-                                    onDragEnd = {
-                                        if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
-                                            onFinishRecording()
-                                        }
-                                    },
-                                    onDragCancel = {
-                                        if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
-                                            onCancelRecording()
-                                        }
-                                    },
-                                    onDrag = { _, dragAmount ->
-                                        totalDragX += dragAmount.x
-                                        totalDragY += dragAmount.y
-                                        onDragRecording(totalDragX, totalDragY)
-                                    },
+                                        onStopGeneration()
+                                    }
+                                    .testTag("telegram-stop-generation-button"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(Color.White),
                                 )
                             }
-                            .clickable {
-                                if (latestRecordingState.isRecording) {
-                                    onFinishRecording()
-                                } else {
-                                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    requestOrStartRecording(handsFree = true)
-                                }
+                        }
+
+                        ComposerPrimaryAction.RECORD -> {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (recordingState.isRecording) palette.destructiveRed else Color.Transparent)
+                                    .pointerInput(chat.id, hapticsEnabled) {
+                                        var totalDragX = 0f
+                                        var totalDragY = 0f
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = {
+                                                totalDragX = 0f
+                                                totalDragY = 0f
+                                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                requestOrStartRecording(handsFree = false)
+                                            },
+                                            onDragEnd = {
+                                                if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
+                                                    onFinishRecording()
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
+                                                    onCancelRecording()
+                                                }
+                                            },
+                                            onDrag = { _, dragAmount ->
+                                                totalDragX += dragAmount.x
+                                                totalDragY += dragAmount.y
+                                                onDragRecording(totalDragX, totalDragY)
+                                            },
+                                        )
+                                    }
+                                    .clickable {
+                                        if (latestRecordingState.isRecording) {
+                                            onFinishRecording()
+                                        } else {
+                                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            requestOrStartRecording(handsFree = true)
+                                        }
+                                    }
+                                    .testTag("telegram-record-button"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TelegramIcon(
+                                    glyph = if (recordingState.mode == ComposerRecordMode.ROUND_VIDEO_NOTE) TelegramGlyph.VIDEO_ROUND else TelegramGlyph.MIC,
+                                    tint = if (recordingState.isRecording) Color.White else palette.secondaryText,
+                                    size = 21.dp,
+                                )
                             }
-                            .testTag("telegram-record-button"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TelegramIcon(
-                            glyph = if (recordingState.mode == ComposerRecordMode.ROUND_VIDEO_NOTE) TelegramGlyph.VIDEO_ROUND else TelegramGlyph.MIC,
-                            tint = if (recordingState.isRecording) Color.White else palette.secondaryText,
-                            size = 18.dp,
-                        )
+                        }
                     }
                 }
             }
         }
 
-        // Inline Emoji / Sticker / Honest GIF Panel
+        // Inline Emoji / Sticker / Honest GIF Panel (Localized EN/ZH iOS Segmented Tabs)
         if (showEmojiPanel) {
+            val localizedTabs = remember(strings.isEnglish) { resolveEmojiPanelTabs(strings.isEnglish) }
             Surface(
-                color = palette.cardBg,
-                modifier = Modifier.fillMaxWidth().height(230.dp),
+                color = palette.frostedBarBg,
+                modifier = Modifier.fillMaxWidth().height(236.dp),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(Modifier.fillMaxWidth().height(0.5.dp).background(palette.frostedBarDivider))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        listOf("表情", "贴纸", "GIF").forEachIndexed { idx, label ->
-                            val sel = emojiPanelTab == idx
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (sel) palette.selectedPillBackground else palette.inputBg,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { emojiPanelTab = idx },
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = if (sel) palette.selectedPillContent else palette.primaryText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                                )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.inputBg)
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            localizedTabs.forEachIndexed { idx, label ->
+                                val sel = emojiPanelTab == idx
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (sel) palette.insetCardBg else Color.Transparent,
+                                    shadowElevation = if (sel && !palette.isDark) 1.dp else 0.dp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { emojiPanelTab = idx },
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (sel) palette.primaryText else palette.secondaryText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                    )
+                                }
                             }
                         }
                         Spacer(Modifier.weight(1f))
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(999.dp),
                             color = palette.inputBg,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(999.dp))
                                 .clickable(onClick = onToggleRecordMode),
                         ) {
                             Text(
                                 text = if (recordingState.mode == ComposerRecordMode.ROUND_VIDEO_NOTE) {
                                     if (strings.isEnglish) "Video Note" else "视频消息"
                                 } else {
-                                    if (strings.isEnglish) "Voice Mode" else "语音模式"
+                                    if (strings.isEnglish) "Voice" else "语音模式"
                                 },
                                 color = palette.primaryAccent,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
@@ -1777,16 +1970,54 @@ internal fun TelegramPollCreatorDialog(
                     unfocusedTextColor = palette.primaryText,
                     cursorColor = palette.searchCursorColor,
                 )
-                OutlinedTextField(value = question, onValueChange = { question = it }, label = { Text("问题") }, singleLine = true, colors = colors, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = option1, onValueChange = { option1 = it }, label = { Text("选项 1") }, singleLine = true, colors = colors, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = option2, onValueChange = { option2 = it }, label = { Text("选项 2") }, singleLine = true, colors = colors, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = option3, onValueChange = { option3 = it }, label = { Text("选项 3（可选）") }, singleLine = true, colors = colors, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = question,
+                    onValueChange = { question = it },
+                    label = { Text(if (strings.isEnglish) "Question" else "问题") },
+                    singleLine = true,
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = option1,
+                    onValueChange = { option1 = it },
+                    label = { Text(if (strings.isEnglish) "Option 1" else "选项 1") },
+                    singleLine = true,
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = option2,
+                    onValueChange = { option2 = it },
+                    label = { Text(if (strings.isEnglish) "Option 2" else "选项 2") },
+                    singleLine = true,
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = option3,
+                    onValueChange = { option3 = it },
+                    label = { Text(if (strings.isEnglish) "Option 3 (optional)" else "选项 3（可选）") },
+                    singleLine = true,
+                    colors = colors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("匿名投票", color = palette.primaryText, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = if (strings.isEnglish) "Anonymous Voting" else "匿名投票",
+                        color = palette.primaryText,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
                     Switch(checked = isAnonymous, onCheckedChange = { isAnonymous = it })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("允许多选", color = palette.primaryText, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = if (strings.isEnglish) "Multiple Answers" else "允许多选",
+                        color = palette.primaryText,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
                     Switch(checked = multipleAnswers, onCheckedChange = { multipleAnswers = it })
                 }
             }

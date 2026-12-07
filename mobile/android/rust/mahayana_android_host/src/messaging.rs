@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_ACTOR_ID: &str = "human:account:fabushi-user";
 
 pub fn init_schema(conn: &Connection, _test_mode: bool) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_MESSAGING, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS msg_meta (
             key TEXT PRIMARY KEY,

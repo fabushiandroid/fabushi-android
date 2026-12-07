@@ -360,7 +360,7 @@ fn test_m2_feature_info_prod_vs_test() {
     let p_info = dispatch_ok(&prod, "feature.info", json!({}));
     assert_eq!(p_info["platform"], "android");
     assert_eq!(p_info["protocolVersion"], "2");
-    assert_eq!(p_info["runtimeVersion"], "2.7.0");
+    assert_eq!(p_info["runtimeVersion"], "2.8.0");
     assert_eq!(p_info["desktopParityVersion"], "2.7.1");
     assert_eq!(p_info["desktopParityCommit"], "f4dbe5462d");
     assert_eq!(p_info["engine"], "mahayana-gpui-telegram-mika");
@@ -368,7 +368,7 @@ fn test_m2_feature_info_prod_vs_test() {
 
     let test = dir.test_host();
     let t_info = dispatch_ok(&test, "feature.info", json!({}));
-    assert_eq!(t_info["runtimeVersion"], "2.7.0-test");
+    assert_eq!(t_info["runtimeVersion"], "2.8.0-test");
     assert_eq!(t_info["desktopParityVersion"], "2.7.1");
     assert_eq!(t_info["desktopParityCommit"], "f4dbe5462d");
 }

@@ -49,7 +49,7 @@ enum class MessageColorMode(val wire: String, val labelZh: String, val labelEn: 
 
     companion object {
         fun fromWire(raw: String?): MessageColorMode =
-            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: AGENT
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: NONE
     }
 }
 
@@ -773,51 +773,47 @@ data class WhatsNewHighlight(
 )
 
 object FabushiWhatsNewCatalog {
-    const val CURRENT_RELEASE_VERSION = "2.7.0"
+    const val CURRENT_RELEASE_VERSION = "2.8.0"
+
+    val HIGHLIGHTS_V280: List<WhatsNewHighlight> = listOf(
+        WhatsNewHighlight(
+            badge = "Telegram iOS UI",
+            titleZh = "全新 Telegram iOS 风格界面重构",
+            titleEn = "Redesigned Telegram iOS-Grade UI/UX",
+            bodyZh = "半透明毛玻璃导航与底部标签栏、简洁 3 行消息首页与下划线分组标签、74dp 会话行与左滑/右滑快捷操作、圆润聊天气泡尾角与内嵌时间戳/表情回应，以及无边框 iOS 分组设置页。",
+            bodyEn = "Frosted navigation & bottom tab bars, calm 3-row Home with underline folder tabs, 74dp chat rows with swipe-to-reveal actions, curved Telegram iOS bubble tails with inline timestamps & reactions, and borderless iOS Inset Grouped settings.",
+        ),
+        WhatsNewHighlight(
+            badge = "Ultra-Fast Sync",
+            titleZh = "SQLite 缓存优先、HTTP 长连接池与零丢弃增量同步",
+            titleEn = "Cache-First Hydration, HTTP Keep-Alive & Non-Dropping Sync",
+            bodyZh = "冷启动毫秒级展示本地缓存会话，核心链路并行拉取并复用长连接池；打开聊天即刻回显缓存记录，永不因并发 WebSocket 推送丢弃历史消息；新增 20s 心跳、前后台/切网自动瞬时重连与完整 PTS 增量恢复。",
+            bodyEn = "Instant <15ms cached startup, parallel critical-path sync over pooled HTTP/1.1 Keep-Alive sockets, cache-first chat open with non-dropping epoch merge, 20s WebSocket heartbeat, instant foreground/network recovery, and full canonical PTS delta sync.",
+        ),
+        WhatsNewHighlight(
+            badge = "Bot Messaging Fix",
+            titleZh = "机器人全链路协议修复与流式回复增强",
+            titleEn = "Real-Server Bot Messaging & Streaming Repair",
+            bodyZh = "修复 63 位正整数 client_nonce 协议、实时 WebSocket 文本解析、Bot 流式编辑与内联按钮刷新、chat_type=4 误锁加密聊天、临时 bot 会话竞态、GET 内联查询、/compact 自动回退以及位置/名片/实体/语音标准协议。",
+            bodyEn = "Fixed 63-bit integer client_nonce, live WebSocket bot reply text extraction, streaming edits & inline keyboard reconciliation, chat_type=4 bot classification, provisional bot send materialization, GET inline queries, /compact fallback, and canonical Location/Contact/Entity/Voice contracts.",
+        ),
+    )
 
     val HIGHLIGHTS_V270: List<WhatsNewHighlight> = listOf(
-        WhatsNewHighlight(
-            badge = "E2EE Security",
-            titleZh = "端到端加密聊天完整生命周期与防明文降级锁",
-            titleEn = "Full E2EE Secret Chat Lifecycle & Plaintext Lockdown",
-            bodyZh = "支持 Accept / Rekey / Destroy 服务端全生命周期、销毁墓碑与本地消息擦除，并在编辑、草稿、转发 (NoForwards) 与清单操作上强制防明文降级。",
-            bodyEn = "Server-backed Accept/Rekey/Destroy lifecycle with destroyed-chat tombstones, local key/plaintext scrubbing, and fail-closed cleartext blocking across edits, drafts, forwards, and checklists.",
-        ),
-        WhatsNewHighlight(
-            badge = "Workflows & Cron V55",
-            titleZh = "统一工作流引擎、纯脚本定时任务与人工审批恢复",
-            titleEn = "Unified Workflows, Pure-Script Schedules & Checkpoint Resume",
-            bodyZh = "对齐 gpui-fabushi v2.7.1，原生支持 /api/v1/fabushi/workflows 工作流管理、零 Token 脚本定时任务、时区排程预览、执行历史与 HumanCheckpoint 审批恢复。",
-            bodyEn = "Aligned with gpui-fabushi v2.7.1: manage workflows, zero-token script schedules, IANA timezone cron previews, execution history, and HumanCheckpoint approvals on Android.",
-        ),
         WhatsNewHighlight(
             badge = "MiniApps & .fapp",
             titleZh = "离线 .fapp 小程序生态与 WebView SDK/WebMCP 加固",
             titleEn = "Installable .fapp Mini Apps & Hardened WebView WebMCP",
-            bodyZh = "新增 .fapp 离线包目录、权限差异门控与增量同步，延迟签名 tgWebAppData 导航，注入 Telegram.WebView.receiveEvent 与失败重载恢复。",
+            bodyZh = "支持 .fapp 离线包目录、权限差异门控与增量同步，延迟签名 tgWebAppData 导航，注入 Telegram.WebView.receiveEvent 与失败重载恢复。",
             bodyEn = "Installable .fapp catalog with Permission Diff Gate and sync, deferred signed tgWebAppData launch, Telegram.WebView.receiveEvent support, WS WebMCP routing, and reload recovery.",
-        ),
-        WhatsNewHighlight(
-            badge = "IM & Queue Craft",
-            titleZh = "Antigravity 消息队列托盘、文档/音频说明与全量 IM 对齐",
-            titleEn = "Antigravity Queue Tray, Media Captions & Full IM Parity",
-            bodyZh = "升级单行队列托盘（排序/清空/空闲直发/自动续发）、支持点击+长按统一录音与真实 VU 波形、文档/音频独立说明以及互动待办清单、投票成员、入群审批与收藏标签。",
-            bodyEn = "Single-line composer queue tray with badges/reorder/clear/auto-drain, unified tap+hold voice recording with live VU bars, Document/Audio captions, interactive checklists, join requests, and saved tags.",
-        ),
-        WhatsNewHighlight(
-            badge = "MCP, Billing & Community",
-            titleZh = "远程 MCP 连接器权限、社区实时流与浏览器扩展安全登录",
-            titleEn = "Remote MCP Connectors, Live Community & Extension PKCE Approval",
-            bodyZh = "支持 Remote MCP 连接器授权域展示、Stripe 计费门户与实时 Go 用量、社区实时事件刷新与 Bot 归属徽章，以及 Chrome 扩展三选一数字核验登录审批。",
-            bodyEn = "Account-scoped MCP connector allowlists, Billing Portal & live Go usage, live community_event refresh with bot attribution badges, and Chrome Extension 3-choice PKCE sign-in approval.",
         ),
     )
 
     val HIGHLIGHTS_V260: List<WhatsNewHighlight>
-        get() = HIGHLIGHTS_V270
+        get() = HIGHLIGHTS_V280
 
     val HIGHLIGHTS_V250: List<WhatsNewHighlight>
-        get() = HIGHLIGHTS_V270
+        get() = HIGHLIGHTS_V280
 }
 
 // ============================================================================

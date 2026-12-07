@@ -911,6 +911,50 @@ internal class TelegramAgentResilienceController(
                     onUnauthorized("HTTP 401 during /compact", capturedGen)
                     return@launch
                 }
+                if (statusCode == 404 || statusCode == 501) {
+                    val fallbackNonce = (System.currentTimeMillis() * 1000L + (System.nanoTime() and 0x3FFL))
+                        .coerceAtLeast(1L)
+                    val slashRes = withContext(Dispatchers.IO) {
+                        rpc(
+                            "telegram.server.sendMessage",
+                            JSONObject()
+                                .put("chatId", numericChatId)
+                                .put("text", "/compact")
+                                .put("clientNonce", fallbackNonce.toString()),
+                        )
+                    }
+                    if (!generationFence.isCurrent(capturedGen)) return@launch
+                    val slashErr = slashRes.exceptionOrNull()
+                    if (slashErr != null) {
+                        val msg = slashErr.message.orEmpty()
+                        if (msg.contains("HTTP 401") || (msg.contains("401") && msg.contains("Unauthorized", ignoreCase = true))) {
+                            onUnauthorized(msg, capturedGen)
+                            return@launch
+                        }
+                        val safeErr = withContext(Dispatchers.IO) {
+                            sanitizeError("Compaction fallback (/compact) failed: ${slashErr.message ?: "network error"}")
+                        }
+                        failCompactionClosed(chatId, before, startedMs, reason, safeErr)
+                        return@launch
+                    }
+                    val finishedMs = System.currentTimeMillis()
+                    state.update { cur ->
+                        cur.copy(
+                            contextUsageByChat = cur.contextUsageByChat + (
+                                chatId to before.copy(
+                                    compacting = false,
+                                    compactionStartedAtMs = startedMs,
+                                    compactionFinishedAtMs = finishedMs,
+                                    compactionStatus = ContextCompactionStatus.COMPLETED,
+                                    compactionReason = reason,
+                                    manualError = null,
+                                )
+                                ),
+                            toastBanner = if (isZh) "已向机器人发送 /compact 压缩上下文指令" else "Sent /compact command to bot",
+                        )
+                    }
+                    return@launch
+                }
                 if (statusCode !in 200..299) {
                     val parsedErr = runCatching {
                         val errJson = JSONObject(responseBody)
@@ -1313,7 +1357,11 @@ internal class TelegramAgentResilienceController(
                 }
             }
             state.update { cur ->
-                cur.copy(localCardsByChat = cur.localCardsByChat + (chatId to parsed))
+                val existing = cur.localCardsByChat[chatId].orEmpty()
+                val parsedIds = parsed.map { it.cardId }.toSet()
+                val merged = (parsed + existing.filterNot { it.cardId in parsedIds })
+                    .sortedByDescending { it.updatedAtMs }
+                cur.copy(localCardsByChat = cur.localCardsByChat + (chatId to merged))
             }
         }
     }

@@ -711,7 +711,10 @@ class DesktopV271ParityTest {
                 fx.loginAndConnect(server)
 
                 // R10: Remote MCP allowed_connector_ids & connector scopes hydrated on login
-                val grant = fx.vm.state.value.remoteMcpGrants.firstOrNull { it.familyId == "fam-v271-1" }
+                val hydrated = awaitState(fx.vm, description = "Remote MCP grant fam-v271-1 hydrated") { st ->
+                    st.remoteMcpGrants.any { it.familyId == "fam-v271-1" }
+                }
+                val grant = hydrated.remoteMcpGrants.firstOrNull { it.familyId == "fam-v271-1" }
                 assertNotNull("Remote MCP grant fam-v271-1 should be hydrated", grant)
                 assertEquals(listOf("conn_github", "conn_linear"), grant!!.allowedConnectorIds)
                 assertTrue(grant.scopes.contains("connectors:read"))
@@ -881,7 +884,7 @@ class DesktopV271ParityTest {
                         )
                     m == "POST" && p == "/api/v1/chats/960/callback" ->
                         MockGpuiTelegramServer.HttpResult.json(JSONObject().put("ok", true))
-                    m == "POST" && p == "/api/v1/bots/inline-query" ->
+                    m == "GET" && p == "/api/v1/bots/inline-query" ->
                         MockGpuiTelegramServer.HttpResult.json(
                             JSONObject().put(
                                 "results",

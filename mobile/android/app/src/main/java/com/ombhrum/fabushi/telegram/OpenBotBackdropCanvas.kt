@@ -11,17 +11,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
@@ -85,11 +92,13 @@ fun resolveWashedBackdropColor(
 }
 
 /**
- * OpenBot Procedural Ambient Backdrop Renderer (`backdrops.rs` + `R10`/`E02`):
- * - Paints all 6 scenes (`POND`, `JELLYFISH`, `SUNSET`, `SNOWFALL`, `FIREFLIES`, `COAST`)
- * - Freezes deterministically at `BACKDROP_STILL_TIME = 42.0f` when `!animated` (`reducedMotion == true`)
- * - Pauses frame ticking immediately on `Lifecycle.Event.ON_STOP` and resumes on `ON_START`
- * - Blends horizontal calm-center readability wash (`BACKDROP_CALM_CENTER_ALPHA = 0.55f`)
+ * OpenBot Procedural Ambient Backdrop & Telegram iOS Subtle Chat Wallpaper Renderer (`backdrops.rs`, `R9`, `R11`):
+ * - When `scene == OpenBotBackdropScene.NONE`: paints an airy, serene Telegram iOS chat stage
+ *   (`chatCanvasBg` + ultra-subtle geometric/doodle vector pattern using `Path.quadraticTo`),
+ *   honoring user wallpaper style presets and dim percentage without double-backdrop rendering.
+ * - When `scene != NONE`: paints all 6 animated/still ambient scenes (`POND`..`COAST`),
+ *   freezing at `BACKDROP_STILL_TIME = 42.0f` when `!animated`, pausing on `ON_STOP`,
+ *   and applying the horizontal calm-center readability wash (`BACKDROP_CALM_CENTER_ALPHA = 0.55f`).
  */
 @Composable
 fun OpenBotBackdropLayer(
@@ -99,7 +108,66 @@ fun OpenBotBackdropLayer(
     animated: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    if (scene == OpenBotBackdropScene.NONE) return
+    if (scene == OpenBotBackdropScene.NONE) {
+        val palette = LocalTelegramPalette.current
+        val style = palette.settings.wallpaperStyle
+        val dimAlpha = palette.settings.wallpaperDimPercent.coerceIn(0, 80) / 100f
+        val (gradTop, gradMid, gradBottom, motifTint) = remember(palette, style, isDark) {
+            when (style) {
+                TelegramWallpaperStyle.SOLID_MINIMAL -> {
+                    val base = palette.chatCanvasBg
+                    if (isDark) {
+                        val top = srgbMix(base, Color(0xFF152232), 0.35f)
+                        val mid = base
+                        val bot = srgbMix(base, Color(0xFF0A1018), 0.30f)
+                        QuadWallpaperColors(top, mid, bot, palette.chatWallpaperPatternTint)
+                    } else {
+                        val top = srgbMix(base, Color(0xFFF3F8FD), 0.45f)
+                        val mid = base
+                        val bot = srgbMix(base, Color(0xFFDCE9E3), 0.32f)
+                        QuadWallpaperColors(top, mid, bot, palette.chatWallpaperPatternTint)
+                    }
+                }
+                TelegramWallpaperStyle.DOODLE_CLASSIC -> QuadWallpaperColors(
+                    top = palette.wallpaperStart,
+                    mid = srgbMix(palette.wallpaperStart, palette.wallpaperEnd, 0.5f),
+                    bottom = palette.wallpaperEnd,
+                    motif = palette.doodleTint,
+                )
+                TelegramWallpaperStyle.OCEAN_MIST -> if (isDark) {
+                    QuadWallpaperColors(Color(0xFF0E2235), Color(0xFF112C40), Color(0xFF14354B), Color(0x2464B5EF))
+                } else {
+                    QuadWallpaperColors(Color(0xFFCDE5F7), Color(0xFFD4ECF0), Color(0xFFD9F0E8), Color(0x223478A8))
+                }
+                TelegramWallpaperStyle.AURORA_NIGHT -> QuadWallpaperColors(
+                    Color(0xFF111828),
+                    Color(0xFF172233),
+                    Color(0xFF1E2D3D),
+                    Color(0x267EE8FA),
+                )
+                TelegramWallpaperStyle.LOTUS_GOLD -> if (isDark) {
+                    QuadWallpaperColors(Color(0xFF1F1A14), Color(0xFF1A191B), Color(0xFF141822), Color(0x24F5B841))
+                } else {
+                    QuadWallpaperColors(Color(0xFFF7EFE0), Color(0xFFF1E5D2), Color(0xFFEBDCC3), Color(0x22B68224))
+                }
+                TelegramWallpaperStyle.FOREST_ZEN -> if (isDark) {
+                    QuadWallpaperColors(Color(0xFF102019), Color(0xFF13251E), Color(0xFF152922), Color(0x2258C486))
+                } else {
+                    QuadWallpaperColors(Color(0xFFD5E8D4), Color(0xFFC9E0CB), Color(0xFFBCD8C1), Color(0x223A784C))
+                }
+            }
+        }
+        Canvas(modifier = modifier.fillMaxSize()) {
+            drawRect(
+                brush = Brush.verticalGradient(listOf(gradTop, gradMid, gradBottom)),
+            )
+            drawTelegramIosChatPattern(motifTint)
+            if (dimAlpha > 0f) {
+                drawRect(color = Color.Black.copy(alpha = dimAlpha))
+            }
+        }
+        return
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var lifecycleStarted by remember { mutableStateOf(true) }
@@ -116,7 +184,7 @@ fun OpenBotBackdropLayer(
     }
 
     var timeSec by remember(scene, animated) {
-        mutableFloatStateOf(if (animated) BACKDROP_STILL_TIME else BACKDROP_STILL_TIME)
+        mutableFloatStateOf(BACKDROP_STILL_TIME)
     }
     LaunchedEffect(scene, animated, lifecycleStarted) {
         if (!animated) {
@@ -161,6 +229,123 @@ fun OpenBotBackdropLayer(
                 1.0f to baseColor.copy(alpha = 0f),
             ),
         )
+    }
+}
+
+private data class QuadWallpaperColors(
+    val top: Color,
+    val mid: Color,
+    val bottom: Color,
+    val motif: Color,
+)
+
+private fun DrawScope.drawTelegramIosChatPattern(motifTint: Color) {
+    if (motifTint.alpha <= 0.001f) return
+    val cell = 88.dp.toPx().coerceAtLeast(64f)
+    val cols = (size.width / cell).toInt() + 2
+    val rows = (size.height / cell).toInt() + 2
+    val stroke = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val softDot = motifTint.copy(alpha = (motifTint.alpha * 0.72f).coerceIn(0f, 1f))
+
+    for (r in 0 until rows) {
+        for (c in 0 until cols) {
+            val staggerX = if (r % 2 == 1) cell * 0.48f else 0f
+            val jitterX = (hashNoise(r * 19f + c * 7f) - 0.5f) * cell * 0.16f
+            val jitterY = (hashNoise(r * 13f + c * 29f) - 0.5f) * cell * 0.16f
+            val cx = c * cell + staggerX + cell * 0.28f + jitterX
+            val cy = r * cell + cell * 0.34f + jitterY
+
+            when ((r * 5 + c * 3) % 6) {
+                0 -> {
+                    // Airy Telegram paper plane
+                    val s = cell * 0.125f
+                    val plane = Path().apply {
+                        moveTo(cx - s, cy + s * 0.12f)
+                        lineTo(cx + s, cy - s * 0.76f)
+                        lineTo(cx + s * 0.28f, cy + s * 0.92f)
+                        lineTo(cx - s * 0.14f, cy + s * 0.30f)
+                        close()
+                    }
+                    drawPath(plane, color = motifTint, style = stroke)
+                    drawLine(
+                        color = motifTint,
+                        start = Offset(cx - s * 0.14f, cy + s * 0.30f),
+                        end = Offset(cx + s * 0.84f, cy - s * 0.62f),
+                        strokeWidth = stroke.width * 0.85f,
+                        cap = StrokeCap.Round,
+                    )
+                }
+                1 -> {
+                    // Soft speech bubble with curved tail (quadraticTo only)
+                    val w = cell * 0.24f
+                    val h = cell * 0.17f
+                    drawRoundRect(
+                        color = motifTint,
+                        topLeft = Offset(cx - w * 0.5f, cy - h * 0.5f),
+                        size = Size(w, h),
+                        cornerRadius = CornerRadius(h * 0.46f, h * 0.46f),
+                        style = stroke,
+                    )
+                    val tail = Path().apply {
+                        moveTo(cx - w * 0.22f, cy + h * 0.50f)
+                        quadraticTo(cx - w * 0.36f, cy + h * 0.86f, cx - w * 0.48f, cy + h * 0.78f)
+                    }
+                    drawPath(tail, color = motifTint, style = stroke)
+                }
+                2 -> {
+                    // 4-point Telegram sparkle star (quadraticTo only)
+                    val s = cell * 0.105f
+                    val star = Path().apply {
+                        moveTo(cx, cy - s)
+                        quadraticTo(cx + s * 0.12f, cy - s * 0.12f, cx + s, cy)
+                        quadraticTo(cx + s * 0.12f, cy + s * 0.12f, cx, cy + s)
+                        quadraticTo(cx - s * 0.12f, cy + s * 0.12f, cx - s, cy)
+                        quadraticTo(cx - s * 0.12f, cy - s * 0.12f, cx, cy - s)
+                        close()
+                    }
+                    drawPath(star, color = motifTint, style = stroke)
+                }
+                3 -> {
+                    // Crescent moon (quadraticTo only)
+                    val s = cell * 0.105f
+                    val moon = Path().apply {
+                        arcTo(Rect(cx - s, cy - s, cx + s, cy + s), 36f, 250f, false)
+                        quadraticTo(cx - s * 0.10f, cy + s * 0.08f, cx + s * 0.82f, cy + s * 0.58f)
+                        close()
+                    }
+                    drawPath(moon, color = motifTint, style = stroke)
+                }
+                4 -> {
+                    // Ringed planet + micro constellation dot
+                    val s = cell * 0.085f
+                    drawCircle(color = motifTint, radius = s, center = Offset(cx, cy), style = stroke)
+                    drawOval(
+                        color = motifTint,
+                        topLeft = Offset(cx - s * 1.65f, cy - s * 0.42f),
+                        size = Size(s * 3.3f, s * 0.84f),
+                        style = stroke,
+                    )
+                    drawCircle(color = softDot, radius = s * 0.24f, center = Offset(cx + s * 1.85f, cy - s * 1.15f))
+                }
+                else -> {
+                    // Lotus / geometric compass blossom
+                    val s = cell * 0.10f
+                    drawCircle(color = motifTint, radius = s * 0.72f, center = Offset(cx, cy), style = stroke)
+                    for (k in 0 until 4) {
+                        val angle = k * (PI / 4.0)
+                        val dx = (cos(angle) * s * 1.25f).toFloat()
+                        val dy = (sin(angle) * s * 1.25f).toFloat()
+                        drawLine(
+                            color = motifTint,
+                            start = Offset(cx - dx, cy - dy),
+                            end = Offset(cx + dx, cy + dy),
+                            strokeWidth = stroke.width * 0.85f,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

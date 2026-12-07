@@ -136,7 +136,7 @@ class MahayanaHostJniIntegrationTest {
         try {
             MahayanaHost(context, featureHostTest = false).use { host ->
                 val info = host.request("feature.info")
-                assertEquals("2.7.0", info.getString("runtimeVersion"))
+                assertEquals("2.8.0", info.getString("runtimeVersion"))
                 assertEquals("2.7.1", info.getString("desktopParityVersion"))
                 assertEquals("f4dbe5462d", info.getString("desktopParityCommit"))
 

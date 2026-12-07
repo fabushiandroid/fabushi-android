@@ -1422,13 +1422,27 @@ fn route_request(st: &mut MockServerState, req: &RecordedRequest) -> MockRespons
         let cid = req.body_json["chat_id"].as_i64().unwrap_or(101);
         let text = req.body_json["text"].as_str().unwrap_or("").to_string();
         let reply_to = req.body_json.get("reply_to").and_then(Value::as_i64);
-        let client_nonce = req.body_json.get("client_nonce").and_then(Value::as_str);
+        let client_nonce = match req.body_json.get("client_nonce").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v.as_i64().filter(|&n| n > 0) {
+                Some(n) => Some(n),
+                None => {
+                    return MockResponse::json(
+                        400,
+                        json!({
+                            "error": "invalid_nonce",
+                            "message": "client_nonce must be a positive integer"
+                        }),
+                    );
+                }
+            },
+        };
 
         if let Some(nonce) = client_nonce {
             if let Some(existing) = st
                 .messages
                 .get(&cid)
-                .and_then(|list| list.iter().find(|m| m["client_nonce"].as_str() == Some(nonce)))
+                .and_then(|list| list.iter().find(|m| m["client_nonce"].as_i64() == Some(nonce)))
                 .cloned()
             {
                 return MockResponse::json(
@@ -2739,7 +2753,7 @@ fn e2e_t1_b5() {
         r.method == "POST"
             && r.path == "/api/v1/messages/send"
             && r.body_json["reply_to"] == 500
-            && r.body_json["client_nonce"] == "nonce-e2e-b5"
+            && r.body_json["client_nonce"].as_i64().filter(|&n| n > 0).is_some()
     }));
     assert!(reqs.iter().any(|r| r.method == "PUT" && r.path == format!("/api/v1/chats/101/messages/{mid}")));
     assert!(reqs

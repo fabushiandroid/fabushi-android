@@ -16,13 +16,30 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 pub const DEFAULT_DESKTOP_SERVER_URL: &str = "http://34.46.77.133:8080";
 const MAX_MEDIA_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_MESSAGES_PER_CHAT: i64 = 200;
+
+/// Process-wide pooled HTTP/1.1 Keep-Alive `ureq::Agent` (Spec R5).
+/// Reuses TCP sockets & rustls TLS config across concurrent Tier-1 RPCs instead of
+/// constructing a cold `Agent` per request.
+pub(crate) fn shared_http_agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
+            .build()
+    });
+    &AGENT
+}
 
 /// Hashes a passcode or 2FA secret with Argon2id + 16-byte random salt.
 pub fn hash_secret_argon2id(secret: &str) -> Result<(String, String), String> {
@@ -80,6 +97,10 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_TELEGRAM_EXT, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS tg_accounts (
             account_id TEXT PRIMARY KEY,
@@ -170,6 +191,16 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             chat_json TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS tg_server_messages (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            date_ms INTEGER NOT NULL DEFAULT 0,
+            message_json TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_tg_server_messages_chat_date
+            ON tg_server_messages (chat_id, date_ms DESC, message_id DESC);
         CREATE TABLE IF NOT EXISTS tg_server_pinned_messages (
             chat_id INTEGER NOT NULL,
             message_id INTEGER NOT NULL,
@@ -264,17 +295,12 @@ pub(crate) fn has_authenticated_server_session(conn: &Connection) -> bool {
     .unwrap_or(false)
 }
 
-pub(crate) fn clear_server_session_and_caches(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "UPDATE tg_fence
-         SET auth_token = NULL, session_user_id = NULL, session_username = NULL,
-             session_first_name = NULL, session_id = NULL, sync_pts = 1
-         WHERE singleton_id = 1",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
+pub(crate) fn clear_server_caches_only(conn: &Connection) -> Result<(), String> {
+    conn.execute("UPDATE tg_fence SET sync_pts = 1 WHERE singleton_id = 1", [])
+        .map_err(|e| e.to_string())?;
     conn.execute_batch(
         "DELETE FROM tg_server_chats;
+         DELETE FROM tg_server_messages;
          DELETE FROM tg_server_pinned_messages;
          DELETE FROM tg_server_drafts;
          DELETE FROM tg_server_folders;
@@ -282,11 +308,27 @@ pub(crate) fn clear_server_session_and_caches(conn: &Connection) -> Result<(), S
          DELETE FROM tg_server_computers;
          DELETE FROM tg_server_remote_sessions;
          DELETE FROM tg_server_mcp_grants;
-         DELETE FROM tg_server_outbox;
-         UPDATE tg_accounts SET is_active = 0;",
+         DELETE FROM tg_server_outbox;",
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub(crate) fn clear_server_session_and_caches(conn: &Connection) -> Result<(), String> {
+    crate::with_savepoint(conn, "sp_clear_server_caches", |conn| {
+        conn.execute(
+            "UPDATE tg_fence
+             SET auth_token = NULL, session_user_id = NULL, session_username = NULL,
+                 session_first_name = NULL, session_id = NULL, sync_pts = 1
+             WHERE singleton_id = 1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        clear_server_caches_only(conn)?;
+        conn.execute("UPDATE tg_accounts SET is_active = 0", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 pub(crate) fn clear_server_session_and_caches_if_token_matches(
@@ -406,6 +448,50 @@ pub(crate) fn insert_opt_u64(
     if let Some(n) = param_u64(params, keys) {
         map.insert(target.to_string(), json!(n));
     }
+}
+
+/// Normalizes any caller-supplied `clientNonce` / `client_nonce` (JSON integer, decimal string,
+/// or legacy non-numeric string) into a positive 63-bit integer in `1..=i64::MAX` matching
+/// `gpui_telegram_server` (`routes/messages.rs:666-685`). Never emits a JSON string.
+pub(crate) fn normalize_client_nonce_value(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(u) = v.as_u64() {
+        if u == 0 {
+            return None;
+        }
+        let clamped = (u & (i64::MAX as u64)).max(1) as i64;
+        return Some(clamped);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return (n > 0).then_some(n);
+        }
+        if let Ok(u) = trimmed.parse::<u64>() {
+            if u == 0 {
+                return None;
+            }
+            let clamped = (u & (i64::MAX as u64)).max(1) as i64;
+            return Some(clamped);
+        }
+        // Deterministic positive 63-bit hash for any non-numeric fallback string so retries match.
+        let digest = Sha256::digest(trimmed.as_bytes());
+        let raw = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let positive = (raw & (i64::MAX as u64)).max(1) as i64;
+        return Some(positive);
+    }
+    None
+}
+
+pub(crate) fn resolve_positive_client_nonce(params: &Value) -> Option<i64> {
+    param_val(params, &["clientNonce", "client_nonce"]).and_then(normalize_client_nonce_value)
 }
 
 pub(crate) fn insert_opt_bool(
@@ -826,25 +912,29 @@ fn handle_auth_rpc_local(
                 return Err(format!("Account '{target_id}' not found"));
             }
 
-            conn.execute("UPDATE tg_accounts SET is_active = 0", [])
-                .map_err(|e| e.to_string())?;
-            conn.execute(
-                "UPDATE tg_accounts SET is_active = 1 WHERE account_id = ?1",
-                params![target_id],
-            )
-            .map_err(|e| e.to_string())?;
-            conn.execute(
-                "UPDATE tg_fence SET generation = generation + 1 WHERE singleton_id = 1",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-            let new_gen: i64 = conn
-                .query_row(
-                    "SELECT generation FROM tg_fence WHERE singleton_id = 1",
-                    [],
-                    |r| r.get(0),
+            let new_gen: i64 = crate::with_savepoint(conn, "sp_account_switch", |conn| {
+                conn.execute("UPDATE tg_accounts SET is_active = 0", [])
+                    .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE tg_accounts SET is_active = 1 WHERE account_id = ?1",
+                    params![target_id],
                 )
-                .unwrap_or(2);
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE tg_fence SET generation = generation + 1 WHERE singleton_id = 1",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                clear_server_caches_only(conn)?;
+                let g: i64 = conn
+                    .query_row(
+                        "SELECT generation FROM tg_fence WHERE singleton_id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(2);
+                Ok(g)
+            })?;
             Ok(json!({
                 "activeAccountId": target_id,
                 "generation": new_gen,
@@ -1902,6 +1992,244 @@ fn handle_server_rpc_inner(
         // 18–54: Chats, Pinning, Rich Messaging, Drafts, Folders, Polls,
         //        Contacts, Media, Search, ChannelStats, Outbox & Sync
         // ------------------------------------------------------------------
+        "getCachedBootstrap" => crate::with_db(db, |conn| {
+            init_schema(conn)?;
+            let max_chats = param_u64(params, &["maxChats", "max_chats", "limit"])
+                .unwrap_or(200)
+                .clamp(1, 1000) as i64;
+            let row: (
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = conn
+                .query_row(
+                    "SELECT server_endpoint, auth_token, session_user_id, session_username, session_first_name, session_id
+                     FROM tg_fence WHERE singleton_id = 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap_or_else(|_| {
+                    (
+                        DEFAULT_DESKTOP_SERVER_URL.into(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                });
+            let has_token = row.1.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            if !has_token {
+                return Ok(json!({
+                    "endpoint": row.0,
+                    "hasAuthToken": false,
+                    "session": Value::Null,
+                    "chats": [],
+                    "folders": [],
+                    "myBots": [],
+                    "fabushiBots": [],
+                    "cached": true,
+                }));
+            }
+
+            let session_val = json!({
+                "user_id": row.2,
+                "username": row.3,
+                "first_name": row.4,
+                "session_id": row.5,
+            });
+
+            let mut chats: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT chat_json FROM tg_server_chats
+                         ORDER BY is_archived ASC, is_pinned DESC, last_message_date_ms DESC, chat_id ASC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![max_chats], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        chats.push(v);
+                    }
+                }
+            }
+
+            let mut folders: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT folder_json FROM tg_server_folders
+                         ORDER BY sort_order ASC, folder_id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        folders.push(v);
+                    }
+                }
+            }
+
+            let mut my_bots: Vec<Value> = Vec::new();
+            let mut fabushi_bots: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT source, bot_json FROM tg_server_bots
+                         ORDER BY updated_at_ms DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for (source, raw) in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if source == "my_bots" {
+                            my_bots.push(v);
+                        } else if source == "fabushi_bots" {
+                            fabushi_bots.push(v);
+                        }
+                    }
+                }
+            }
+
+            Ok(json!({
+                "endpoint": row.0,
+                "hasAuthToken": true,
+                "session": session_val,
+                "chats": chats,
+                "folders": folders,
+                "myBots": my_bots,
+                "fabushiBots": fabushi_bots,
+                "cached": true,
+            }))
+        }),
+
+        "getCachedMessages" => crate::with_db(db, |conn| {
+            init_schema(conn)?;
+            let chat_id = param_i64(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "getCachedMessages requires numeric 'chatId'".to_string())?;
+            let limit = param_u64(params, &["limit"])
+                .unwrap_or(50)
+                .clamp(1, MAX_CACHED_MESSAGES_PER_CHAT as u64) as i64;
+            let topic_id = param_i64(params, &["topicId", "topic_id"]).unwrap_or(0);
+
+            let mut messages: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT message_json FROM (
+                             SELECT message_json, date_ms, message_id
+                             FROM tg_server_messages
+                             WHERE chat_id = ?1
+                             ORDER BY date_ms DESC, message_id DESC
+                             LIMIT ?2
+                         ) ORDER BY date_ms ASC, message_id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![chat_id, limit], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        messages.push(v);
+                    }
+                }
+            }
+
+            let mut pinned_messages: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT pin_json FROM tg_server_pinned_messages
+                         WHERE chat_id = ?1
+                         ORDER BY message_id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![chat_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        pinned_messages.push(v);
+                    }
+                }
+            }
+
+            let draft_val: Value = conn
+                .query_row(
+                    "SELECT draft_json, updated_at_ms FROM tg_server_drafts
+                     WHERE chat_id = ?1 AND topic_id = ?2",
+                    params![chat_id, topic_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .and_then(|(raw, updated_at_ms)| {
+                    serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                        let inner = if let Some(d) = v.get("draft") {
+                            if d.is_null() {
+                                return None;
+                            }
+                            d.clone()
+                        } else {
+                            v
+                        };
+                        if let Some(mut obj) = inner.as_object().cloned() {
+                            obj.entry("updated_at_ms".to_string())
+                                .or_insert_with(|| json!(updated_at_ms));
+                            Some(Value::Object(obj))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(Value::Null);
+
+            Ok(json!({
+                "chat_id": chat_id,
+                "messages": messages,
+                "pinnedMessages": pinned_messages,
+                "draft": draft_val,
+                "cached": true,
+            }))
+        }),
+
+        "cacheMessages" => crate::with_db(db, |conn| {
+            init_schema(conn)?;
+            let chat_id = param_i64(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "cacheMessages requires numeric 'chatId'".to_string())?;
+            let replace = param_bool(params, &["replace"]).unwrap_or(false);
+            let msgs = params
+                .get("messages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "cacheMessages requires 'messages' array".to_string())?;
+            let stored = upsert_server_messages_cache_tx(conn, chat_id, msgs, replace)?;
+            Ok(json!({
+                "chat_id": chat_id,
+                "stored": stored,
+                "cached": true,
+            }))
+        }),
+
         "listChats" => {
             let val = authed_http_json(db, params, "GET", "/api/v1/chats", None, None, 15)?;
             let chats_arr: Vec<Value> = if let Some(arr) = val.as_array() {
@@ -1912,13 +2240,15 @@ fn handle_server_rpc_inner(
                 Vec::new()
             };
             crate::with_db(db, |conn| {
-                let now = chrono::Utc::now().timestamp_millis();
-                conn.execute("DELETE FROM tg_server_chats", [])
-                    .map_err(|e| e.to_string())?;
-                for chat in &chats_arr {
-                    upsert_server_chat_cache(conn, chat, now)?;
-                }
-                Ok(())
+                crate::with_savepoint(conn, "sp_list_chats", |conn| {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    conn.execute("DELETE FROM tg_server_chats", [])
+                        .map_err(|e| e.to_string())?;
+                    for chat in &chats_arr {
+                        upsert_server_chat_cache(conn, chat, now)?;
+                    }
+                    Ok(())
+                })
             })?;
             if val.is_array() {
                 let total = chats_arr.len();
@@ -2180,6 +2510,19 @@ fn handle_server_rpc_inner(
                 format!("/api/v1/chats/{encoded_chat}/messages?{}", qs.join("&"))
             };
             let val = authed_http_json(db, params, "GET", &path, None, None, 15)?;
+            if let Ok(numeric_cid) = chat_id.parse::<i64>() {
+                let msgs_slice = val
+                    .as_array()
+                    .or_else(|| val.get("messages").and_then(Value::as_array));
+                if let Some(msgs) = msgs_slice {
+                    if !msgs.is_empty() {
+                        let _ = crate::with_db(db, |conn| {
+                            let _ = upsert_server_messages_cache_tx(conn, numeric_cid, msgs, false)?;
+                            Ok(())
+                        });
+                    }
+                }
+            }
             if val.is_array() {
                 Ok(json!({ "messages": val }))
             } else {
@@ -2255,12 +2598,9 @@ fn handle_server_rpc_inner(
             }
             insert_opt_str(&mut body, "quote_text", params, &["quoteText", "quote_text"]);
             insert_opt_i64(&mut body, "topic_id", params, &["topicId", "topic_id"]);
-            insert_opt_str(
-                &mut body,
-                "client_nonce",
-                params,
-                &["clientNonce", "client_nonce"],
-            );
+            if let Some(nonce) = resolve_positive_client_nonce(params) {
+                body.insert("client_nonce".into(), json!(nonce));
+            }
             insert_opt_bool(&mut body, "silent", params, &["silent"]);
             insert_opt_i64(
                 &mut body,
@@ -2369,7 +2709,15 @@ fn handle_server_rpc_inner(
                 Some(rev) => format!("/api/v1/chats/{chat_id}/messages/{message_id}?revoke={rev}"),
                 None => format!("/api/v1/chats/{chat_id}/messages/{message_id}"),
             };
-            authed_http_json(db, params, "DELETE", &path, None, None, 15)
+            let val = authed_http_json(db, params, "DELETE", &path, None, None, 15)?;
+            let _ = crate::with_db(db, |conn| {
+                let _ = conn.execute(
+                    "DELETE FROM tg_server_messages WHERE chat_id = ?1 AND message_id = ?2",
+                    params![chat_id, message_id],
+                );
+                Ok(())
+            });
+            Ok(val)
         }
 
         "sendReaction" => {
@@ -2415,7 +2763,7 @@ fn handle_server_rpc_inner(
         "clearChat" => {
             let chat_id = param_i64(params, &["chatId", "chat_id"])
                 .ok_or_else(|| "clearChat requires numeric 'chatId'".to_string())?;
-            authed_http_json(
+            let val = authed_http_json(
                 db,
                 params,
                 "POST",
@@ -2423,7 +2771,15 @@ fn handle_server_rpc_inner(
                 Some(json!({})),
                 None,
                 15,
-            )
+            )?;
+            let _ = crate::with_db(db, |conn| {
+                let _ = conn.execute(
+                    "DELETE FROM tg_server_messages WHERE chat_id = ?1",
+                    params![chat_id],
+                );
+                Ok(())
+            });
+            Ok(val)
         }
 
         "leaveChat" => {
@@ -2439,15 +2795,21 @@ fn handle_server_rpc_inner(
                 15,
             )?;
             crate::with_db(db, |conn| {
-                let _ = conn.execute(
-                    "DELETE FROM tg_server_chats WHERE chat_id = ?1",
-                    params![chat_id],
-                );
-                let _ = conn.execute(
-                    "DELETE FROM tg_server_pinned_messages WHERE chat_id = ?1",
-                    params![chat_id],
-                );
-                Ok(())
+                crate::with_savepoint(conn, "sp_leave_chat", |conn| {
+                    let _ = conn.execute(
+                        "DELETE FROM tg_server_chats WHERE chat_id = ?1",
+                        params![chat_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM tg_server_messages WHERE chat_id = ?1",
+                        params![chat_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM tg_server_pinned_messages WHERE chat_id = ?1",
+                        params![chat_id],
+                    );
+                    Ok(())
+                })
             })?;
             Ok(val)
         }
@@ -2574,13 +2936,15 @@ fn handle_server_rpc_inner(
                 .or_else(|| val.get("folders").and_then(Value::as_array));
             if let Some(arr) = arr_opt {
                 crate::with_db(db, |conn| {
-                    let now = chrono::Utc::now().timestamp_millis();
-                    conn.execute("DELETE FROM tg_server_folders", [])
-                        .map_err(|e| e.to_string())?;
-                    for (idx, folder) in arr.iter().enumerate() {
-                        upsert_server_folder_cache(conn, folder, idx as i64, now)?;
-                    }
-                    Ok(())
+                    crate::with_savepoint(conn, "sp_list_folders", |conn| {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        conn.execute("DELETE FROM tg_server_folders", [])
+                            .map_err(|e| e.to_string())?;
+                        for (idx, folder) in arr.iter().enumerate() {
+                            upsert_server_folder_cache(conn, folder, idx as i64, now)?;
+                        }
+                        Ok(())
+                    })
                 })?;
             }
             if val.is_array() {
@@ -2703,12 +3067,9 @@ fn handle_server_rpc_inner(
             );
             insert_opt_str(&mut body, "solution", params, &["solution"]);
             insert_opt_i64(&mut body, "topic_id", params, &["topicId", "topic_id"]);
-            insert_opt_str(
-                &mut body,
-                "client_nonce",
-                params,
-                &["clientNonce", "client_nonce"],
-            );
+            if let Some(nonce) = resolve_positive_client_nonce(params) {
+                body.insert("client_nonce".into(), json!(nonce));
+            }
 
             authed_http_json(
                 db,
@@ -3262,7 +3623,7 @@ fn handle_server_rpc_inner(
                     "callback_data": callback_data,
                 })),
                 None,
-                15,
+                60,
             )
         }
 
@@ -3368,13 +3729,15 @@ fn handle_server_rpc_inner(
                 Vec::new()
             };
             crate::with_db(db, |conn| {
-                let now = chrono::Utc::now().timestamp_millis();
-                conn.execute("DELETE FROM tg_server_computers", [])
-                    .map_err(|e| e.to_string())?;
-                for node in &nodes_arr {
-                    upsert_server_computer_cache(conn, node, now)?;
-                }
-                Ok(())
+                crate::with_savepoint(conn, "sp_list_computers", |conn| {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    conn.execute("DELETE FROM tg_server_computers", [])
+                        .map_err(|e| e.to_string())?;
+                    for node in &nodes_arr {
+                        upsert_server_computer_cache(conn, node, now)?;
+                    }
+                    Ok(())
+                })
             })?;
             if val.is_array() {
                 Ok(json!({ "computers": nodes_arr }))
@@ -3832,24 +4195,26 @@ fn handle_server_rpc_inner(
                 Vec::new()
             };
             crate::with_db(db, |conn| {
-                let now = chrono::Utc::now().timestamp_millis();
-                conn.execute("DELETE FROM tg_server_remote_sessions", [])
-                    .map_err(|e| e.to_string())?;
-                for sess in &sessions_arr {
-                    if let Some(sid) = sess
-                        .get("session_id")
-                        .or_else(|| sess.get("sessionId"))
-                        .and_then(Value::as_str)
-                    {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO tg_server_remote_sessions (session_id, session_json, updated_at_ms)
-                             VALUES (?1, ?2, ?3)",
-                            params![sid, sess.to_string(), now],
-                        )
+                crate::with_savepoint(conn, "sp_list_remote_sessions", |conn| {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    conn.execute("DELETE FROM tg_server_remote_sessions", [])
                         .map_err(|e| e.to_string())?;
+                    for sess in &sessions_arr {
+                        if let Some(sid) = sess
+                            .get("session_id")
+                            .or_else(|| sess.get("sessionId"))
+                            .and_then(Value::as_str)
+                        {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO tg_server_remote_sessions (session_id, session_json, updated_at_ms)
+                                 VALUES (?1, ?2, ?3)",
+                                params![sid, sess.to_string(), now],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
             if val.is_array() {
                 Ok(json!({ "sessions": sessions_arr }))
@@ -3984,24 +4349,26 @@ fn handle_server_rpc_inner(
                 Vec::new()
             };
             crate::with_db(db, |conn| {
-                let now = chrono::Utc::now().timestamp_millis();
-                conn.execute("DELETE FROM tg_server_mcp_grants", [])
-                    .map_err(|e| e.to_string())?;
-                for g in &grants_arr {
-                    if let Some(fid) = g
-                        .get("family_id")
-                        .or_else(|| g.get("familyId"))
-                        .and_then(Value::as_str)
-                    {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO tg_server_mcp_grants (family_id, grant_json, updated_at_ms)
-                             VALUES (?1, ?2, ?3)",
-                            params![fid, g.to_string(), now],
-                        )
+                crate::with_savepoint(conn, "sp_list_mcp_grants", |conn| {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    conn.execute("DELETE FROM tg_server_mcp_grants", [])
                         .map_err(|e| e.to_string())?;
+                    for g in &grants_arr {
+                        if let Some(fid) = g
+                            .get("family_id")
+                            .or_else(|| g.get("familyId"))
+                            .and_then(Value::as_str)
+                        {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO tg_server_mcp_grants (family_id, grant_json, updated_at_ms)
+                                 VALUES (?1, ?2, ?3)",
+                                params![fid, g.to_string(), now],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
             if val.is_array() {
                 Ok(json!({ "grants": grants_arr }))
@@ -5121,38 +5488,37 @@ fn handle_server_rpc_inner(
                 .ok_or_else(|| "sendChatCallback requires 'chatId'".to_string())?;
             let callback_data = param_str(params, &["callbackData", "callback_data", "data"])
                 .ok_or_else(|| "sendChatCallback requires non-empty 'callbackData'".to_string())?;
+            let message_id = param_i64(params, &["messageId", "message_id"]).unwrap_or(0);
             let mut body = Map::new();
             body.insert("callback_data".into(), Value::String(callback_data.to_string()));
-            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            body.insert("message_id".into(), json!(message_id));
             let enc = url_encode_path_segment(&chat_id);
             let path = format!("/api/v1/chats/{enc}/callback");
-            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 60)?
                 .into_result(&path)
         }
 
         "queryBotInline" => {
             let bot_username = param_str(params, &["botUsername", "bot_username", "bot"])
                 .ok_or_else(|| "queryBotInline requires 'botUsername'".to_string())?;
+            let clean_bot = bot_username.trim().trim_start_matches('@');
             let query = params
                 .get("query")
                 .or_else(|| params.get("q"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let mut body = Map::new();
-            body.insert("bot_username".into(), Value::String(bot_username.to_string()));
-            body.insert("query".into(), Value::String(query.to_string()));
-            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
-            insert_opt_str(&mut body, "offset", params, &["offset"]);
-            authed_http_status_no_wipe(
-                db,
-                params,
-                "POST",
-                "/api/v1/bots/inline-query",
-                Some(Value::Object(body)),
-                &[],
-                20,
-            )?
-            .into_result("/api/v1/bots/inline-query")
+            let offset = param_str(params, &["offset"]).unwrap_or("");
+            let mut qs = vec![
+                format!("bot_username={}", url_encode_query(clean_bot)),
+                format!("query={}", url_encode_query(query)),
+                format!("offset={}", url_encode_query(offset)),
+            ];
+            if let Some(cid) = param_i64(params, &["chatId", "chat_id"]) {
+                qs.push(format!("chat_id={cid}"));
+            }
+            let path = format!("/api/v1/bots/inline-query?{}", qs.join("&"));
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 20)?
+                .into_result(&path)
         }
 
         other => Err(format!("Unsupported telegram.server method: {other}")),
@@ -6085,8 +6451,16 @@ fn handle_flush_outbox(db: &Mutex<Connection>) -> Result<Value, String> {
     let mut saw_401 = false;
 
     for (seq, raw_payload) in &pending {
-        let payload_val: Value =
+        let mut payload_val: Value =
             serde_json::from_str(raw_payload).unwrap_or_else(|_| json!({ "raw": raw_payload }));
+        if let Some(obj) = payload_val.as_object_mut() {
+            let raw_nonce = obj.remove("clientNonce").or_else(|| obj.remove("client_nonce"));
+            if let Some(v) = raw_nonce {
+                if let Some(n) = normalize_client_nonce_value(&v) {
+                    obj.insert("client_nonce".into(), json!(n));
+                }
+            }
+        }
         let body = if payload_val.get("chat_id").is_some() {
             payload_val
         } else {
@@ -6123,42 +6497,45 @@ fn handle_flush_outbox(db: &Mutex<Connection>) -> Result<Value, String> {
         }
     }
 
-    // Phase 3: write-through SQLite updates under brief lock
+    // Phase 3: write-through SQLite updates under brief batched savepoint
     let (flushed_count, failed_count, remaining) = crate::with_db(db, |conn| {
-        if saw_401 {
-            if let Some(ref failed_tok) = tok {
-                let _ = clear_server_session_and_caches_if_token_matches(conn, failed_tok);
-            }
-        }
-        let mut flushed_count = 0usize;
-        let mut failed_count = 0usize;
-        for (seq, res) in results {
-            match res {
-                Ok(remote_id) => {
-                    conn.execute(
-                        "UPDATE tg_server_outbox SET flushed = 1, remote_id = ?1, flushed_at_ms = ?2 WHERE seq = ?3",
-                        params![remote_id, chrono::Utc::now().timestamp_millis(), seq],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    flushed_count += 1;
-                }
-                Err(_) => {
-                    let _ = conn.execute(
-                        "UPDATE tg_server_outbox SET retry_count = retry_count + 1 WHERE seq = ?1",
-                        params![seq],
-                    );
-                    failed_count += 1;
+        crate::with_savepoint(conn, "sp_flush_outbox", |conn| {
+            if saw_401 {
+                if let Some(ref failed_tok) = tok {
+                    let _ = clear_server_session_and_caches_if_token_matches(conn, failed_tok);
                 }
             }
-        }
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM tg_server_outbox WHERE flushed = 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        Ok((flushed_count, failed_count, remaining))
+            let mut flushed_count = 0usize;
+            let mut failed_count = 0usize;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for (seq, res) in results {
+                match res {
+                    Ok(remote_id) => {
+                        conn.execute(
+                            "UPDATE tg_server_outbox SET flushed = 1, remote_id = ?1, flushed_at_ms = ?2 WHERE seq = ?3",
+                            params![remote_id, now_ms, seq],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        flushed_count += 1;
+                    }
+                    Err(_) => {
+                        let _ = conn.execute(
+                            "UPDATE tg_server_outbox SET retry_count = retry_count + 1 WHERE seq = ?1",
+                            params![seq],
+                        );
+                        failed_count += 1;
+                    }
+                }
+            }
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM tg_server_outbox WHERE flushed = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            Ok((flushed_count, failed_count, remaining))
+        })
     })?;
 
     if flushed_count == 0 && failed_count > 0 {
@@ -6205,7 +6582,9 @@ fn handle_sync_difference(db: &Mutex<Connection>, params: &Value) -> Result<Valu
             "snapshot_required": false,
             "onlineReachable": false,
             "ingestedMessages": 0,
+            "new_messages": [],
             "messages": [],
+            "other_updates": [],
             "updates": [],
         }));
     }
@@ -6241,55 +6620,122 @@ fn handle_sync_difference(db: &Mutex<Connection>, params: &Value) -> Result<Valu
         }
     };
 
-    let remote_updates = val
+    let raw_updates = val
         .get("updates")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let remote_messages = val
+    let raw_other_updates = val
+        .get("other_updates")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let raw_messages = val
         .get("messages")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let raw_new_messages = val
+        .get("new_messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    // Merge updates + other_updates and messages + new_messages (deduplicating messages cleanly).
+    let mut merged_updates: Vec<Value> =
+        Vec::with_capacity(raw_updates.len() + raw_other_updates.len());
+    merged_updates.extend(raw_updates);
+    merged_updates.extend(raw_other_updates.iter().cloned());
+
+    let mut merged_messages: Vec<Value> =
+        Vec::with_capacity(raw_messages.len() + raw_new_messages.len());
+    let mut seen_msg_keys: HashSet<(String, String)> = HashSet::new();
+    for msg in raw_new_messages.into_iter().chain(raw_messages.into_iter()) {
+        let cid_k = param_id_string(&msg, &["chat_id", "chatId", "conversationId"])
+            .unwrap_or_else(|| "0".to_string());
+        let mid_k = param_id_string(&msg, &["id", "message_id", "messageId"]).unwrap_or_default();
+        if !mid_k.is_empty() && !seen_msg_keys.insert((cid_k, mid_k)) {
+            continue;
+        }
+        merged_messages.push(msg);
+    }
+
     let now = chrono::Utc::now().timestamp_millis();
+    let fallback_chat_id = param_i64(&val, &["chat_id", "chatId"])
+        .or_else(|| param_i64(params, &["chatId", "chat_id"]));
 
     let (ingested_messages, next_pts) = crate::with_db(db, |conn| {
-        let mut ingested = 0usize;
-        for upd in &remote_updates {
-            let utype = upd
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("messageAdded");
-            if utype == "messageAdded"
-                || utype == "NewMessage"
-                || upd.get("text").is_some()
-                || upd.get("message").is_some()
-            {
-                let m_obj = upd.get("message").unwrap_or(upd);
-                if ingest_sync_item(conn, m_obj, now)? {
-                    ingested += 1;
+        crate::with_savepoint(conn, "sp_sync_diff", |conn| {
+            let mut ingested = 0usize;
+            let mut by_chat: HashMap<i64, Vec<Value>> = HashMap::new();
+
+            let mut collect_cache_msg = |candidate: &Value| {
+                if let Some(cid) =
+                    param_i64(candidate, &["chat_id", "chatId", "conversationId"])
+                        .or(fallback_chat_id)
+                {
+                    if param_i64(candidate, &["id", "message_id", "messageId"])
+                        .filter(|&mid| mid > 0)
+                        .is_some()
+                    {
+                        by_chat.entry(cid).or_default().push(candidate.clone());
+                    }
+                }
+            };
+
+            for upd in &merged_updates {
+                // Support canonical PtsUpdate { chat_id, pts, event: { type: "NewMessage"|"EditMessage", data: MessageItem } },
+                // UpdateEvent { type: "NewMessage"|"EditMessage", data: MessageItem },
+                // or legacy flat { type: "messageAdded", message: {...} } / flat message object.
+                let event_obj = upd.get("event").unwrap_or(upd);
+                let utype = event_obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("messageAdded");
+                if utype == "messageAdded"
+                    || utype == "NewMessage"
+                    || utype == "EditMessage"
+                    || event_obj.get("text").is_some()
+                    || event_obj.get("message").is_some()
+                    || event_obj.get("content").is_some()
+                {
+                    let m_obj = event_obj
+                        .get("data")
+                        .filter(|v| v.is_object())
+                        .or_else(|| event_obj.get("message").filter(|v| v.is_object()))
+                        .unwrap_or(event_obj);
+                    if ingest_sync_item(conn, m_obj, now)? {
+                        ingested += 1;
+                    }
+                    collect_cache_msg(m_obj);
                 }
             }
-        }
-        for msg in &remote_messages {
-            if ingest_sync_item(conn, msg, now)? {
-                ingested += 1;
+            for msg in &merged_messages {
+                if ingest_sync_item(conn, msg, now)? {
+                    ingested += 1;
+                }
+                collect_cache_msg(msg);
             }
-        }
 
-        let next_pts = val
-            .get("new_pts")
-            .or_else(|| val.get("newPts"))
-            .or_else(|| val.get("current_pts"))
-            .or_else(|| val.get("pts"))
-            .and_then(Value::as_i64)
-            .unwrap_or(req_pts + (remote_updates.len() + remote_messages.len()) as i64);
-        conn.execute(
-            "UPDATE tg_fence SET sync_pts = ?1 WHERE singleton_id = 1",
-            params![next_pts],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((ingested, next_pts))
+            // Write-through all recovered numeric-chat messages into tg_server_messages.
+            for (cid, msgs) in by_chat {
+                let _ = upsert_server_messages_cache_inner(conn, cid, &msgs, false, now)?;
+            }
+
+            let next_pts = val
+                .get("new_pts")
+                .or_else(|| val.get("newPts"))
+                .or_else(|| val.get("current_pts"))
+                .or_else(|| val.get("pts"))
+                .and_then(Value::as_i64)
+                .unwrap_or(req_pts + (merged_updates.len() + merged_messages.len()) as i64);
+            conn.execute(
+                "UPDATE tg_fence SET sync_pts = ?1 WHERE singleton_id = 1",
+                params![next_pts],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((ingested, next_pts))
+        })
     })?;
 
     let current_pts = val
@@ -6308,7 +6754,8 @@ fn handle_sync_difference(db: &Mutex<Connection>, params: &Value) -> Result<Valu
     Ok(json!({
         "endpoint": ep,
         "previousPts": stored_pts,
-        "pts": req_pts,
+        "pts": next_pts,
+        "requestedPts": req_pts,
         "newPts": next_pts,
         "new_pts": next_pts,
         "current_pts": current_pts,
@@ -6316,8 +6763,10 @@ fn handle_sync_difference(db: &Mutex<Connection>, params: &Value) -> Result<Valu
         "snapshot_required": snapshot_required,
         "onlineReachable": true,
         "ingestedMessages": ingested_messages,
-        "messages": remote_messages,
-        "updates": remote_updates,
+        "new_messages": merged_messages,
+        "messages": merged_messages,
+        "other_updates": raw_other_updates,
+        "updates": merged_updates,
     }))
 }
 
@@ -6328,18 +6777,124 @@ fn ingest_sync_item(conn: &Connection, m_obj: &Value, now: i64) -> Result<bool, 
         .unwrap_or_else(|| format!("sync_msg_{}", uuid::Uuid::new_v4().simple()));
     let sender_id = param_id_string(m_obj, &["senderId", "sender_id", "fromId", "from_id"])
         .unwrap_or_else(|| "remote:peer".to_string());
+    // Spec R2 / BC-2: check canonical MessageContent::Text `/content/data/text` (String)
+    // BEFORE/ALONGSIDE legacy nested `/content/data/text/text`.
     let text = m_obj
         .get("text")
         .and_then(Value::as_str)
-        .or_else(|| m_obj.pointer("/content/data/text/text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            m_obj
+                .pointer("/content/data/text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            m_obj
+                .pointer("/content/data/text/text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| m_obj.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            m_obj
+                .pointer("/content/data/caption")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("");
-    let ts = param_i64(m_obj, &["createdAtMs", "date_ms", "created_at_ms"]).unwrap_or(now);
+    let ts = extract_message_date_ms(m_obj, now);
     if !text.is_empty() {
         crate::messaging::ingest_synced_message(conn, &conv_id, &msg_id, &sender_id, text, ts)?;
         Ok(true)
     } else {
         Ok(false)
     }
+}
+
+fn extract_message_date_ms(m_obj: &Value, fallback_ms: i64) -> i64 {
+    if let Some(ms) = param_i64(m_obj, &["date_ms", "created_at_ms", "createdAtMs", "timestamp_ms"])
+        .filter(|&v| v > 0)
+    {
+        return ms;
+    }
+    if let Some(ts) = param_i64(m_obj, &["timestamp", "date"]).filter(|&v| v > 0) {
+        return if ts < 10_000_000_000 {
+            ts.saturating_mul(1000)
+        } else {
+            ts
+        };
+    }
+    if let Some(date_str) = m_obj.get("date").and_then(Value::as_str).map(str::trim) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(date_str) {
+            return dt.timestamp_millis();
+        }
+    }
+    fallback_ms
+}
+
+fn upsert_server_messages_cache_tx(
+    conn: &Connection,
+    chat_id: i64,
+    messages: &[Value],
+    replace: bool,
+) -> Result<usize, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    crate::with_savepoint(conn, "sp_cache_messages", |conn| {
+        upsert_server_messages_cache_inner(conn, chat_id, messages, replace, now)
+    })
+}
+
+fn upsert_server_messages_cache_inner(
+    conn: &Connection,
+    chat_id: i64,
+    messages: &[Value],
+    replace: bool,
+    now: i64,
+) -> Result<usize, String> {
+    if replace {
+        conn.execute(
+            "DELETE FROM tg_server_messages WHERE chat_id = ?1",
+            params![chat_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut stored = 0usize;
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO tg_server_messages
+                 (chat_id, message_id, date_ms, message_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| e.to_string())?;
+        for msg in messages {
+            let Some(msg_id) =
+                param_i64(msg, &["id", "message_id", "messageId"]).filter(|&id| id > 0)
+            else {
+                continue;
+            };
+            let date_ms = extract_message_date_ms(msg, now);
+            stmt.execute(params![chat_id, msg_id, date_ms, msg.to_string(), now])
+                .map_err(|e| e.to_string())?;
+            stored += 1;
+        }
+    }
+    if stored > 0 {
+        conn.execute(
+            "DELETE FROM tg_server_messages
+             WHERE chat_id = ?1
+               AND message_id NOT IN (
+                   SELECT message_id FROM tg_server_messages
+                   WHERE chat_id = ?1
+                   ORDER BY date_ms DESC, message_id DESC
+                   LIMIT ?2
+               )",
+            params![chat_id, MAX_CACHED_MESSAGES_PER_CHAT],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(stored)
 }
 
 // ============================================================================
@@ -6455,37 +7010,39 @@ fn sync_pinned_messages_cache(
     chat_id: i64,
     val: &Value,
 ) -> Result<(), String> {
-    let now = chrono::Utc::now().timestamp_millis();
-    conn.execute(
-        "DELETE FROM tg_server_pinned_messages WHERE chat_id = ?1",
-        params![chat_id],
-    )
-    .map_err(|e| e.to_string())?;
+    crate::with_savepoint(conn, "sp_sync_pins", |conn| {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "DELETE FROM tg_server_pinned_messages WHERE chat_id = ?1",
+            params![chat_id],
+        )
+        .map_err(|e| e.to_string())?;
 
-    if let Some(pins) = val.get("pins").and_then(Value::as_array) {
-        for pin in pins {
-            if let Some(mid) = param_i64(pin, &["message_id", "messageId", "id"]) {
-                conn.execute(
-                    "INSERT OR REPLACE INTO tg_server_pinned_messages (chat_id, message_id, pin_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![chat_id, mid, pin.to_string(), now],
-                )
-                .map_err(|e| e.to_string())?;
+        if let Some(pins) = val.get("pins").and_then(Value::as_array) {
+            for pin in pins {
+                if let Some(mid) = param_i64(pin, &["message_id", "messageId", "id"]) {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tg_server_pinned_messages (chat_id, message_id, pin_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![chat_id, mid, pin.to_string(), now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        } else if let Some(ids) = val.get("pinned_message_ids").and_then(Value::as_array) {
+            for id_v in ids {
+                if let Some(mid) = id_v.as_i64() {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tg_server_pinned_messages (chat_id, message_id, pin_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![chat_id, mid, json!({ "message_id": mid }).to_string(), now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
         }
-    } else if let Some(ids) = val.get("pinned_message_ids").and_then(Value::as_array) {
-        for id_v in ids {
-            if let Some(mid) = id_v.as_i64() {
-                conn.execute(
-                    "INSERT OR REPLACE INTO tg_server_pinned_messages (chat_id, message_id, pin_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![chat_id, mid, json!({ "message_id": mid }).to_string(), now],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn upsert_server_folder_cache(
@@ -6528,20 +7085,22 @@ fn replace_server_bots_cache(
     source: &str,
     bots: &[Value],
 ) -> Result<(), String> {
-    let now = chrono::Utc::now().timestamp_millis();
-    conn.execute("DELETE FROM tg_server_bots WHERE source = ?1", params![source])
-        .map_err(|e| e.to_string())?;
-    for bot in bots {
-        if let Some(key) = bot_cache_key(source, bot) {
-            conn.execute(
-                "INSERT OR REPLACE INTO tg_server_bots (bot_key, source, bot_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![key, source, bot.to_string(), now],
-            )
+    crate::with_savepoint(conn, "sp_replace_bots", |conn| {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute("DELETE FROM tg_server_bots WHERE source = ?1", params![source])
             .map_err(|e| e.to_string())?;
+        for bot in bots {
+            if let Some(key) = bot_cache_key(source, bot) {
+                conn.execute(
+                    "INSERT OR REPLACE INTO tg_server_bots (bot_key, source, bot_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![key, source, bot.to_string(), now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn upsert_server_bot_cache(conn: &Connection, source: &str, bot: &Value) -> Result<(), String> {
@@ -6845,12 +7404,11 @@ pub(crate) fn authed_http_text(
         init_schema(conn)?;
         require_server_auth(conn, params)
     })?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(read_timeout_secs))
-        .build();
+    let agent = shared_http_agent();
     let url = format!("{ep}{path}");
-    let mut req = agent.request(method, &url);
+    let mut req = agent
+        .request(method, &url)
+        .timeout(Duration::from_secs(read_timeout_secs.max(1)));
     if !tok.is_empty() {
         req = req.set("Authorization", &format!("Bearer {tok}"));
         if tok.starts_with("fb_sk_") {
@@ -6891,11 +7449,10 @@ fn desktop_http_json_status(
     opts: &HttpOptions<'_>,
     body: Option<Value>,
 ) -> Result<HttpStatusOutcome, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(opts.read_timeout_secs))
-        .build();
-    let mut req = agent.request(method, url);
+    let agent = shared_http_agent();
+    let mut req = agent
+        .request(method, url)
+        .timeout(Duration::from_secs(opts.read_timeout_secs.max(1)));
     if let Some(tok) = opts.bearer_token.filter(|s| !s.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -6950,11 +7507,10 @@ fn desktop_http_bytes_status_capped(
     max_bytes: u64,
     read_timeout_secs: u64,
 ) -> Result<MediaBytesOutcome, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(read_timeout_secs))
-        .build();
-    let mut req = agent.get(url);
+    let agent = shared_http_agent();
+    let mut req = agent
+        .get(url)
+        .timeout(Duration::from_secs(read_timeout_secs.max(1)));
     if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -7017,11 +7573,10 @@ fn desktop_http_json_ext(
     opts: &HttpOptions<'_>,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(opts.read_timeout_secs))
-        .build();
-    let mut req = agent.request(method, url);
+    let agent = shared_http_agent();
+    let mut req = agent
+        .request(method, url)
+        .timeout(Duration::from_secs(opts.read_timeout_secs.max(1)));
     if let Some(tok) = opts.bearer_token.filter(|s| !s.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -7061,11 +7616,10 @@ fn desktop_http_bytes(
     bearer_token: Option<&str>,
     read_timeout_secs: u64,
 ) -> Result<(Vec<u8>, String, Option<String>), String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(read_timeout_secs))
-        .build();
-    let mut req = agent.get(url);
+    let agent = shared_http_agent();
+    let mut req = agent
+        .get(url)
+        .timeout(Duration::from_secs(read_timeout_secs.max(1)));
     if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }

@@ -355,6 +355,7 @@ class MockGpuiTelegramServer : AutoCloseable {
     private val marketplaceConnections = LinkedHashMap<String, JSONObject>()
     // M3 / Desktop v2.2.6+ additive mock state
     @Volatile var extraRouteHandler: ((RecordedRequest, MockSession?) -> HttpResult?)? = null
+    @Volatile var overrideRouteHandler: ((RecordedRequest, MockSession?) -> HttpResult?)? = null
     @Volatile var e2eeSupported: Boolean = true
     @Volatile var e2eeInitSafetyFingerprint: JSONObject? = null
     @Volatile var serverTranslateEnabled: Boolean = false
@@ -523,6 +524,56 @@ class MockGpuiTelegramServer : AutoCloseable {
         wsClients.filter { it.path == "/api/v1/ws" }.forEach { client ->
             runCatching { client.sendText(json) }
         }
+    }
+
+    /**
+     * Pushes a canonical `gpui_telegram_server` `WsServerFrame::PtsPush` containing
+     * `UpdateEvent::NewMessage` or `UpdateEvent::EditMessage` with `MessageContent::Text`
+     * (`content.data.text` as String, NO top-level `text` and NO `sender_name`).
+     */
+    fun pushCanonicalTextPtsPush(
+        chatId: Long,
+        messageId: Long,
+        senderId: Long,
+        text: String,
+        isEdit: Boolean = false,
+        pts: Long = ++currentPts,
+        dateMs: Long = System.currentTimeMillis(),
+    ) {
+        val msgObj = JSONObject()
+            .put("id", messageId)
+            .put("chat_id", chatId)
+            .put("sender_id", senderId)
+            .put("date", dateMs / 1000L)
+            .put("date_ms", dateMs)
+            .put("is_outgoing", false)
+            .put(
+                "content",
+                JSONObject()
+                    .put("type", "Text")
+                    .put(
+                        "data",
+                        JSONObject()
+                            .put("text", text)
+                            .put("entities", JSONArray()),
+                    ),
+            )
+        val frame = JSONObject()
+            .put("type", "PtsPush")
+            .put(
+                "payload",
+                JSONObject()
+                    .put("chat_id", chatId)
+                    .put("pts", pts)
+                    .put("pts_count", 1)
+                    .put(
+                        "event",
+                        JSONObject()
+                            .put("type", if (isEdit) "EditMessage" else "NewMessage")
+                            .put("data", msgObj),
+                    ),
+            )
+        pushWsEvent(frame.toString())
     }
 
     fun pushAgentWsMessage(json: String) {
@@ -859,7 +910,12 @@ class MockGpuiTelegramServer : AutoCloseable {
         return sess
     }
 
-    private fun dispatchHttp(req: RecordedRequest): HttpResult = synchronized(stateLock) {
+    private fun dispatchHttp(req: RecordedRequest): HttpResult {
+        overrideRouteHandler?.let { handler ->
+            val sess = synchronized(stateLock) { authenticate(req) }
+            handler(req, sess)?.let { return it }
+        }
+        return synchronized(stateLock) {
         val path = req.path
         val method = req.method
         val body = req.bodyJsonOrNull() ?: JSONObject()
@@ -1480,11 +1536,17 @@ class MockGpuiTelegramServer : AutoCloseable {
             }
         }
 
-        // Send Message (idempotent by client_nonce!)
+        // Send Message (strict real-server positive integer client_nonce 1..=i64::MAX + idempotent dedup)
         if (method == "POST" && path == "/api/v1/messages/send") {
             val cid = body.optLong("chat_id", 0L)
             if (cid <= 0L) return@synchronized HttpResult.error(400, "invalid", "chat_id required")
-            val nonce = body.optString("client_nonce").ifBlank { null }
+            val nonce: String? = if (body.has("client_nonce") && !body.isNull("client_nonce")) {
+                val numNonce = body.opt("client_nonce") as? Number
+                if (numNonce == null || numNonce.toLong() <= 0L || (numNonce !is Int && numNonce !is Long)) {
+                    return@synchronized HttpResult.error(400, "invalid_nonce", "client_nonce must be a positive integer")
+                }
+                numNonce.toLong().toString()
+            } else null
             val list = messagesByChat.computeIfAbsent(cid) { mutableListOf() }
             if (nonce != null) {
                 val existing = list.firstOrNull { it.clientNonce == nonce }
@@ -2718,7 +2780,22 @@ class MockGpuiTelegramServer : AutoCloseable {
 
         extraRouteHandler?.invoke(req, session)?.let { return@synchronized it }
 
+        // Default Bot Inline Query fallback (canonical gpui_telegram_server GET /api/v1/bots/inline-query)
+        if (method == "GET" && path == "/api/v1/bots/inline-query") {
+            val botUsername = req.queryParam("bot_username").orEmpty().trimStart('@')
+            val q = req.queryParam("query").orEmpty()
+            val results = JSONArray().put(
+                JSONObject()
+                    .put("id", "inline-$botUsername-1")
+                    .put("title", "Result for $q")
+                    .put("description", "@$botUsername")
+                    .put("send_text", if (q.isNotBlank()) "[$botUsername] $q" else "[$botUsername]"),
+            )
+            return@synchronized HttpResult.json(JSONObject().put("results", results))
+        }
+
         HttpResult.error(404, "not_found", "Unhandled route $method $path")
+        }
     }
 
     // ---- JSON Serializers ----
@@ -2769,7 +2846,10 @@ class MockGpuiTelegramServer : AutoCloseable {
         .put("reactions", reactionsToJson(m))
         .apply {
             m.replyTo?.let { put("reply_to", it) }
-            m.clientNonce?.let { put("client_nonce", it) }
+            m.clientNonce?.let { n ->
+                val asLong = n.toLongOrNull()
+                if (asLong != null && asLong > 0L) put("client_nonce", asLong) else put("client_nonce", n)
+            }
             m.fileId?.let { put("file_id", it) }
             m.filename?.let { put("filename", it) }
             m.mimeType?.let { put("mime_type", it) }

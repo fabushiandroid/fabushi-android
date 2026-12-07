@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -480,43 +479,26 @@ fun BillingSubscriptionHubScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.sheetBg)
-            .statusBarsPadding()
+            .background(palette.insetGroupedCanvasBg)
             .navigationBarsPadding()
             .testTag("billing-subscription-hub-screen"),
     ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(onClick = onBack) {
-                TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 20.dp)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isZh) "订阅套餐与多通道计费" else "Subscriptions & Billing",
-                    color = palette.primaryText,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = if (bs.lastSyncedAtMs > 0L) {
-                        "${bs.activePlanId.uppercase(Locale.ROOT)} · ${bs.subscriptionStatus}"
-                    } else {
-                        if (isZh) "等待从服务器同步真实计费状态" else "Awaiting live billing sync"
-                    },
-                    color = palette.groupedSecondaryText,
-                    fontSize = 11.sp,
-                )
-            }
-            IconButton(onClick = onRefresh) {
-                TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
-            }
-        }
+        TelegramNavHeader(
+            title = if (isZh) "订阅套餐与计费" else "Subscriptions & Billing",
+            subtitle = if (bs.lastSyncedAtMs > 0L) {
+                "${bs.activePlanId.uppercase(Locale.ROOT)} · ${bs.subscriptionStatus}"
+            } else {
+                if (isZh) "等待从服务器同步真实计费状态" else "Awaiting live billing sync"
+            },
+            backLabel = if (isZh) "返回" else "Back",
+            onBack = onBack,
+            trailingContent = {
+                IconButton(onClick = onRefresh) {
+                    TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.topBarActionColor, size = 20.dp)
+                }
+            },
+        )
+        Spacer(Modifier.height(4.dp))
 
         // Section Tabs
         Row(
@@ -592,8 +574,7 @@ fun BillingSubscriptionHubScreen(
                         val zeroOrNeg = isZeroOrNegativeBalance(bs.creditBalanceCents)
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.7.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -696,8 +677,7 @@ fun BillingSubscriptionHubScreen(
                         val effectiveWindows = bs.goUsageWindows.ifEmpty { bs.allowanceWindows }
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.7.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("billing-live-go-usage-card"),
@@ -798,8 +778,7 @@ fun BillingSubscriptionHubScreen(
                                     val active = selectedRail == rail
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
-                                        color = if (active) palette.primaryAccent else palette.groupedRowBg,
-                                        border = BorderStroke(0.6.dp, if (active) palette.primaryAccent else palette.groupedBorder),
+                                        color = if (active) palette.primaryAccent else palette.insetCardBg,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
                                             .clickable { selectedRail = rail },
@@ -854,12 +833,9 @@ fun BillingSubscriptionHubScreen(
                             val isFree = plan.id.equals("free", ignoreCase = true)
 
                             Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(
-                                    width = if (isCurrent) 1.4.dp else 0.6.dp,
-                                    color = if (isCurrent) palette.primaryAccent else palette.groupedBorder,
-                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.insetCardBg,
+                                border = if (isCurrent) BorderStroke(1.5.dp, palette.primaryAccent) else null,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(
@@ -996,8 +972,7 @@ fun BillingSubscriptionHubScreen(
                     item {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1166,8 +1141,7 @@ fun BillingSubscriptionHubScreen(
                             else (budget.spentCents.toFloat() / budget.monthlyLimitCents.toFloat()).coerceIn(0f, 1f)
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                                color = palette.insetCardBg,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1242,8 +1216,7 @@ fun BillingSubscriptionHubScreen(
                         items(bs.apiKeys, key = { "key-${it.id}" }) { key ->
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(0.6.dp, palette.groupedBorder),
+                                color = palette.insetCardBg,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -1304,8 +1277,7 @@ fun BillingSubscriptionHubScreen(
                     items(bs.byokProviders, key = { "byok-${it.slug}" }) { prov ->
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
@@ -1330,8 +1302,7 @@ fun BillingSubscriptionHubScreen(
                     item {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = palette.groupedRowBg,
-                            border = BorderStroke(0.6.dp, palette.groupedBorder),
+                            color = palette.insetCardBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

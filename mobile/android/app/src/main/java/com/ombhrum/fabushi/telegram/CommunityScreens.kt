@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,7 +33,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -1182,6 +1181,20 @@ fun CommunityHubScreen(
         onShowToast(if (isZh) "已复制到剪贴板" else "Copied to clipboard")
     }
 
+    val basePalette = LocalTelegramPalette.current
+    val communityHeaderPalette = remember(basePalette, colors, cs.themeMode) {
+        basePalette.copy(
+            isDark = cs.themeMode != CommunityThemeMode.LIGHT,
+            frostedBarBg = colors.surface,
+            frostedBarDivider = colors.border,
+            topBarBackground = colors.surface,
+            topBarContent = colors.textPrimary,
+            topBarSubtitle = colors.textSecondary,
+            topBarActionColor = colors.accent,
+            primaryAccent = colors.accent,
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1191,92 +1204,102 @@ fun CommunityHubScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Top Bar with Back, Title, Live indicator, Algo-Prefs, Light/Dim/Dark switcher & Compose CTA
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface)
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                IconButton(
-                    onClick = {
+            CompositionLocalProvider(LocalTelegramPalette provides communityHeaderPalette) {
+                TelegramNavHeader(
+                    title = when {
+                        activeThreadUri != null -> if (isZh) "帖子详情" else "Post Thread"
+                        activeProfileActor != null -> "@${activeProfileActor!!.trimStart('@')}"
+                        else -> if (isZh) "Bluesky 社区" else "Community"
+                    },
+                    subtitle = "ATProto · ${cs.activeTab.uppercase(Locale.ROOT)}",
+                    backLabel = if (isZh) "返回" else "Back",
+                    onBack = {
                         when {
                             activeThreadUri != null -> activeThreadUri = null
                             activeProfileActor != null -> activeProfileActor = null
                             else -> onBack()
                         }
                     },
-                ) {
-                    TelegramIcon(TelegramGlyph.BACK, tint = colors.textPrimary, size = 20.dp)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = when {
-                                activeThreadUri != null -> if (isZh) "帖子详情" else "Post Thread"
-                                activeProfileActor != null -> "@${activeProfileActor!!.trimStart('@')}"
-                                else -> if (isZh) "Bluesky 社区" else "Community"
-                            },
-                            color = colors.textPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        // R13: Live refresh indicator on WS `community_event`
-                        if (cs.liveEventCount > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color(0xFF1F8F5F).copy(alpha = 0.16f),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        onRefreshFeeds()
-                                        onLoadFeed(cs.activeFeedUri, null, false, null)
-                                    }
-                                    .testTag("community-live-event-indicator"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(0xFF2ECC71)),
-                                    )
-                                    Text(
-                                        text = if (isZh) "实时+${cs.liveEventCount}" else "Live +${cs.liveEventCount}",
-                                        color = Color(0xFF2ECC71),
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
+                    showBottomDivider = false,
+                    trailingContent = {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    composerReplyUri = null
+                                    composerQuoteUri = null
+                                    showComposer = true
                                 }
+                                .testTag("community-compose-button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                TelegramIcon(TelegramGlyph.PLUS, tint = colors.onAccent, size = 14.dp)
+                                Text(
+                                    text = if (isZh) "发帖" else "Post",
+                                    color = colors.onAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
                         }
-                    }
-                    Text(
-                        text = "ATProto · ${cs.activeTab.uppercase(Locale.ROOT)} · ${cs.themeMode.wire.uppercase(Locale.ROOT)}",
-                        color = colors.textSecondary,
-                        fontSize = 11.sp,
-                    )
-                }
+                    },
+                )
+            }
 
+            // Compact Community Controls Strip: Live indicator, Algo-Prefs & Light/Dim/Dark switcher
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (cs.liveEventCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFF1F8F5F).copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                onRefreshFeeds()
+                                onLoadFeed(cs.activeFeedUri, null, false, null)
+                            }
+                            .testTag("community-live-event-indicator"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF2ECC71)),
+                            )
+                            Text(
+                                text = if (isZh) "实时+${cs.liveEventCount}" else "Live +${cs.liveEventCount}",
+                                color = Color(0xFF2ECC71),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
                 // R13: Algo-Prefs Tuner Trigger
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = colors.surfaceElevated,
-                    border = BorderStroke(0.6.dp, colors.border),
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
@@ -1288,17 +1311,15 @@ fun CommunityHubScreen(
                     Text(
                         text = if (isZh) "算法" else "Algo",
                         color = colors.accent,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
-
                 // Independent Light / Dim / Dark Theme Switcher Pill
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = colors.surfaceElevated,
-                    border = BorderStroke(0.6.dp, colors.border),
                     modifier = Modifier.testTag("community-theme-switcher"),
                 ) {
                     Row(modifier = Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1326,35 +1347,8 @@ fun CommunityHubScreen(
                         }
                     }
                 }
-
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = colors.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            composerReplyUri = null
-                            composerQuoteUri = null
-                            showComposer = true
-                        }
-                        .testTag("community-compose-button"),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        TelegramIcon(TelegramGlyph.PLUS, tint = colors.onAccent, size = 14.dp)
-                        Text(
-                            text = if (isZh) "发帖" else "Post",
-                            color = colors.onAccent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
             }
-            HorizontalDivider(color = colors.border, thickness = 0.6.dp)
+            HorizontalDivider(color = colors.border, thickness = 0.5.dp)
 
             if (activeThreadUri != null) {
                 // Thread View

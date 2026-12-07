@@ -95,7 +95,7 @@ fun OpenBotAppearanceStudioContent(
         val previewCanvas = if (cur.hasActiveBackdrop) {
             resolveWashedBackdropColor(cur.backdropScene, palette.isDark, cur.boundedBackdropStrength)
         } else {
-            palette.appBackground
+            palette.chatCanvasBg
         }
         val (resolvedOutgoingFill, resolvedOutgoingFg) = remember(
             previewOutgoingBase,
@@ -113,9 +113,8 @@ fun OpenBotAppearanceStudioContent(
         val bubbleRadius = cur.boundedCornerDp
 
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = palette.appBackground,
-            border = BorderStroke(0.75.dp, palette.groupedBorder),
+            shape = RoundedCornerShape(16.dp),
+            color = palette.chatCanvasBg,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(166.dp),
@@ -138,7 +137,7 @@ fun OpenBotAppearanceStudioContent(
                     // Incoming preview bubble
                     Surface(
                         shape = RoundedCornerShape(bubbleRadius),
-                        color = if (seeThrough) palette.incomingBubble.copy(alpha = 0.84f) else palette.incomingBubble,
+                        color = if (seeThrough) palette.chatIncomingCardBg.copy(alpha = 0.84f) else palette.chatIncomingCardBg,
                     ) {
                         Text(
                             text = if (isZh) "早安！今天的定时简报与代码检查已就绪。" else "Morning! Daily brief and code checks are ready.",
@@ -165,7 +164,7 @@ fun OpenBotAppearanceStudioContent(
             }
         }
 
-        // 2. OpenBot 4-Tab Segmented Bar
+        // 2. OpenBot 4-Tab Segmented Bar (Telegram iOS Inset Segmented Control)
         val tabs = listOf(
             if (isZh) "主题" else "Theme",
             if (isZh) "配色" else "Colors",
@@ -175,19 +174,20 @@ fun OpenBotAppearanceStudioContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(palette.groupedRowBg)
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.inputBg)
                 .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             tabs.forEachIndexed { idx, label ->
                 val sel = activeTab == idx
                 Surface(
-                    shape = RoundedCornerShape(11.dp),
-                    color = if (sel) palette.surfaceColor else Color.Transparent,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (sel) palette.insetCardBg else Color.Transparent,
+                    shadowElevation = if (sel && !palette.isDark) 1.dp else 0.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable { activeTab = idx },
                 ) {
                     Box(
@@ -196,7 +196,7 @@ fun OpenBotAppearanceStudioContent(
                     ) {
                         Text(
                             text = label,
-                            color = if (sel) palette.primaryText else palette.groupedSecondaryText,
+                            color = if (sel) palette.primaryText else palette.secondaryText,
                             fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                             fontSize = 13.sp,
                         )
@@ -205,11 +205,10 @@ fun OpenBotAppearanceStudioContent(
             }
         }
 
-        // 3. Active Tab Surface
+        // 3. Active Tab Surface (Borderless iOS Inset Card)
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = palette.cardBg,
-            border = BorderStroke(0.6.dp, palette.groupedBorder),
+            shape = RoundedCornerShape(12.dp),
+            color = palette.insetCardBg,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
@@ -374,11 +373,8 @@ fun OpenBotAppearanceStudioContent(
                                     val isActive = cur.activeCustomThemeId == theme.id
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = if (isActive) palette.primaryAccent.copy(alpha = 0.14f) else palette.groupedRowBg,
-                                        border = BorderStroke(
-                                            width = if (isActive) 1.5.dp else 0.75.dp,
-                                            color = if (isActive) palette.primaryAccent else palette.groupedBorder,
-                                        ),
+                                        color = if (isActive) palette.primaryAccent.copy(alpha = 0.14f) else palette.inputBg,
+                                        border = if (isActive) BorderStroke(1.5.dp, palette.primaryAccent) else null,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(12.dp))
@@ -675,16 +671,13 @@ fun OpenBotAppearanceStudioContent(
                                 pair.forEach { scene ->
                                     val sel = cur.backdropScene == scene
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         color = Color(if (palette.isDark) scene.baseDarkArgb else scene.baseLightArgb),
-                                        border = BorderStroke(
-                                            width = if (sel) 2.dp else 0.75.dp,
-                                            color = if (sel) palette.primaryAccent else palette.groupedBorder,
-                                        ),
+                                        border = if (sel) BorderStroke(2.dp, palette.primaryAccent) else null,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(64.dp)
-                                            .clip(RoundedCornerShape(14.dp))
+                                            .clip(RoundedCornerShape(12.dp))
                                             .clickable { onUpdateTheme { it.copy(backdropScene = scene) } },
                                     ) {
                                         Box(modifier = Modifier.fillMaxSize()) {

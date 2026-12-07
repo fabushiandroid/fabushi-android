@@ -21,6 +21,10 @@ pub const VALID_CARD_KINDS: [&str; 7] = [
 ];
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    crate::ensure_schema_bit(conn, crate::SCHEMA_BIT_LOCAL_CARDS, init_schema_inner)
+}
+
+fn init_schema_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS local_chat_messages (
             account_id TEXT NOT NULL,

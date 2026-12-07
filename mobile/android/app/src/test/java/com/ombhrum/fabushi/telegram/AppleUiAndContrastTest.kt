@@ -623,4 +623,73 @@ class AppleUiAndContrastTest {
         val minHashColor = resolveBotAvatarColor(null, "polygenelubricants")
         assertTrue(minHashColor.alpha > 0f)
     }
+
+    @Test
+    fun v280TelegramIosTokensTypographyContrastAndHomeHelpers() {
+        // Default MessageColorMode is NONE so bot DMs stay calm Telegram iOS blue
+        val defaults = TelegramThemeSettings()
+        assertEquals(MessageColorMode.NONE, defaults.messageColorMode)
+
+        // TelegramTypography exposes tabular numerals on metaTimestamp and monotonic hierarchy
+        assertEquals("tnum", TelegramTypography.metaTimestamp.fontFeatureSettings)
+        assertTrue(TelegramTypography.largeTitle.fontSize.value > TelegramTypography.navTitle.fontSize.value)
+        assertTrue(TelegramTypography.navTitle.fontSize.value > TelegramTypography.rowTitle.fontSize.value)
+        assertTrue(TelegramTypography.rowTitle.fontSize.value > TelegramTypography.metaTimestamp.fontSize.value)
+
+        // Additive Telegram iOS surface tokens pass WCAG 2.1 contrast across Day/Night/Tinted
+        val applePresets = listOf(
+            TelegramThemePreset.APPLE_DAY,
+            TelegramThemePreset.APPLE_NIGHT,
+            TelegramThemePreset.APPLE_TINTED,
+        )
+        for (preset in applePresets) {
+            val p = resolveTelegramPalette(TelegramThemeSettings(preset = preset))
+            assertTrue(
+                "$preset primaryText on insetCardBg >= 7.0",
+                contrastRatio(p.primaryText, p.insetCardBg) >= 7.0,
+            )
+            assertTrue(
+                "$preset primaryText on pinnedRowBg >= 7.0",
+                contrastRatio(p.primaryText, p.pinnedRowBg) >= 7.0,
+            )
+            assertTrue(
+                "$preset incomingText on chatIncomingCardBg >= 7.0",
+                contrastRatio(p.incomingText, p.chatIncomingCardBg) >= 7.0,
+            )
+            val compositedDateBg = p.datePillBg.compositeOver(p.chatCanvasBg)
+            assertTrue(
+                "$preset datePillFg on datePillBg@chatCanvasBg >= 4.5",
+                contrastRatio(p.datePillFg, compositedDateBg) >= 4.5,
+            )
+            val compositedMediaBg = p.mediaTimePillBg.compositeOver(Color.White)
+            assertTrue(
+                "$preset mediaTimePillFg on mediaTimePillBg@white >= 3.0",
+                contrastRatio(p.mediaTimePillFg, compositedMediaBg) >= 3.0,
+            )
+        }
+
+        // Built-in folder tab localization (EN & ZH) preserves custom user folder titles
+        val allTab = TelegramFolderTab(id = "all", title = "全部", isBuiltIn = true)
+        val botsTab = TelegramFolderTab(id = "bots", title = "机器人", isBuiltIn = true)
+        val customTab = TelegramFolderTab(id = "work", title = "Work VIP", isBuiltIn = false)
+        assertEquals("All", localizeFolderTabTitle(allTab, isEnglish = true))
+        assertEquals("全部", localizeFolderTabTitle(allTab, isEnglish = false))
+        assertEquals("Bots", localizeFolderTabTitle(botsTab, isEnglish = true))
+        assertEquals("Work VIP", localizeFolderTabTitle(customTab, isEnglish = true))
+
+        // Outgoing chat-list delivery receipts suppressed on drafts / incoming / failed
+        val chat = TelegramChatItem("c1", "Peer", "", "Hi", "10:00", ConversationKind.DIRECT)
+        val outRead = TelegramMessageItem("m1", "c1", "me", "Me", "Hi", outgoing = true, time = "10:00", deliveryState = "read")
+        val outSent = outRead.copy(deliveryState = "sent")
+        val outSending = outRead.copy(deliveryState = "sending")
+        val outFailed = outRead.copy(deliveryState = "failed")
+        val incoming = outRead.copy(outgoing = false)
+        assertEquals(ChatRowReceiptKind.READ, resolveChatRowReceiptKind(chat, outRead))
+        assertEquals(ChatRowReceiptKind.SENT, resolveChatRowReceiptKind(chat, outSent))
+        assertEquals(ChatRowReceiptKind.SENDING, resolveChatRowReceiptKind(chat, outSending))
+        assertEquals(ChatRowReceiptKind.NONE, resolveChatRowReceiptKind(chat, outFailed))
+        assertEquals(ChatRowReceiptKind.NONE, resolveChatRowReceiptKind(chat, incoming))
+        assertEquals(ChatRowReceiptKind.NONE, resolveChatRowReceiptKind(chat.copy(draftText = "WIP"), outRead))
+    }
 }
+
