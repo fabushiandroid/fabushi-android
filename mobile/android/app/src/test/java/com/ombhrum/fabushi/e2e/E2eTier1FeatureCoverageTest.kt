@@ -370,6 +370,7 @@ class E2eTier1FeatureCoverageTest {
                 awaitCondition(description = "POST /pins") {
                     server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/chats/101/pins" }
                 }
+                awaitState(fix.vm, description = "pin settled") { it.toastBanner == "消息已置顶" }
 
                 fix.vm.fetchPinnedMessages("101", 101L)
                 awaitCondition(description = "GET /pins") {
@@ -381,6 +382,7 @@ class E2eTier1FeatureCoverageTest {
                 awaitCondition(description = "DELETE /pins/501") {
                     server.recordedRequests.any { it.method == "DELETE" && it.path == "/api/v1/chats/101/pins/501" }
                 }
+                awaitState(fix.vm, description = "unpin settled") { it.toastBanner == "已取消置顶" }
 
                 // WS PinnedMessagesChanged pushes [501] then []
                 server.pushWsEvent("""{"type":"Update","payload":{"type":"PinnedMessagesChanged","data":{"chat_id":101,"pinned_ids":[501]}}}""")
