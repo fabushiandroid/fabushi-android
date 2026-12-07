@@ -339,7 +339,333 @@ def check_elf_16kb_alignment(
         raise RuntimeError(f"{label} contains zero PT_LOAD segments.")
 
 
-def verify_apk_contents(apk_path: Path) -> dict[str, object]:
+_AXML_RES_XML_TYPE = 0x0003
+_AXML_RES_STRING_POOL_TYPE = 0x0001
+_AXML_RES_XML_RESOURCE_MAP_TYPE = 0x0180
+_AXML_RES_XML_START_ELEMENT_TYPE = 0x0102
+_AXML_UTF8_FLAG = 1 << 8
+_AXML_TYPE_REFERENCE = 0x01
+_AXML_TYPE_STRING = 0x03
+_AXML_TYPE_INT_DEC = 0x10
+_AXML_TYPE_INT_HEX = 0x11
+_ANDROID_ATTR_VERSION_CODE = 0x0101021B
+_ANDROID_ATTR_VERSION_NAME = 0x0101021C
+_ANDROID_ATTR_VERSION_CODE_MAJOR = 0x01010576
+_ANDROID_XML_NS = "http://schemas.android.com/apk/res/android"
+_AAPT2_PACKAGE_LINE_RE = re.compile(r"^package:\s+(.+)$", re.MULTILINE)
+_AAPT2_VCODE_RE = re.compile(r"\bversionCode='([^']*)'")
+_AAPT2_VNAME_RE = re.compile(r"\bversionName='([^']*)'")
+
+
+def _decode_axml_string_pool(data: bytes, chunk_off: int, hdr_size: int, chunk_size: int) -> list[str]:
+    if hdr_size < 28 or chunk_off + hdr_size > len(data) or chunk_off + chunk_size > len(data):
+        raise RuntimeError("Truncated Android binary XML string pool header.")
+    string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from(
+        "<IIIII", data, chunk_off + 8
+    )
+    offsets_base = chunk_off + hdr_size
+    offsets_end = offsets_base + string_count * 4
+    chunk_end = chunk_off + chunk_size
+    if offsets_end > chunk_end:
+        raise RuntimeError("Android binary XML string pool offsets overflow chunk.")
+    pool_base = chunk_off + strings_start
+    if pool_base < offsets_end or pool_base > chunk_end:
+        raise RuntimeError("Android binary XML string pool data start is out of bounds.")
+
+    is_utf8 = (flags & _AXML_UTF8_FLAG) != 0
+    result: list[str] = []
+    for idx in range(string_count):
+        (rel_off,) = struct.unpack_from("<I", data, offsets_base + idx * 4)
+        pos = pool_base + rel_off
+        if pos >= chunk_end:
+            raise RuntimeError(f"Android binary XML string#{idx} offset out of bounds.")
+        if is_utf8:
+            b0 = data[pos]
+            pos += 1
+            if b0 & 0x80:
+                if pos >= chunk_end:
+                    raise RuntimeError(f"Truncated UTF-8 char length in string#{idx}.")
+                pos += 1
+            if pos >= chunk_end:
+                raise RuntimeError(f"Truncated UTF-8 byte length in string#{idx}.")
+            u0 = data[pos]
+            pos += 1
+            if u0 & 0x80:
+                if pos >= chunk_end:
+                    raise RuntimeError(f"Truncated UTF-8 2-byte length in string#{idx}.")
+                u1 = data[pos]
+                pos += 1
+                byte_len = ((u0 & 0x7F) << 8) | u1
+            else:
+                byte_len = u0
+            if pos + byte_len > chunk_end:
+                raise RuntimeError(f"Truncated UTF-8 payload in string#{idx}.")
+            result.append(data[pos : pos + byte_len].decode("utf-8", errors="replace"))
+        else:
+            if pos + 2 > chunk_end:
+                raise RuntimeError(f"Truncated UTF-16 length in string#{idx}.")
+            (c0,) = struct.unpack_from("<H", data, pos)
+            pos += 2
+            if c0 & 0x8000:
+                if pos + 2 > chunk_end:
+                    raise RuntimeError(f"Truncated UTF-16 extended length in string#{idx}.")
+                (c1,) = struct.unpack_from("<H", data, pos)
+                pos += 2
+                char_len = ((c0 & 0x7FFF) << 16) | c1
+            else:
+                char_len = c0
+            byte_len = char_len * 2
+            if pos + byte_len > chunk_end:
+                raise RuntimeError(f"Truncated UTF-16 payload in string#{idx}.")
+            result.append(data[pos : pos + byte_len].decode("utf-16-le", errors="replace"))
+    return result
+
+
+def parse_apk_manifest_version_axml(axml_bytes: bytes) -> tuple[str | None, int | None, bool]:
+    """Parse Android binary XML (`AndroidManifest.xml`) and return `(version_name, version_code, vname_is_ref)`.
+
+    Pure-Python stdlib implementation for fail-closed APK manifest inspection even when `aapt2` is absent.
+    Raises `RuntimeError` if the binary XML header/chunks are corrupt or `<manifest>` is missing.
+    """
+    total_len = len(axml_bytes)
+    if total_len < 8:
+        raise RuntimeError(f"AndroidManifest.xml too small ({total_len} bytes) for binary AXML.")
+    root_type, root_hdr_size, root_size = struct.unpack_from("<HHI", axml_bytes, 0)
+    if root_type != _AXML_RES_XML_TYPE or root_hdr_size < 8 or root_size > total_len or root_size < root_hdr_size:
+        raise RuntimeError(
+            f"AndroidManifest.xml has invalid binary AXML root header "
+            f"(type=0x{root_type:04x}, hdr={root_hdr_size}, size={root_size}, total={total_len})."
+        )
+
+    strings: list[str] = []
+    res_ids: list[int] = []
+    found_manifest = False
+    version_name: str | None = None
+    version_code: int | None = None
+    version_code_major: int = 0
+    vname_is_ref = False
+
+    pos = root_hdr_size
+    while pos + 8 <= root_size:
+        chunk_type, chunk_hdr_size, chunk_size = struct.unpack_from("<HHI", axml_bytes, pos)
+        if chunk_hdr_size < 8 or chunk_size < chunk_hdr_size or pos + chunk_size > root_size:
+            raise RuntimeError(
+                f"Corrupt binary AXML chunk at offset {pos} "
+                f"(type=0x{chunk_type:04x}, hdr={chunk_hdr_size}, size={chunk_size})."
+            )
+        if chunk_type == _AXML_RES_STRING_POOL_TYPE:
+            strings = _decode_axml_string_pool(axml_bytes, pos, chunk_hdr_size, chunk_size)
+        elif chunk_type == _AXML_RES_XML_RESOURCE_MAP_TYPE:
+            map_payload_len = chunk_size - chunk_hdr_size
+            count = map_payload_len // 4
+            res_ids = list(struct.unpack_from(f"<{count}I", axml_bytes, pos + chunk_hdr_size))
+        elif chunk_type == _AXML_RES_XML_START_ELEMENT_TYPE:
+            ext_off = pos + chunk_hdr_size
+            if ext_off + 20 > pos + chunk_size:
+                raise RuntimeError(f"Truncated AXML start-element at offset {pos}.")
+            ns_idx, name_idx, attr_start, attr_size, attr_count, _, _, _ = struct.unpack_from(
+                "<iiHHHHHH", axml_bytes, ext_off
+            )
+            elem_name = strings[name_idx] if 0 <= name_idx < len(strings) else ""
+            elem_ns = strings[ns_idx] if 0 <= ns_idx < len(strings) else ""
+            if elem_name == "manifest" and elem_ns == "":
+                found_manifest = True
+                if attr_count > 0 and attr_size < 20:
+                    raise RuntimeError(f"Invalid AXML attribute size {attr_size} in <manifest>.")
+                attrs_base = ext_off + attr_start
+                for a_idx in range(attr_count):
+                    a_off = attrs_base + a_idx * attr_size
+                    if a_off + 20 > pos + chunk_size:
+                        raise RuntimeError(f"Truncated <manifest> attribute#{a_idx} in binary AXML.")
+                    a_ns, a_name_idx, raw_val_idx, _tv_sz, _tv_res0, tv_type, tv_data = (
+                        struct.unpack_from("<iiiHBBI", axml_bytes, a_off)
+                    )
+                    a_res_id = res_ids[a_name_idx] if 0 <= a_name_idx < len(res_ids) else None
+                    a_name = strings[a_name_idx] if 0 <= a_name_idx < len(strings) else ""
+                    a_ns_str = strings[a_ns] if 0 <= a_ns < len(strings) else ""
+                    is_android_attr = a_ns_str == _ANDROID_XML_NS
+
+                    if a_res_id == _ANDROID_ATTR_VERSION_CODE or (
+                        is_android_attr and a_name == "versionCode"
+                    ):
+                        if tv_type in (_AXML_TYPE_INT_DEC, _AXML_TYPE_INT_HEX):
+                            version_code = struct.unpack("<i", struct.pack("<I", tv_data))[0]
+                        elif tv_type == _AXML_TYPE_STRING and 0 <= tv_data < len(strings):
+                            version_code = int(strings[tv_data], 10)
+                        elif 0 <= raw_val_idx < len(strings):
+                            version_code = int(strings[raw_val_idx], 10)
+                    elif a_res_id == _ANDROID_ATTR_VERSION_CODE_MAJOR or (
+                        is_android_attr and a_name == "versionCodeMajor"
+                    ):
+                        if tv_type in (_AXML_TYPE_INT_DEC, _AXML_TYPE_INT_HEX):
+                            version_code_major = struct.unpack("<i", struct.pack("<I", tv_data))[0]
+                    elif a_res_id == _ANDROID_ATTR_VERSION_NAME or (
+                        is_android_attr and a_name == "versionName"
+                    ):
+                        if tv_type == _AXML_TYPE_STRING and 0 <= tv_data < len(strings):
+                            version_name = strings[tv_data]
+                        elif 0 <= raw_val_idx < len(strings):
+                            version_name = strings[raw_val_idx]
+                        elif tv_type == _AXML_TYPE_REFERENCE:
+                            vname_is_ref = True
+                break
+        pos += chunk_size
+
+    if not found_manifest:
+        raise RuntimeError("AndroidManifest.xml binary AXML does not contain a root <manifest> element.")
+
+    full_version_code: int | None = None
+    if version_code is not None:
+        full_version_code = (
+            (version_code_major << 32) | (version_code & 0xFFFFFFFF)
+            if version_code_major != 0
+            else version_code
+        )
+    return version_name, full_version_code, vname_is_ref
+
+
+def _extract_version_with_aapt2(
+    apk_path: Path, repo_root: Path | None = None
+) -> tuple[str, int] | None:
+    try:
+        aapt2 = find_build_tool("aapt2", repo_root)
+    except RuntimeError:
+        return None
+    proc = subprocess.run(
+        [aapt2, "dump", "badging", str(apk_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{apk_path.name}: aapt2 dump badging failed (exit={proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()[:300]}"
+        )
+    pkg_match = _AAPT2_PACKAGE_LINE_RE.search(proc.stdout)
+    if not pkg_match:
+        raise RuntimeError(f"{apk_path.name}: aapt2 dump badging output missing 'package:' line.")
+    pkg_line = pkg_match.group(1)
+    vc_match = _AAPT2_VCODE_RE.search(pkg_line)
+    vn_match = _AAPT2_VNAME_RE.search(pkg_line)
+    if not vc_match or not vn_match:
+        raise RuntimeError(
+            f"{apk_path.name}: aapt2 dump badging missing versionCode/versionName in package header: {pkg_line!r}"
+        )
+    try:
+        vc = int(vc_match.group(1), 10)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"{apk_path.name}: invalid aapt2 versionCode={vc_match.group(1)!r}"
+        ) from exc
+    return vn_match.group(1), vc
+
+
+def extract_apk_manifest_version(
+    apk_path: Path,
+    *,
+    repo_root: Path | None = None,
+    allow_aapt2: bool = True,
+) -> tuple[str, int]:
+    """Inspect embedded `AndroidManifest.xml` versionName & versionCode fail-closed.
+
+    Uses pure-Python binary AXML parsing directly on `AndroidManifest.xml` and cross-checks
+    with `aapt2 dump badging` whenever `aapt2` is available and the APK carries `resources.arsc`.
+    """
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        names = set(zf.namelist())
+        if "AndroidManifest.xml" not in names:
+            raise RuntimeError(f"{apk_path.name}: missing AndroidManifest.xml")
+        axml_bytes = zf.read("AndroidManifest.xml")
+        has_resources = "resources.arsc" in names
+
+    axml_vn, axml_vc, vname_is_ref = parse_apk_manifest_version_axml(axml_bytes)
+
+    aapt2_result: tuple[str, int] | None = None
+    if allow_aapt2 and has_resources:
+        aapt2_result = _extract_version_with_aapt2(apk_path, repo_root)
+
+    if aapt2_result is not None:
+        aapt_vn, aapt_vc = aapt2_result
+        if axml_vc is not None and axml_vc != aapt_vc:
+            raise RuntimeError(
+                f"{apk_path.name}: manifest versionCode disagreement between AXML ({axml_vc}) "
+                f"and aapt2 ({aapt_vc})"
+            )
+        if axml_vn is not None and axml_vn != aapt_vn:
+            raise RuntimeError(
+                f"{apk_path.name}: manifest versionName disagreement between AXML ({axml_vn!r}) "
+                f"and aapt2 ({aapt_vn!r})"
+            )
+        resolved_vn, resolved_vc = aapt_vn, aapt_vc
+    else:
+        if axml_vn is None:
+            hint = " (resource reference requires aapt2 + resources.arsc)" if vname_is_ref else ""
+            raise RuntimeError(
+                f"{apk_path.name}: AndroidManifest.xml missing embedded android:versionName{hint}"
+            )
+        if axml_vc is None:
+            raise RuntimeError(
+                f"{apk_path.name}: AndroidManifest.xml missing embedded android:versionCode"
+            )
+        resolved_vn, resolved_vc = axml_vn, axml_vc
+
+    if not resolved_vn:
+        raise RuntimeError(f"{apk_path.name}: embedded android:versionName is empty.")
+    if resolved_vc <= 0:
+        raise RuntimeError(
+            f"{apk_path.name}: embedded android:versionCode={resolved_vc} must be positive."
+        )
+    return resolved_vn, resolved_vc
+
+
+def expected_apk_version_name(expected_version: str, *, variant: str | None = None) -> str:
+    """Resolve expected embedded `android:versionName` for a Gradle build variant."""
+    if variant == "debug" and not expected_version.endswith("-debug"):
+        return f"{expected_version}-debug"
+    return expected_version
+
+
+def verify_apk_version_parity(
+    apk_path: Path,
+    *,
+    expected_version: str,
+    expected_version_code: int,
+    variant: str | None = None,
+    repo_root: Path | None = None,
+    allow_aapt2: bool = True,
+) -> tuple[str, int]:
+    """Fail-closed APK/Tag version parity guard (Desktop v2.4.1 ca0ccbc75f equivalent).
+
+    Rejects any APK whose embedded `AndroidManifest.xml` `versionName` or `versionCode`
+    disagrees with the target release `--version` / `--version-code` / `--tag`.
+    """
+    embedded_vn, embedded_vc = extract_apk_manifest_version(
+        apk_path, repo_root=repo_root, allow_aapt2=allow_aapt2
+    )
+    target_vn = expected_apk_version_name(expected_version, variant=variant)
+    mismatches: list[str] = []
+    if embedded_vn != target_vn:
+        mismatches.append(f"versionName={embedded_vn!r} (expected {target_vn!r})")
+    if embedded_vc != expected_version_code:
+        mismatches.append(f"versionCode={embedded_vc} (expected {expected_version_code})")
+    if mismatches:
+        variant_label = f" [variant={variant}]" if variant else ""
+        raise RuntimeError(
+            f"{apk_path.name}{variant_label}: APK/tag version parity violation — "
+            + "; ".join(mismatches)
+        )
+    return embedded_vn, embedded_vc
+
+
+def verify_apk_contents(
+    apk_path: Path,
+    *,
+    expected_version: str | None = None,
+    expected_version_code: int | None = None,
+    variant: str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, object]:
     with zipfile.ZipFile(apk_path, "r") as zf:
         names = set(zf.namelist())
         required_entries = [
@@ -371,11 +697,27 @@ def verify_apk_contents(apk_path: Path) -> dict[str, object]:
             raise RuntimeError(
                 f"{apk_path.name}: assets/runtime/rootfs.tar.xz must be ZIP_STORED (uncompressed), got {rootfs_info.compress_type}"
             )
-        return {
+        stats: dict[str, object] = {
             "entries": len(names),
             "has_x86_64_host": "lib/x86_64/libmahayana_app_host.so" in names,
             "rootfs_bytes": rootfs_info.file_size,
         }
+
+    if expected_version is not None or expected_version_code is not None:
+        if expected_version is None or expected_version_code is None:
+            raise RuntimeError(
+                "Both expected_version and expected_version_code must be provided for APK parity verification."
+            )
+        embedded_vn, embedded_vc = verify_apk_version_parity(
+            apk_path,
+            expected_version=expected_version,
+            expected_version_code=expected_version_code,
+            variant=variant,
+            repo_root=repo_root,
+        )
+        stats["version_name"] = embedded_vn
+        stats["version_code"] = embedded_vc
+    return stats
 
 
 def _assert_outside_repo_root(target: Path, repo_root: Path, label: str) -> None:
@@ -660,6 +1002,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in unit tests for release metadata and fail-closed APK/tag version parity guard.",
+    )
+    parser.add_argument(
         "--github-env",
         type=str,
         default=None,
@@ -668,7 +1015,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--repository", default="fabushiandroid/fabushi-android")
     parser.add_argument("--tag", default=None)
-    parser.add_argument("--version", default=None)
+    parser.add_argument("--version", "--version-name", dest="version", default=None)
     parser.add_argument("--version-code", type=str, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument(
@@ -679,9 +1026,266 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_minimal_binary_manifest_axml(
+    version_name: str | None,
+    version_code: int | None,
+    *,
+    utf8: bool = True,
+    version_code_major: int | None = None,
+) -> bytes:
+    """Build a valid minimal Android binary XML (`AndroidManifest.xml`) for self-testing."""
+    strings: list[str] = [
+        "versionCode",
+        "versionName",
+        "versionCodeMajor",
+        _ANDROID_XML_NS,
+        "manifest",
+    ]
+    vname_idx = -1
+    if version_name is not None:
+        vname_idx = len(strings)
+        strings.append(version_name)
+
+    pool_entries = bytearray()
+    offsets: list[int] = []
+    for s in strings:
+        offsets.append(len(pool_entries))
+        if utf8:
+            raw_utf8 = s.encode("utf-8")
+            char_len = len(s)
+            byte_len = len(raw_utf8)
+            if char_len >= 0x80:
+                pool_entries.extend(bytes([0x80 | (char_len >> 8), char_len & 0xFF]))
+            else:
+                pool_entries.append(char_len)
+            if byte_len >= 0x80:
+                pool_entries.extend(bytes([0x80 | (byte_len >> 8), byte_len & 0xFF]))
+            else:
+                pool_entries.append(byte_len)
+            pool_entries.extend(raw_utf8)
+            pool_entries.append(0)
+        else:
+            raw_u16 = s.encode("utf-16-le")
+            char_len = len(raw_u16) // 2
+            pool_entries.extend(struct.pack("<H", char_len))
+            pool_entries.extend(raw_u16)
+            pool_entries.extend(b"\x00\x00")
+    while len(pool_entries) % 4 != 0:
+        pool_entries.append(0)
+
+    sp_hdr_size = 28
+    offsets_blob = b"".join(struct.pack("<I", off) for off in offsets)
+    strings_start = sp_hdr_size + len(offsets_blob)
+    sp_size = strings_start + len(pool_entries)
+    sp_flags = _AXML_UTF8_FLAG if utf8 else 0
+    sp_chunk = (
+        struct.pack(
+            "<HHIIIIII",
+            _AXML_RES_STRING_POOL_TYPE,
+            sp_hdr_size,
+            sp_size,
+            len(strings),
+            0,
+            sp_flags,
+            strings_start,
+            0,
+        )
+        + offsets_blob
+        + bytes(pool_entries)
+    )
+
+    res_ids = [_ANDROID_ATTR_VERSION_CODE, _ANDROID_ATTR_VERSION_NAME, _ANDROID_ATTR_VERSION_CODE_MAJOR]
+    res_map_payload = b"".join(struct.pack("<I", rid) for rid in res_ids)
+    res_map_chunk = struct.pack(
+        "<HHI", _AXML_RES_XML_RESOURCE_MAP_TYPE, 8, 8 + len(res_map_payload)
+    ) + res_map_payload
+
+    attrs = bytearray()
+    attr_count = 0
+    if version_code is not None:
+        attrs.extend(
+            struct.pack(
+                "<iiiHBBI",
+                3,  # android ns
+                0,  # versionCode
+                -1,
+                8,
+                0,
+                _AXML_TYPE_INT_DEC,
+                version_code & 0xFFFFFFFF,
+            )
+        )
+        attr_count += 1
+    if version_name is not None:
+        attrs.extend(
+            struct.pack(
+                "<iiiHBBI",
+                3,  # android ns
+                1,  # versionName
+                vname_idx,
+                8,
+                0,
+                _AXML_TYPE_STRING,
+                vname_idx,
+            )
+        )
+        attr_count += 1
+    if version_code_major is not None:
+        attrs.extend(
+            struct.pack(
+                "<iiiHBBI",
+                3,  # android ns
+                2,  # versionCodeMajor
+                -1,
+                8,
+                0,
+                _AXML_TYPE_INT_DEC,
+                version_code_major & 0xFFFFFFFF,
+            )
+        )
+        attr_count += 1
+
+    start_ext = struct.pack("<iiHHHHHH", -1, 4, 20, 20, attr_count, 0, 0, 0)
+    start_size = 16 + len(start_ext) + len(attrs)
+    start_chunk = struct.pack("<HHIIi", _AXML_RES_XML_START_ELEMENT_TYPE, 16, start_size, 1, -1)
+    start_chunk += start_ext + bytes(attrs)
+
+    body = sp_chunk + res_map_chunk + start_chunk
+    return struct.pack("<HHI", _AXML_RES_XML_TYPE, 8, 8 + len(body)) + body
+
+
+def _run_self_tests() -> int:
+    """Execute built-in fail-closed unit checks for release metadata & APK version parity guard."""
+    import unittest
+
+    class _PackagerParityTests(unittest.TestCase):
+        def _write_apk_with_axml(self, apk_path: Path, axml: bytes) -> None:
+            with zipfile.ZipFile(apk_path, "w") as zf:
+                zf.writestr("AndroidManifest.xml", axml)
+
+        def test_resolve_v270_metadata(self) -> None:
+            self.assertEqual(resolve_release_metadata("v2.7.0"), ("v2.7.0", "2.7.0", 20700))
+            self.assertEqual(
+                resolve_release_metadata("v2.7.0", version_override="2.7.0", version_code_override="20700"),
+                ("v2.7.0", "2.7.0", 20700),
+            )
+
+        def test_axml_utf8_and_utf16_match_passes(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="fabushi-parity-ok-") as tmp:
+                for utf8_mode in (True, False):
+                    apk = Path(tmp) / f"ok-utf8-{utf8_mode}.apk"
+                    axml = _build_minimal_binary_manifest_axml("2.7.0", 20700, utf8=utf8_mode)
+                    self._write_apk_with_axml(apk, axml)
+                    for variant in ("release", "githubRelease", None):
+                        vn, vc = verify_apk_version_parity(
+                            apk,
+                            expected_version="2.7.0",
+                            expected_version_code=20700,
+                            variant=variant,
+                            allow_aapt2=False,
+                        )
+                        self.assertEqual((vn, vc), ("2.7.0", 20700))
+
+                debug_apk = Path(tmp) / "ok-debug.apk"
+                self._write_apk_with_axml(
+                    debug_apk, _build_minimal_binary_manifest_axml("2.7.0-debug", 20700)
+                )
+                self.assertEqual(
+                    verify_apk_version_parity(
+                        debug_apk,
+                        expected_version="2.7.0",
+                        expected_version_code=20700,
+                        variant="debug",
+                        allow_aapt2=False,
+                    ),
+                    ("2.7.0-debug", 20700),
+                )
+
+        def test_mismatched_version_name_or_code_fails_closed(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="fabushi-parity-fail-") as tmp:
+                wrong_name = Path(tmp) / "stale-name.apk"
+                self._write_apk_with_axml(
+                    wrong_name, _build_minimal_binary_manifest_axml("2.6.0", 20700)
+                )
+                with self.assertRaisesRegex(RuntimeError, "versionName='2.6.0'.*expected '2.7.0'"):
+                    verify_apk_version_parity(
+                        wrong_name,
+                        expected_version="2.7.0",
+                        expected_version_code=20700,
+                        variant="githubRelease",
+                        allow_aapt2=False,
+                    )
+
+                wrong_code = Path(tmp) / "stale-code.apk"
+                self._write_apk_with_axml(
+                    wrong_code, _build_minimal_binary_manifest_axml("2.7.0", 20600)
+                )
+                with self.assertRaisesRegex(RuntimeError, "versionCode=20600.*expected 20700"):
+                    verify_apk_version_parity(
+                        wrong_code,
+                        expected_version="2.7.0",
+                        expected_version_code=20700,
+                        variant="release",
+                        allow_aapt2=False,
+                    )
+
+                debug_missing_suffix = Path(tmp) / "debug-no-suffix.apk"
+                self._write_apk_with_axml(
+                    debug_missing_suffix, _build_minimal_binary_manifest_axml("2.7.0", 20700)
+                )
+                with self.assertRaisesRegex(RuntimeError, "expected '2.7.0-debug'"):
+                    verify_apk_version_parity(
+                        debug_missing_suffix,
+                        expected_version="2.7.0",
+                        expected_version_code=20700,
+                        variant="debug",
+                        allow_aapt2=False,
+                    )
+
+                major_mismatch = Path(tmp) / "major-bump.apk"
+                self._write_apk_with_axml(
+                    major_mismatch,
+                    _build_minimal_binary_manifest_axml("2.7.0", 20700, version_code_major=1),
+                )
+                with self.assertRaisesRegex(RuntimeError, "versionCode="):
+                    verify_apk_version_parity(
+                        major_mismatch,
+                        expected_version="2.7.0",
+                        expected_version_code=20700,
+                        variant="release",
+                        allow_aapt2=False,
+                    )
+
+        def test_corrupt_or_incomplete_axml_fails_closed(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="fabushi-parity-corrupt-") as tmp:
+                for label, blob in (
+                    ("garbage.apk", b"not-an-axml"),
+                    ("stub-only.apk", b"\x03\x00\x08\x00\x20\x00\x00\x00" + b"\x00" * 24),
+                    ("missing-vname.apk", _build_minimal_binary_manifest_axml(None, 20700)),
+                    ("missing-vcode.apk", _build_minimal_binary_manifest_axml("2.7.0", None)),
+                ):
+                    apk = Path(tmp) / label
+                    self._write_apk_with_axml(apk, blob)
+                    with self.assertRaises(RuntimeError, msg=f"{label} must fail closed"):
+                        verify_apk_version_parity(
+                            apk,
+                            expected_version="2.7.0",
+                            expected_version_code=20700,
+                            variant="release",
+                            allow_aapt2=False,
+                        )
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(_PackagerParityTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return _run_self_tests()
 
     if args.compute_version_code is not None:
         try:
@@ -773,6 +1377,17 @@ def main(argv: list[str] | None = None) -> int:
             if not discovered:
                 raise RuntimeError(f"No built APKs found under {outputs_root}")
 
+            # Fail closed BEFORE signing or modifying out_dir if ANY APK's embedded
+            # AndroidManifest.xml versionName/versionCode disagrees with target release tag/version.
+            for variant_name, src_apk, _target_name, _is_primary in discovered:
+                verify_apk_version_parity(
+                    src_apk,
+                    expected_version=resolved_version,
+                    expected_version_code=resolved_version_code,
+                    variant=variant_name,
+                    repo_root=raw_repo_root,
+                )
+
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -787,7 +1402,13 @@ def main(argv: list[str] | None = None) -> int:
                     variant=variant_name,
                     resolved_keystore=resolved_keystore,
                 )
-                stats = verify_apk_contents(dst_apk)
+                stats = verify_apk_contents(
+                    dst_apk,
+                    expected_version=resolved_version,
+                    expected_version_code=resolved_version_code,
+                    variant=variant_name,
+                    repo_root=raw_repo_root,
+                )
                 digest = sha256_file(dst_apk)
                 packaged_apks.append((dst_apk, digest, is_primary))
                 print(

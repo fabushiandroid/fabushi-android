@@ -17,8 +17,8 @@ class MahayanaFeatureHostTest {
             assertEquals("android", info.getString("platform"))
             assertFalse(info.getString("protocolVersion").isBlank())
             assertTrue(info.getString("runtimeVersion").contains("test"))
-            assertEquals("2.2.6", info.getString("desktopParityVersion"))
-            assertEquals("25fd2165", info.getString("desktopParityCommit"))
+            assertEquals("2.7.1", info.getString("desktopParityVersion"))
+            assertEquals("f4dbe5462d", info.getString("desktopParityCommit"))
 
             host.request("feature.auth.status")
             val providers = host.requestValue("feature.auth.providers") as org.json.JSONArray

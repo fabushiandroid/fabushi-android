@@ -8,6 +8,7 @@ import android.location.LocationManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +57,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -73,6 +77,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import java.util.Locale
+import kotlinx.coroutines.delay
 
 // ============================================================================
 // Desktop Composer Resilience Guards (`E07`, `R14`) & 120+ Emoji Catalog
@@ -383,6 +389,12 @@ fun TelegramComposer(
     onSendMedia: (name: String, mime: String, bytes: ByteArray) -> Unit = { _, _, _ -> },
     onToast: (String) -> Unit = {},
     hapticsEnabled: Boolean = LocalTelegramPalette.current.settings.chatDetails.hapticsEnabled,
+    onStartHandsFreeRecording: () -> Unit = onStartRecording,
+    onLockRecording: () -> Unit = { onDragRecording(0f, -240f) },
+    activeInlineBotResults: List<BotInlineResultItem> = emptyList(),
+    onQueryInlineBot: (botUsername: String, query: String) -> Unit = { _, _ -> },
+    onSelectInlineResult: (BotInlineResultItem) -> Unit = {},
+    onClearInlineResults: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -390,11 +402,47 @@ fun TelegramComposer(
     val haptic = LocalHapticFeedback.current
     val latestRecordingState by rememberUpdatedState(recordingState)
 
+    val isSecretDestroyed = chat.isSecretChat && chat.secretChatState.equals("destroyed", ignoreCase = true)
+    if (isSecretDestroyed) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.appBackground)
+                .navigationBarsPadding()
+                .testTag("secret-chat-destroyed-composer-lock"),
+        ) {
+            TelegramHairlineDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.destructiveRed.copy(alpha = 0.10f))
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                TelegramIcon(TelegramGlyph.LOCK_CLOSED, tint = palette.destructiveRed, size = 16.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (strings.isEnglish) {
+                        "Secret chat destroyed — messages scrubbed"
+                    } else {
+                        "秘密聊天已销毁 — 消息已擦除，无法继续发送"
+                    },
+                    color = palette.destructiveRed,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        return
+    }
+
     var pendingAttachments by remember(chat.id) { mutableStateOf<List<ComposerAttachmentItem>>(emptyList()) }
     var pasteCounter by remember(chat.id) { mutableIntStateOf(0) }
     var emojiCategoryIdx by remember { mutableIntStateOf(0) }
     var emojiSearchQuery by remember { mutableStateOf("") }
     var selectedStickerPackId by remember(stickerPacks) { mutableStateOf(stickerPacks.firstOrNull()?.id) }
+    var pendingHandsFreeAfterPerm by remember { mutableStateOf(false) }
 
     var tfv by remember(chat.id) { mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length))) }
     LaunchedEffect(draftText) {
@@ -403,25 +451,39 @@ fun TelegramComposer(
         }
     }
 
+    // R11: Debounced inline `@bot <query>` trigger
+    LaunchedEffect(tfv.text, chat.id) {
+        val raw = tfv.text
+        val m = Regex("""^@([A-Za-z0-9_]{3,32})\s+(.*)$""").matchEntire(raw)
+        if (m != null) {
+            delay(220L)
+            onQueryInlineBot(m.groupValues[1], m.groupValues[2].trim())
+        } else if (activeInlineBotResults.isNotEmpty()) {
+            onClearInlineResults()
+        }
+    }
+
     var showEmojiPanel by remember { mutableStateOf(false) }
     var emojiPanelTab by remember { mutableIntStateOf(0) } // 0=Emoji, 1=Stickers, 2=GIF
 
     val audioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            onStartRecording()
+            if (pendingHandsFreeAfterPerm) onStartHandsFreeRecording() else onStartRecording()
         } else {
             onPermissionDenied(
                 if (strings.isEnglish) "Microphone permission is required to record voice messages."
                 else "未授予麦克风权限，无法录制语音消息",
             )
         }
+        pendingHandsFreeAfterPerm = false
     }
 
-    fun requestOrStartRecording() {
+    fun requestOrStartRecording(handsFree: Boolean = false) {
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            onStartRecording()
+            if (handsFree) onStartHandsFreeRecording() else onStartRecording()
         } else {
+            pendingHandsFreeAfterPerm = handsFree
             audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -759,10 +821,96 @@ fun TelegramComposer(
             }
         }
 
-        // Reply / Edit Banner
-        if (replyTarget != null || editTarget != null) {
-            val isEdit = editTarget != null
-            val target = editTarget ?: replyTarget!!
+        // Inline `@bot <query>` Results Picker (`R11`)
+        if (activeInlineBotResults.isNotEmpty() && !recordingState.isRecording) {
+            Surface(
+                color = palette.modalBg,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .testTag("composer-inline-bot-results"),
+            ) {
+                LazyColumn {
+                    items(activeInlineBotResults, key = { "${it.botUsername}:${it.id}" }) { res ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectInlineResult(res)
+                                    tfv = TextFieldValue("")
+                                    onDraftChange("")
+                                    onClearInlineResults()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            TelegramIcon(TelegramGlyph.BOT_ROBOT, tint = palette.primaryAccent, size = 18.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = res.title,
+                                    color = palette.primaryText,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (res.description.isNotBlank()) {
+                                    Text(
+                                        text = res.description,
+                                        color = palette.secondaryText,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = res.resultType,
+                                color = palette.primaryAccent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        TelegramHairlineDivider(Modifier.padding(start = 14.dp))
+                    }
+                }
+            }
+        }
+
+        // Short / Silent Voice Recording Guard Feedback (`R5`)
+        if (!recordingState.warning.isNullOrBlank()) {
+            Surface(
+                color = palette.warningSoftBg,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("voice-recording-warning-banner"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TelegramIcon(TelegramGlyph.INFO_CIRCLE, tint = palette.warningTextColor, size = 14.dp)
+                    Text(
+                        text = recordingState.warning,
+                        color = palette.warningTextColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        // Reply / Edit Banner (cleartext edit suppressed on Secret Chats per R3)
+        val effectiveEditTarget = if (chat.isSecretChat) null else editTarget
+        if (replyTarget != null || effectiveEditTarget != null) {
+            val isEdit = effectiveEditTarget != null
+            val target = effectiveEditTarget ?: replyTarget!!
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -809,14 +957,16 @@ fun TelegramComposer(
             }
         }
 
-        // Hands-Free Locked Voice Recording Strip (finger already lifted)
-        if (recordingState.isRecording && recordingState.lockedHandsFree) {
+        // Unified Hands-Free Voice Recording Strip (click-to-record OR slid-up lock, live 60ms timer + real VU bars)
+        if (recordingState.isRecording && recordingState.handsFree) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.cardBg)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("voice-recording-handsfree-bar"),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -824,32 +974,40 @@ fun TelegramComposer(
                         .clip(CircleShape)
                         .background(palette.destructiveRed),
                 )
-                Spacer(Modifier.width(8.dp))
-                val elapsedSec = (recordingState.elapsedMs / 1000L).toInt()
+                val totalDecis = (recordingState.elapsedMs / 100L).coerceAtLeast(0L)
+                val mins = (totalDecis / 600L).toInt()
+                val secs = ((totalDecis / 10L) % 60L).toInt()
+                val tenths = (totalDecis % 10L).toInt()
                 Text(
-                    text = "%02d:%02d".format(elapsedSec / 60, elapsedSec % 60),
+                    text = String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths),
                     color = palette.primaryText,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                 )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = if (strings.isEnglish) "Recording locked" else "已锁定录音",
-                    color = palette.secondaryText,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
+                ComposerLiveVuWaveform(
+                    bars = recordingState.vuBars,
+                    currentLevel = recordingState.currentVuLevel,
+                    barColor = palette.primaryAccent,
+                    mutedColor = palette.borderColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
                 )
-                TextButton(onClick = onCancelRecording) {
-                    Text(strings.cancel, color = palette.destructiveRed, fontSize = 13.sp)
+                TextButton(
+                    onClick = onCancelRecording,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(strings.cancel, color = palette.destructiveRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Button(
                     onClick = onFinishRecording,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("voice-recording-send-button"),
                 ) {
-                    Text(if (strings.isEnglish) "Send" else "发送", fontSize = 12.sp)
+                    Text(if (strings.isEnglish) "Send" else "发送", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         } else {
@@ -870,44 +1028,59 @@ fun TelegramComposer(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (recordingState.isRecording) {
-                        // Active hold-to-record status pill (mic Box at Child 1 stays mounted!)
+                        // Active hold-to-record status pill with real VU bars + Lock/Cancel affordances
                         Row(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 46.dp)
                                 .clip(RoundedCornerShape(23.dp))
                                 .background(palette.cardBg)
-                                .border(0.5.dp, palette.destructiveRed.copy(alpha = 0.45f), RoundedCornerShape(23.dp))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .border(0.75.dp, palette.destructiveRed.copy(alpha = 0.50f), RoundedCornerShape(23.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("voice-recording-hold-bar"),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(10.dp)
+                                    .size(9.dp)
                                     .clip(CircleShape)
                                     .background(palette.destructiveRed),
                             )
-                            Spacer(Modifier.width(8.dp))
-                            val elapsedSec = (recordingState.elapsedMs / 1000L).toInt()
+                            val totalDecis = (recordingState.elapsedMs / 100L).coerceAtLeast(0L)
+                            val mins = (totalDecis / 600L).toInt()
+                            val secs = ((totalDecis / 10L) % 60L).toInt()
+                            val tenths = (totalDecis % 10L).toInt()
                             Text(
-                                text = "%02d:%02d".format(elapsedSec / 60, elapsedSec % 60),
+                                text = String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths),
                                 color = palette.primaryText,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
+                                fontSize = 13.sp,
                             )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = if (strings.isEnglish) "Release to send · Slide left to cancel" else "松开发送 · 左滑取消",
-                                color = palette.secondaryText,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
+                            ComposerLiveVuWaveform(
+                                bars = recordingState.vuBars,
+                                currentLevel = recordingState.currentVuLevel,
+                                barColor = palette.destructiveRed,
+                                mutedColor = palette.borderColor,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(22.dp),
                             )
                             Box(
                                 modifier = Modifier
-                                    .size(24.dp)
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.inputBg)
+                                    .clickable(onClick = onLockRecording)
+                                    .testTag("voice-recording-lock-button"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TelegramIcon(TelegramGlyph.LOCK_CLOSED, tint = palette.primaryAccent, size = 13.dp)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
                                     .clip(CircleShape)
                                     .clickable(onClick = onCancelRecording),
                                 contentAlignment = Alignment.Center,
@@ -940,10 +1113,18 @@ fun TelegramComposer(
                                 .heightIn(min = 46.dp)
                                 .clip(RoundedCornerShape(23.dp))
                                 .background(palette.inputBg)
-                                .border(0.5.dp, palette.borderColor, RoundedCornerShape(23.dp))
+                                .border(
+                                    0.5.dp,
+                                    if (chat.isSecretChat) palette.secretGreen.copy(alpha = 0.55f) else palette.borderColor,
+                                    RoundedCornerShape(23.dp),
+                                )
                                 .padding(start = 14.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (chat.isSecretChat) {
+                                TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = palette.secretGreen, size = 14.dp)
+                                Spacer(Modifier.width(6.dp))
+                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -952,7 +1133,11 @@ fun TelegramComposer(
                             ) {
                                 if (tfv.text.isEmpty()) {
                                     Text(
-                                        text = strings.composerPlaceholder,
+                                        text = if (chat.isSecretChat) {
+                                            if (strings.isEnglish) "Encrypted message…" else "端到端加密消息…"
+                                        } else {
+                                            strings.composerPlaceholder
+                                        },
                                         color = palette.hintText,
                                         fontSize = 16.sp,
                                     )
@@ -1057,7 +1242,7 @@ fun TelegramComposer(
                     }
                 }
 
-                // Continuously mounted Hold-to-Record Mic Gesture Host (never disposes on isRecording flip!)
+                // Continuously mounted Unified Click-to-Record + Hold-to-Record Mic Gesture Host (R5)
                 if (!canSend || recordingState.isRecording) {
                     Box(
                         modifier = Modifier
@@ -1078,15 +1263,15 @@ fun TelegramComposer(
                                         totalDragX = 0f
                                         totalDragY = 0f
                                         if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        requestOrStartRecording()
+                                        requestOrStartRecording(handsFree = false)
                                     },
                                     onDragEnd = {
-                                        if (latestRecordingState.isRecording && !latestRecordingState.lockedHandsFree) {
+                                        if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
                                             onFinishRecording()
                                         }
                                     },
                                     onDragCancel = {
-                                        if (latestRecordingState.isRecording && !latestRecordingState.lockedHandsFree) {
+                                        if (latestRecordingState.isRecording && !latestRecordingState.handsFree) {
                                             onCancelRecording()
                                         }
                                     },
@@ -1101,7 +1286,8 @@ fun TelegramComposer(
                                 if (latestRecordingState.isRecording) {
                                     onFinishRecording()
                                 } else {
-                                    requestOrStartRecording()
+                                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    requestOrStartRecording(handsFree = true)
                                 }
                             }
                             .testTag("telegram-record-button"),
@@ -1644,3 +1830,33 @@ internal fun fetchRealDeviceLocationOrNull(context: Context): Pair<Double, Doubl
     }
     return null
 }
+
+@Composable
+private fun ComposerLiveVuWaveform(
+    bars: List<Int>,
+    currentLevel: Int,
+    barColor: Color,
+    mutedColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.testTag("voice-recording-vu-waveform")) {
+        val count = 24
+        val slotW = size.width / count
+        val barW = (slotW * 0.56f).coerceIn(2f, 5.dp.toPx())
+        val recent = if (bars.size >= count) bars.takeLast(count) else List(count - bars.size) { 0 } + bars
+        recent.forEachIndexed { idx, amp ->
+            val effectiveAmp = if (idx == count - 1 && amp == 0 && currentLevel > 0) currentLevel else amp
+            val norm = (effectiveAmp.coerceIn(0, 100) / 100f).coerceIn(0.08f, 1f)
+            val barH = (size.height * norm).coerceAtLeast(3.dp.toPx())
+            val x = idx * slotW + (slotW - barW) / 2f
+            val y = (size.height - barH) / 2f
+            drawRoundRect(
+                color = if (effectiveAmp > 2) barColor else mutedColor.copy(alpha = 0.6f),
+                topLeft = Offset(x, y),
+                size = Size(barW, barH),
+                cornerRadius = CornerRadius(barW / 2f, barW / 2f),
+            )
+        }
+    }
+}
+

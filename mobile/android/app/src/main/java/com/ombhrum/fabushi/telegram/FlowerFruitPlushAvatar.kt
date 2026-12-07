@@ -1436,7 +1436,7 @@ private fun DrawScope.drawClosedSleepEyes(cx: Float, cy: Float, faceRadius: Floa
         val ex = cx + sign * eyeOffsetX
         val path = Path().apply {
             moveTo(ex - halfW, eyeY)
-            quadraticBezierTo(ex, eyeY + bend, ex + halfW, eyeY)
+            quadraticTo(ex, eyeY + bend, ex + halfW, eyeY)
         }
         drawPath(
             path = path,

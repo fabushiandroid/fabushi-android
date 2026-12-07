@@ -246,6 +246,11 @@ internal object AndroidUpdateValidator {
             !isValidApkFileName(apkName) ||
             !isValidSha256Hex(sha256)
         ) return null
+        val normalizedTagVersion = expectedTag.trim().removePrefix("android-").removePrefix("v")
+        if (normalizedTagVersion.isNotEmpty() && AndroidVersion.compare(normalizedTagVersion, version) != 0) {
+            return null
+        }
+        if (versionCode < currentVersionCode) return null
         if (!AndroidVersion.isNewer(version, versionCode, currentVersion, currentVersionCode)) return null
 
         var apkAsset: JSONObject? = null

@@ -104,7 +104,10 @@ class DesktopV2118OpenBotE2eTest {
                 }
                 fix.vm.setUsageRangeDays(30)
                 awaitCondition(timeoutMs = 6_000L, description = "usage 30d fetched") {
-                    server.recordedRequests.any { it.path == "/api/v1/hermes/usage" && it.queryParam("days") == "30" }
+                    server.recordedRequests.any {
+                        (it.path == "/api/v1/fabushi/usage" || it.path == "/api/v1/hermes/usage") &&
+                            it.queryParam("days") == "30"
+                    }
                 }
 
                 // 2. Routines, Approvals & Server Tasks
@@ -122,13 +125,19 @@ class DesktopV2118OpenBotE2eTest {
 
                 fix.vm.toggleRoutineCron(createdId, false)
                 awaitCondition(timeoutMs = 6_000L, description = "routine patched") {
-                    server.recordedRequests.any { it.method == "PATCH" && it.path == "/api/v1/hermes/cron/$createdId" }
+                    server.recordedRequests.any {
+                        it.method == "PATCH" &&
+                            (it.path == "/api/v1/fabushi/cron/$createdId" || it.path == "/api/v1/hermes/cron/$createdId")
+                    }
                 }
                 assertFalse(fix.vm.state.value.routinesTasks.routines.first { it.id == createdId }.enabled)
 
                 fix.vm.runRoutineCronNow(createdId)
                 awaitCondition(timeoutMs = 6_000L, description = "routine run triggered") {
-                    server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/hermes/cron/$createdId/run" }
+                    server.recordedRequests.any {
+                        it.method == "POST" &&
+                            (it.path == "/api/v1/fabushi/cron/$createdId/run" || it.path == "/api/v1/hermes/cron/$createdId/run")
+                    }
                 }
 
                 fix.vm.deleteRoutineCron(createdId)
@@ -140,7 +149,10 @@ class DesktopV2118OpenBotE2eTest {
                 val apprId = fix.vm.state.value.routinesTasks.approvals.first().id
                 fix.vm.decideServerApproval(apprId, approved = true)
                 awaitCondition(timeoutMs = 6_000L, description = "approval decided") {
-                    server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/hermes/approvals/$apprId/decide" }
+                    server.recordedRequests.any {
+                        it.method == "POST" &&
+                            (it.path == "/api/v1/fabushi/approvals/$apprId/decide" || it.path == "/api/v1/hermes/approvals/$apprId/decide")
+                    }
                 }
                 assertEquals("approved", fix.vm.state.value.routinesTasks.approvals.first { it.id == apprId }.status)
 

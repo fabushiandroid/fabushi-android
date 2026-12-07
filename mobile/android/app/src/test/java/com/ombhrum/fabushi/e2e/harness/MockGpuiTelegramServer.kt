@@ -156,6 +156,7 @@ class MockGpuiTelegramServer : AutoCloseable {
         val myReactions: MutableSet<String> = LinkedHashSet(),
         var inlineKeyboard: JSONArray? = null,
         var poll: JSONObject? = null,
+        var caption: String? = null,
     )
 
     data class MockFolder(
@@ -227,6 +228,10 @@ class MockGpuiTelegramServer : AutoCloseable {
         val clientName: String,
         val scopes: List<String> = listOf("remote.read", "remote.exec"),
         val allowedNodeIds: List<String> = emptyList(),
+        val allowedConnectorIds: List<String> = emptyList(),
+        val createdAtMs: Long = 0L,
+        val lastUsedMs: Long = 0L,
+        val expiresAtMs: Long = 0L,
     )
 
     data class MockMedia(
@@ -1238,6 +1243,37 @@ class MockGpuiTelegramServer : AutoCloseable {
                                 .put("pinned_message_ids", JSONArray(chat.pinnedMessageIds)),
                         )
                     }
+                    sub == "messages" && segs.size == 2 && method == "POST" -> {
+                        if (body.has("scheduled_at_ms") || body.has("schedule_date")) {
+                            val sid = idGen.incrementAndGet()
+                            val schedAt = body.optLong("scheduled_at_ms", body.optLong("schedule_date", System.currentTimeMillis() + 60_000L))
+                            val item = JSONObject()
+                                .put("id", sid)
+                                .put("chat_id", cid)
+                                .put("text", body.optString("text"))
+                                .put("scheduledAtMs", schedAt)
+                                .put("scheduled_at_ms", schedAt)
+                                .put("status", "scheduled")
+                            scheduledMessagesByChat.computeIfAbsent(cid) { mutableListOf() }.add(item)
+                            return@synchronized HttpResult.json(JSONObject().put("message", item).put("id", sid))
+                        }
+                        val mid = idGen.incrementAndGet()
+                        val nowMs = System.currentTimeMillis()
+                        val msg = MockMessage(
+                            id = mid,
+                            chatId = cid,
+                            senderId = me.userId,
+                            senderName = me.firstName,
+                            text = body.optString("text", ""),
+                            dateMs = nowMs,
+                        )
+                        messagesByChat.computeIfAbsent(cid) { mutableListOf() }.add(msg)
+                        chat?.lastMessageDateMs = nowMs
+                        currentPts += 1L
+                        return@synchronized HttpResult.json(
+                            JSONObject().put("message_id", mid).put("id", mid).put("pts", currentPts).put("date_ms", nowMs).put("status", "sent"),
+                        )
+                    }
                     sub == "messages" && segs.size == 2 && method == "GET" -> {
                         val all = messagesByChat[cid].orEmpty().sortedBy { it.id }
                         val beforeId = req.queryParam("before_id")?.toLongOrNull()
@@ -1409,6 +1445,22 @@ class MockGpuiTelegramServer : AutoCloseable {
                         val targetId = segs.getOrNull(2).orEmpty()
                         scheduledMessagesByChat[cid]?.removeAll { it.optString("id") == targetId || it.optLong("id").toString() == targetId }
                         return@synchronized HttpResult.json(JSONObject().put("sent", true).put("message_id", targetId))
+                    }
+                    sub == "scheduled" && method == "PUT" && segs.size == 3 -> {
+                        val targetId = segs[2]
+                        val existing = scheduledMessagesByChat[cid]?.firstOrNull { it.optString("id") == targetId || it.optLong("id").toString() == targetId }
+                            ?: return@synchronized HttpResult.error(404, "not_found", "Scheduled message $targetId not found")
+                        if (body.has("text")) existing.put("text", body.optString("text"))
+                        if (body.has("scheduled_at_ms")) {
+                            val nextTs = body.optLong("scheduled_at_ms")
+                            existing.put("scheduledAtMs", nextTs).put("scheduled_at_ms", nextTs)
+                        }
+                        return@synchronized HttpResult.json(JSONObject().put("message", existing).put("updated", true))
+                    }
+                    sub == "scheduled" && method == "DELETE" && segs.size == 3 -> {
+                        val targetId = segs[2]
+                        val removed = scheduledMessagesByChat[cid]?.removeAll { it.optString("id") == targetId || it.optLong("id").toString() == targetId } ?: false
+                        return@synchronized HttpResult.json(JSONObject().put("deleted", removed).put("message_id", targetId))
                     }
                     sub == "topics" && method == "GET" -> {
                         val arr = JSONArray()
@@ -2057,7 +2109,11 @@ class MockGpuiTelegramServer : AutoCloseable {
                         .put("family_id", g.familyId)
                         .put("client_name", g.clientName)
                         .put("scopes", JSONArray(g.scopes))
-                        .put("allowed_node_ids", JSONArray(g.allowedNodeIds)),
+                        .put("allowed_node_ids", JSONArray(g.allowedNodeIds))
+                        .put("allowed_connector_ids", JSONArray(g.allowedConnectorIds))
+                        .put("created_at_ms", g.createdAtMs)
+                        .put("last_used_ms", g.lastUsedMs)
+                        .put("expires_at_ms", g.expiresAtMs),
                 )
             }
             return@synchronized HttpResult.json(JSONObject().put("grants", arr))
@@ -2120,8 +2176,17 @@ class MockGpuiTelegramServer : AutoCloseable {
             marketplaceConnections.values.forEach { arr.put(it) }
             return@synchronized HttpResult.json(JSONObject().put("connections", arr))
         }
-        if (method == "POST" && path == "/api/v1/marketplace/connections/connect") {
-            val appId = body.optString("appId").ifBlank { body.optString("app_id") }
+        if (method == "POST" && (path == "/api/v1/marketplace/connections/connect" || (path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/connect")))) {
+            val pathId = if (path != "/api/v1/marketplace/connections/connect") {
+                val raw = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/connect")
+                runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+            } else ""
+            val appId = pathId.ifBlank {
+                body.optString("appId").ifBlank {
+                    body.optString("app_id").ifBlank { body.optString("connection_id", body.optString("connectionId")) }
+                }
+            }
+            connectorDiagnoseStatusById.remove(appId)
             val conn = JSONObject()
                 .put("app_id", appId)
                 .put("kind", body.optString("kind", "connector"))
@@ -2130,16 +2195,38 @@ class MockGpuiTelegramServer : AutoCloseable {
                 .put("endpoint", body.optString("endpoint"))
                 .put("discovered_tools", JSONArray())
             marketplaceConnections[appId] = conn
-            return@synchronized HttpResult.json(JSONObject().put("connection", conn))
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("connection", conn)
+                    .put("connection_id", appId)
+                    .put("connectionId", appId)
+                    .put("status", "connected")
+                    .put("healthy", true)
+                    .put("needsReauth", false)
+                    .put("rotated", true),
+            )
         }
         if (method == "POST" && path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/probe")) {
             val rawId = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/probe")
             val appId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
+            val forcedStatus = connectorDiagnoseStatusById[appId]
+            if (forcedStatus == 401 || forcedStatus == 403) {
+                return@synchronized HttpResult.error(forcedStatus, "needs_reauth", "Connector $appId token expired")
+            }
             val tools = JSONArray()
                 .put(JSONObject().put("name", "list_pull_requests").put("description", "List repository PRs"))
                 .put(JSONObject().put("name", "search_code").put("description", "Search repository code"))
             marketplaceConnections[appId]?.put("discovered_tools", tools)
-            return@synchronized HttpResult.json(JSONObject().put("ok", true).put("tools", tools))
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("ok", true)
+                    .put("connection_id", appId)
+                    .put("connectionId", appId)
+                    .put("status", "connected")
+                    .put("healthy", true)
+                    .put("needsReauth", false)
+                    .put("tools", tools),
+            )
         }
         if (method == "POST" && path.startsWith("/api/v1/marketplace/connections/") && path.endsWith("/diagnose")) {
             val rawId = path.removePrefix("/api/v1/marketplace/connections/").removeSuffix("/diagnose")
@@ -2226,7 +2313,7 @@ class MockGpuiTelegramServer : AutoCloseable {
             val st = marketplaceOAuthAttempts[attemptId] ?: "completed"
             return@synchronized HttpResult.json(JSONObject().put("attempt_id", attemptId).put("status", st))
         }
-        if (method == "GET" && path == "/api/v1/hermes/usage") {
+        if (method == "GET" && (path == "/api/v1/fabushi/usage" || path == "/api/v1/hermes/usage")) {
             val totals = JSONObject()
                 .put("processed_tokens", 125_400L)
                 .put("uncached_input", 48_000L)
@@ -2254,12 +2341,12 @@ class MockGpuiTelegramServer : AutoCloseable {
                 .put(JSONObject().put("id", "tx-1").put("title", "Top-up Stars").put("kind", "stars").put("amount", 500L))
             return@synchronized HttpResult.json(JSONObject().put("transactions", txs))
         }
-        if (method == "GET" && path == "/api/v1/hermes/cron") {
+        if (method == "GET" && (path == "/api/v1/fabushi/cron" || path == "/api/v1/hermes/cron")) {
             val arr = JSONArray()
             hermesCronJobs.values.forEach { arr.put(it) }
             return@synchronized HttpResult.json(JSONObject().put("jobs", arr))
         }
-        if (method == "POST" && path == "/api/v1/hermes/cron") {
+        if (method == "POST" && (path == "/api/v1/fabushi/cron" || path == "/api/v1/hermes/cron")) {
             val cid = "cron-${idGen.incrementAndGet()}"
             val job = JSONObject()
                 .put("id", cid)
@@ -2267,16 +2354,40 @@ class MockGpuiTelegramServer : AutoCloseable {
                 .put("schedule", body.optString("schedule", "0 9 * * *"))
                 .put("prompt", body.optString("prompt"))
                 .put("enabled", body.optBoolean("enabled", true))
+                .put("execution_mode", body.optString("execution_mode", "agent"))
+                .put("timezone", body.optString("timezone", "UTC"))
+            if (body.has("script_program")) job.put("script_program", body.optString("script_program"))
+            if (body.has("inline_script")) job.put("inline_script", body.optString("inline_script"))
+            if (body.has("interpreter")) job.put("interpreter", body.optString("interpreter"))
+            if (body.has("workflow_json")) job.put("workflow_json", body.optString("workflow_json"))
             hermesCronJobs[cid] = job
             return@synchronized HttpResult.json(JSONObject().put("job", job))
         }
-        if (method == "POST" && path.startsWith("/api/v1/hermes/cron/") && path.endsWith("/run")) {
-            val cid = path.removePrefix("/api/v1/hermes/cron/").removeSuffix("/run")
+        val cronPrefix = when {
+            path.startsWith("/api/v1/fabushi/cron/") -> "/api/v1/fabushi/cron/"
+            path.startsWith("/api/v1/hermes/cron/") -> "/api/v1/hermes/cron/"
+            else -> null
+        }
+        if (cronPrefix != null && method == "GET" && path.endsWith("/history")) {
+            val cid = path.removePrefix(cronPrefix).removeSuffix("/history")
+            val history = JSONArray().put(
+                JSONObject()
+                    .put("id", "hist-$cid-1")
+                    .put("run_id", "run-$cid-1")
+                    .put("status", "completed")
+                    .put("started_at_ms", 1_765_000_000_000L)
+                    .put("finished_at_ms", 1_765_000_002_500L)
+                    .put("output", "Executed pure-script cron $cid cleanly"),
+            )
+            return@synchronized HttpResult.json(JSONObject().put("job_id", cid).put("history", history))
+        }
+        if (cronPrefix != null && method == "POST" && path.endsWith("/run")) {
+            val cid = path.removePrefix(cronPrefix).removeSuffix("/run")
             hermesCronJobs[cid]?.put("last_run_status", "triggered")
             return@synchronized HttpResult.json(JSONObject().put("triggered", true).put("id", cid))
         }
-        if (method == "PATCH" && path.startsWith("/api/v1/hermes/cron/")) {
-            val cid = path.removePrefix("/api/v1/hermes/cron/")
+        if (cronPrefix != null && method == "PATCH") {
+            val cid = path.removePrefix(cronPrefix)
             val job = hermesCronJobs[cid] ?: JSONObject().put("id", cid)
             if (body.has("enabled")) job.put("enabled", body.optBoolean("enabled"))
             if (body.has("name")) job.put("name", body.optString("name"))
@@ -2284,12 +2395,12 @@ class MockGpuiTelegramServer : AutoCloseable {
             hermesCronJobs[cid] = job
             return@synchronized HttpResult.json(JSONObject().put("job", job))
         }
-        if (method == "DELETE" && path.startsWith("/api/v1/hermes/cron/")) {
-            val cid = path.removePrefix("/api/v1/hermes/cron/")
+        if (cronPrefix != null && method == "DELETE") {
+            val cid = path.removePrefix(cronPrefix)
             hermesCronJobs.remove(cid)
             return@synchronized HttpResult.json(JSONObject().put("deleted", true).put("id", cid))
         }
-        if (method == "GET" && path == "/api/v1/hermes/approvals") {
+        if (method == "GET" && (path == "/api/v1/fabushi/approvals" || path == "/api/v1/hermes/approvals")) {
             if (hermesApprovals.isEmpty()) {
                 hermesApprovals["appr-1"] = JSONObject()
                     .put("id", "appr-1")
@@ -2302,9 +2413,14 @@ class MockGpuiTelegramServer : AutoCloseable {
             hermesApprovals.values.forEach { arr.put(it) }
             return@synchronized HttpResult.json(JSONObject().put("approvals", arr))
         }
-        if (method == "POST" && path.startsWith("/api/v1/hermes/approvals/") && path.endsWith("/decide")) {
-            val aid = path.removePrefix("/api/v1/hermes/approvals/").removeSuffix("/decide")
-            val approved = body.optBoolean("approved", false)
+        val approvalPrefix = when {
+            path.startsWith("/api/v1/fabushi/approvals/") -> "/api/v1/fabushi/approvals/"
+            path.startsWith("/api/v1/hermes/approvals/") -> "/api/v1/hermes/approvals/"
+            else -> null
+        }
+        if (approvalPrefix != null && method == "POST" && path.endsWith("/decide")) {
+            val aid = path.removePrefix(approvalPrefix).removeSuffix("/decide")
+            val approved = body.optBoolean("approved", false) || body.optString("decision").equals("approve", ignoreCase = true)
             hermesApprovals[aid]?.put("status", if (approved) "approved" else "denied")
             return@synchronized HttpResult.json(JSONObject().put("id", aid).put("status", if (approved) "approved" else "denied"))
         }
@@ -2330,13 +2446,17 @@ class MockGpuiTelegramServer : AutoCloseable {
             return@synchronized HttpResult.json(JSONObject().put("id", tid).put("approved", approved))
         }
 
-        // ---- M3 / Desktop v2.2.6+ Parity Routes (E2EE, IM, Billing, Community, Content Hub) ----
+        // ---- M3 / Desktop v2.7.1 Parity Routes (E2EE, IM, Billing, Community, Content Hub) ----
         if (path == "/api/v1/e2ee/status" || path == "/api/v1/e2ee/prekeys/count") {
             if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
             return@synchronized HttpResult.json(
                 JSONObject()
                     .put("supported", true)
                     .put("available", true)
+                    .put("user_id", me.userId)
+                    .put("device_id", req.queryParam("device_id") ?: "android-primary")
+                    .put("remaining_one_time_prekeys", e2eePrekeysByUser.size + 16)
+                    .put("has_signed_prekey", true)
                     .put("prekey_count", e2eePrekeysByUser.size + 1),
             )
         }
@@ -2360,8 +2480,51 @@ class MockGpuiTelegramServer : AutoCloseable {
                 JSONObject()
                     .put("chat_id", cid)
                     .put("peer_user_id", body.opt("peer_user_id") ?: body.opt("peerUserId") ?: 0L)
+                    .put("state", "active")
                     .put("status", "active")
+                    .put("ttl_seconds", 86400)
+                    .put("key_fingerprint", "fp-init-$cid")
                     .apply { e2eeInitSafetyFingerprint?.let { put("safetyFingerprint", it) } },
+            )
+        }
+        if (method == "POST" && path == "/api/v1/secret-chats/accept") {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            val cid = body.optLong("chat_id", body.optLong("chatId", 0L))
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("chat_id", cid)
+                    .put("state", "active")
+                    .put("key_fingerprint", body.optString("key_fingerprint").ifBlank { "fp-accepted-$cid" })
+                    .put("ttl_seconds", 3600),
+            )
+        }
+        if (method == "POST" && path == "/api/v1/secret-chats/rekey") {
+            if (!e2eeSupported) return@synchronized HttpResult.error(501, "not_implemented", "E2EE unsupported by server")
+            val cid = body.optLong("chat_id", body.optLong("chatId", 0L))
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("chat_id", cid)
+                    .put("state", "rekeyed")
+                    .put("key_fingerprint", body.optString("key_fingerprint").ifBlank { "fp-rekeyed-$cid" })
+                    .put("ttl_seconds", 3600),
+            )
+        }
+        if (method == "POST" && path == "/api/v1/secret-chats/destroy") {
+            val cid = body.optLong("chat_id", body.optLong("chatId", 0L))
+            return@synchronized HttpResult.json(
+                JSONObject().put("destroyed", true).put("chat_id", cid).put("state", "destroyed"),
+            )
+        }
+        if (method == "GET" && path.startsWith("/api/v1/secret-chats/")) {
+            val rawCid = path.removePrefix("/api/v1/secret-chats/")
+            val cid = rawCid.toLongOrNull() ?: 0L
+            return@synchronized HttpResult.json(
+                JSONObject()
+                    .put("chat_id", cid)
+                    .put("state", "active")
+                    .put("peer_user_id", 2L)
+                    .put("key_fingerprint", "fp-get-$cid")
+                    .put("ttl_seconds", 7200),
             )
         }
         if (method == "POST" && path == "/api/v1/messages/translate") {
@@ -2613,6 +2776,7 @@ class MockGpuiTelegramServer : AutoCloseable {
             if (m.sizeBytes > 0) put("size_bytes", m.sizeBytes)
             m.inlineKeyboard?.let { put("inline_keyboard", it) }
             m.poll?.let { put("poll", it) }
+            m.caption?.let { put("caption", it) }
         }
 
     private fun folderToJson(f: MockFolder): JSONObject = JSONObject()

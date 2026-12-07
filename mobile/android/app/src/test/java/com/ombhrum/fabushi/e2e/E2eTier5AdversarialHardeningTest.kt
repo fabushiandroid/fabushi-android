@@ -91,13 +91,13 @@ class E2eTier5AdversarialHardeningTest {
      * silently returns `""`, masking real-device bugs!).
      */
     private class ArtEmulatingJSONObject(source: String) : JSONObject(source) {
-        override fun optString(key: String?): String = optString(key, "")
+        override fun optString(name: String?): String = optString(name, "")
 
-        override fun optString(key: String?, defaultValue: String?): String {
-            if (key == null) return defaultValue ?: ""
-            val value = opt(key)
+        override fun optString(name: String?, fallback: String): String {
+            if (name == null) return fallback
+            val value = opt(name)
             if (value === JSONObject.NULL) return "null"
-            return if (value == null) (defaultValue ?: "") else value.toString()
+            return value?.toString() ?: fallback
         }
 
         override fun optJSONObject(key: String?): JSONObject? {

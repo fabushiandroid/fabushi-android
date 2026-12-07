@@ -2141,8 +2141,8 @@ fn e2e_t1_a1() {
 
     // 1. Parity metadata
     let info = host.dispatch("feature.info", &json!({})).expect("feature.info");
-    assert_eq!(info["desktopParityVersion"], "2.2.6");
-    assert_eq!(info["desktopParityCommit"], "25fd2165");
+    assert_eq!(info["desktopParityVersion"], "2.7.1");
+    assert_eq!(info["desktopParityCommit"], "f4dbe5462d");
     assert_eq!(info["sqliteWal"], true);
 
     // 2. Zero fake cloud nodes (only local-android-mika standby)
@@ -2250,7 +2250,7 @@ fn e2e_t1_a1() {
     mahayana_app_host_destroy(handle);
     let parsed: Value = serde_json::from_str(&c_resp_str).unwrap();
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["desktopParityVersion"], "2.2.6");
+    assert_eq!(parsed["result"]["desktopParityVersion"], "2.7.1");
 }
 
 #[test]
@@ -4314,7 +4314,7 @@ fn e2e_t2_e1() {
 
     let b_start = Instant::now();
     let info = host.dispatch("feature.info", &json!({})).expect("concurrent feature.info");
-    assert_eq!(info["desktopParityVersion"], "2.2.6");
+    assert_eq!(info["desktopParityVersion"], "2.7.1");
     let sess = host.dispatch("telegram.server.session", &json!({})).expect("concurrent session");
     assert_eq!(sess["authenticated"], true);
     host.dispatch(

@@ -33,6 +33,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -658,6 +659,11 @@ fun ContentHubScreen(
     onOpenGlobalDharma: () -> Unit,
     onOpenMiniAppPluginId: (String) -> Unit = {},
     onPlayOrToggleMusicTrack: (CatalogItemModel) -> Unit = {},
+    onRefreshFappCatalog: () -> Unit = {},
+    onInstallFapp: (appId: String, version: String) -> Unit = { _, _ -> },
+    onConfirmFappPermissionDiff: (appId: String, approved: Boolean) -> Unit = { _, _ -> },
+    onUninstallFapp: (appId: String) -> Unit = {},
+    onSyncFapp: (appId: String) -> Unit = {},
 ) {
     val hub = state.contentHubState
     var activeTab by remember {
@@ -905,6 +911,20 @@ fun ContentHubScreen(
                             }
                         }
                     }
+                }
+
+                // R7: Offline Installable `.fapp` MiniApp Catalog, Installed & Sync Section
+                item {
+                    FappCatalogAndInstalledSection(
+                        fappState = state.fappCatalogState,
+                        palette = palette,
+                        isZh = isZh,
+                        onRefresh = onRefreshFappCatalog,
+                        onInstall = onInstallFapp,
+                        onConfirmPermissionDiff = onConfirmFappPermissionDiff,
+                        onUninstall = onUninstallFapp,
+                        onSync = onSyncFapp,
+                    )
                 }
             }
 
@@ -2248,8 +2268,11 @@ fun StoryViewerOverlay(
     isZh: Boolean,
     reducedMotion: Boolean,
     onClose: () -> Unit,
+    onReplyStory: ((storyId: String, text: String) -> Unit)? = null,
 ) {
     BackHandler(onBack = onClose)
+    var replyDraft by remember(story.id) { mutableStateOf("") }
+    var replySentNotice by remember(story.id) { mutableStateOf(false) }
     val gradients = listOf(
         listOf(Color(0xFF141E30), Color(0xFF243B55)),
         listOf(Color(0xFF232526), Color(0xFF414345)),
@@ -2264,7 +2287,6 @@ fun StoryViewerOverlay(
             .background(Brush.verticalGradient(colors))
             .statusBarsPadding()
             .navigationBarsPadding()
-            .clickable(onClick = onClose)
             .testTag("story-viewer-overlay"),
     ) {
         Column(
@@ -2308,7 +2330,8 @@ fun StoryViewerOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
+                    .clickable(onClick = onClose)
+                    .padding(horizontal = 8.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (story.headline.isNotBlank()) {
@@ -2329,12 +2352,422 @@ fun StoryViewerOverlay(
                 }
             }
 
+            // R11: Story Reply Composer
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (replySentNotice) {
+                    Text(
+                        text = if (isZh) "已发送动态回复" else "Story reply sent",
+                        color = Color(0xFF7EE787),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
+                }
+                if (onReplyStory != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("story-reply-composer"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = replyDraft,
+                            onValueChange = { replyDraft = it; replySentNotice = false },
+                            placeholder = {
+                                Text(
+                                    text = if (isZh) "回复这条动态…" else "Reply to story…",
+                                    color = Color.White.copy(alpha = 0.70f),
+                                    fontSize = 13.sp,
+                                )
+                            },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedBorderColor = Color.White.copy(alpha = 0.75f),
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.38f),
+                                cursorColor = Color.White,
+                            ),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            enabled = replyDraft.isNotBlank(),
+                            onClick = {
+                                val text = replyDraft.trim()
+                                if (text.isNotEmpty()) {
+                                    onReplyStory(story.id, text)
+                                    replyDraft = ""
+                                    replySentNotice = true
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color(0xFF141E30),
+                            ),
+                            modifier = Modifier.testTag("story-reply-send-button"),
+                        ) {
+                            Text(if (isZh) "发送" else "Send", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = if (isZh) "轻触内容区关闭动态" else "Tap content to close",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 12.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 9. Installable Offline `.fapp` MiniApp Catalog, Installed & Sync UI (`R7`)
+// ============================================================================
+
+@Composable
+fun FappCatalogAndInstalledSection(
+    fappState: FabushiFappCatalogUiState,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onRefresh: () -> Unit,
+    onInstall: (appId: String, version: String) -> Unit,
+    onConfirmPermissionDiff: (appId: String, approved: Boolean) -> Unit,
+    onUninstall: (appId: String) -> Unit,
+    onSync: (appId: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("fapp-catalog-section"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isZh) "离线 .fapp 小程序生态" else "Offline .fapp MiniApp Catalog",
+                    color = palette.primaryText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = if (isZh) {
+                        "已安装 ${fappState.installedApps.size} · 目录 ${fappState.catalogApps.size}" +
+                            (fappState.lastSyncStatus?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
+                    } else {
+                        "${fappState.installedApps.size} installed · ${fappState.catalogApps.size} in catalog" +
+                            (fappState.lastSyncStatus?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
+                    },
+                    color = palette.groupedSecondaryText,
+                    fontSize = 11.sp,
+                )
+            }
+            TextButton(onClick = onRefresh) {
+                Text(if (isZh) "同步目录" else "Refresh", color = palette.primaryAccent, fontSize = 12.sp)
+            }
+        }
+
+        if (fappState.loading) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
+        }
+        if (!fappState.error.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.destructiveRed.copy(alpha = 0.12f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = fappState.error,
+                    color = palette.destructiveRed,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+
+        // Installed `.fapp` Packages
+        if (fappState.installedApps.isNotEmpty()) {
             Text(
-                text = if (isZh) "轻触任意位置关闭动态" else "Tap anywhere to close",
-                color = Color.White.copy(alpha = 0.65f),
+                text = if (isZh) "已安装应用 (${fappState.installedApps.size})" else "Installed Apps (${fappState.installedApps.size})",
+                color = palette.groupedSecondaryText,
                 fontSize = 12.sp,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
+                fontWeight = FontWeight.SemiBold,
             )
+            fappState.installedApps.forEach { rec ->
+                val isSyncing = fappState.syncingAppId == rec.appId
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.groupedRowBg,
+                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fapp-installed-${rec.appId}"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(rec.name, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(
+                                    text = "${rec.appId} · v${rec.version}",
+                                    color = palette.groupedSecondaryText,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    enabled = !isSyncing,
+                                    onClick = { onSync(rec.appId) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = if (isSyncing) (if (isZh) "同步中…" else "Syncing…") else (if (isZh) "同步" else "Sync"),
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onUninstall(rec.appId) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text(if (isZh) "卸载" else "Uninstall", color = palette.destructiveRed, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        if (rec.grantedPermissions.isNotEmpty()) {
+                            Text(
+                                text = (if (isZh) "已授权权限：" else "Granted: ") + rec.grantedPermissions.joinToString(", "),
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Catalog `.fapp` Packages
+        if (fappState.catalogApps.isNotEmpty()) {
+            Text(
+                text = if (isZh) "可安装 .fapp 目录 (${fappState.catalogApps.size})" else "Catalog Packages (${fappState.catalogApps.size})",
+                color = palette.groupedSecondaryText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            fappState.catalogApps.forEach { entry ->
+                val isInstalled = !entry.installedVersion.isNullOrBlank()
+                val needsUpgrade = isInstalled && entry.installedVersion != entry.version
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.groupedRowBg,
+                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fapp-catalog-${entry.appId}"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(entry.name, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    if (entry.verified) {
+                                        Surface(shape = RoundedCornerShape(6.dp), color = palette.secretGreen.copy(alpha = 0.14f)) {
+                                            Text(
+                                                text = if (isZh) "已验签" else "Verified",
+                                                color = palette.statusGreenText,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "${entry.publisher} · v${entry.version} · ${entry.category}",
+                                    color = palette.groupedSecondaryText,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Button(
+                                onClick = { onInstall(entry.appId, entry.version) },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primaryAccent,
+                                    contentColor = wcagOnAccentTextColor(palette.primaryAccent),
+                                ),
+                            ) {
+                                Text(
+                                    text = when {
+                                        needsUpgrade -> if (isZh) "升级" else "Update"
+                                        isInstalled -> if (isZh) "重装" else "Reinstall"
+                                        else -> if (isZh) "安装" else "Install"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        if (entry.description.isNotBlank()) {
+                            Text(entry.description, color = palette.secondaryText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (entry.permissions.isNotEmpty()) {
+                            Text(
+                                text = (if (isZh) "声明能力：" else "Capabilities: ") + entry.permissions.joinToString(", "),
+                                color = palette.groupedSecondaryText,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // R7: Permission Diff Gate Dialog
+    fappState.pendingPermissionDiff?.let { diff ->
+        AlertDialog(
+            onDismissRequest = { onConfirmPermissionDiff(diff.appId, false) },
+            containerColor = palette.modalBg,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.primaryText,
+            modifier = Modifier.testTag("fapp-permission-diff-dialog"),
+            title = {
+                Text(
+                    text = if (isZh) "权限变更审核 · ${diff.appName}" else "Permission Diff Gate · ${diff.appName}",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (isZh) {
+                            "安装 / 升级至 v${diff.targetVersion} 需要以下新增权限："
+                        } else {
+                            "Installing/updating to v${diff.targetVersion} requests new capabilities:"
+                        },
+                        fontSize = 13.sp,
+                        color = palette.secondaryText,
+                    )
+                    val highlightList = diff.addedPermissions.ifEmpty { diff.requestedPermissions }
+                    highlightList.forEach { perm ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = palette.warningSoftBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "+ $perm",
+                                color = palette.warningTextColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onConfirmPermissionDiff(diff.appId, true) },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                ) {
+                    Text(if (isZh) "批准并安装" else "Approve & Install")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onConfirmPermissionDiff(diff.appId, false) }) {
+                    Text(if (isZh) "拒绝" else "Deny", color = palette.destructiveRed)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+fun FabushiFappCatalogSheet(
+    visible: Boolean,
+    fappState: FabushiFappCatalogUiState,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    onRefresh: () -> Unit,
+    onInstall: (appId: String, version: String) -> Unit,
+    onConfirmPermissionDiff: (appId: String, approved: Boolean) -> Unit,
+    onUninstall: (appId: String) -> Unit,
+    onSync: (appId: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!visible) return
+    TelegramModalOverlay(onDismiss = onDismiss) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 20.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = palette.sheetBg,
+            border = BorderStroke(0.75.dp, palette.groupedBorder),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isZh) ".fapp 离线小程序商店" else ".fapp MiniApp Store",
+                        color = palette.primaryText,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    IconButton(onClick = onDismiss) {
+                        TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 20.dp)
+                    }
+                }
+                FappCatalogAndInstalledSection(
+                    fappState = fappState,
+                    palette = palette,
+                    isZh = isZh,
+                    onRefresh = onRefresh,
+                    onInstall = onInstall,
+                    onConfirmPermissionDiff = onConfirmPermissionDiff,
+                    onUninstall = onUninstall,
+                    onSync = onSync,
+                )
+            }
         }
     }
 }

@@ -2031,25 +2031,25 @@ fn t1_fa09_04_apple_content_hub_all_10_catalog_and_creations_routes() {
 fn t1_fa10_03_feature_info_v260_parity_and_c_abi_ffi_lifecycle() {
     let dir = TempDirGuard::new("t1_fa10_03_feature_info");
 
-    // Prod host reports 2.6.0
+    // Prod host reports 2.7.0
     {
         let prod = dir.prod_host();
         let info = dispatch_ok(&prod, "feature.info", json!({}));
         assert_eq!(info["platform"], "android");
         assert_eq!(info["protocolVersion"], "2");
-        assert_eq!(info["runtimeVersion"], "2.6.0");
-        assert_eq!(info["desktopParityVersion"], "2.2.6");
-        assert_eq!(info["desktopParityCommit"], "25fd2165");
+        assert_eq!(info["runtimeVersion"], "2.7.0");
+        assert_eq!(info["desktopParityVersion"], "2.7.1");
+        assert_eq!(info["desktopParityCommit"], "f4dbe5462d");
         assert_eq!(info["sqliteWal"], true);
     }
 
-    // Test host reports 2.6.0-test
+    // Test host reports 2.7.0-test
     {
         let test_h = dir.test_host();
         let info = dispatch_ok(&test_h, "feature.info", json!({}));
-        assert_eq!(info["runtimeVersion"], "2.6.0-test");
-        assert_eq!(info["desktopParityVersion"], "2.2.6");
-        assert_eq!(info["desktopParityCommit"], "25fd2165");
+        assert_eq!(info["runtimeVersion"], "2.7.0-test");
+        assert_eq!(info["desktopParityVersion"], "2.7.1");
+        assert_eq!(info["desktopParityCommit"], "f4dbe5462d");
     }
 
     // Real C-ABI FFI lifecycle (prod + test handles + null pointer safety + post-destroy rejection)
@@ -2066,7 +2066,7 @@ fn t1_fa10_03_feature_info_v260_parity_and_c_abi_ffi_lifecycle() {
     unsafe { mahayana_app_host_free_string(ptr) };
     let parsed: Value = serde_json::from_str(&resp_str).unwrap();
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["runtimeVersion"], "2.6.0");
+    assert_eq!(parsed["result"]["runtimeVersion"], "2.7.0");
 
     // Null request pointer fails closed without crashing
     let null_ptr = unsafe { mahayana_app_host_dispatch_with_handle(prod_handle, std::ptr::null()) };

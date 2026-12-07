@@ -374,7 +374,36 @@ data class QueuedMessageItem(
     val createdAtMs: Long = System.currentTimeMillis(),
     val steerRefused: Boolean = false,
     val steerRefusedReason: String? = null,
+    val badgeKind: String = "message", // "workflow" | "routine" | "subagent" | "running" | "message"
+    val sanitizedSingleLine: String = QueuedMessageFormatter.sanitizeSingleLine(text),
 )
+
+object QueuedMessageFormatter {
+    fun sanitizeSingleLine(raw: String, maxChars: Int = 140): String {
+        val collapsed = raw
+            .replace("\r\n", " ")
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace('\t', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (collapsed.length <= maxChars) collapsed else collapsed.take((maxChars - 1).coerceAtLeast(1)) + "…"
+    }
+
+    fun detectBadgeKind(raw: String, explicitKind: String? = null): String {
+        val explicit = explicitKind?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (explicit in setOf("workflow", "routine", "subagent", "running", "message")) {
+            return explicit
+        }
+        val trimmed = raw.trim().lowercase(Locale.ROOT)
+        return when {
+            trimmed.startsWith("/workflow") || trimmed.contains("[workflow]") -> "workflow"
+            trimmed.startsWith("/routine") || trimmed.startsWith("/cron") || trimmed.contains("[routine]") -> "routine"
+            trimmed.startsWith("/subagent") || trimmed.startsWith("/mika") || trimmed.contains("[subagent]") -> "subagent"
+            else -> "message"
+        }
+    }
+}
 
 const val CHANNEL_ASSIGNMENT_LIMIT: Int = 8
 
@@ -660,6 +689,16 @@ data class RoutineCronItem(
     val enabled: Boolean = true,
     val lastRunStatus: String = "",
     val botId: Long? = null,
+    val timezone: String = "UTC",
+    val executionMode: String = "agent", // "agent" | "script" | "workflow"
+    val scriptProgram: String? = null,
+    val scriptArgsJson: String? = null,
+    val scriptCwd: String? = null,
+    val inlineScript: String? = null,
+    val interpreter: String? = null,
+    val workflowJson: String? = null,
+    val lastRunMs: Long? = null,
+    val nextRunMs: Long? = null,
 )
 
 @Immutable
@@ -681,7 +720,7 @@ data class RoutinesAndTasksUiState(
 )
 
 // ============================================================================
-// In-Chat Mobile Browser Sheet & Post-Update What's New (v2.1.11 & v2.0.14)
+// In-Chat Mobile Browser Sheet & Post-Update What's New (v2.7.0)
 // ============================================================================
 
 @Immutable
@@ -695,6 +734,11 @@ data class InChatBrowserState(
     val takeoverCardId: String? = null,
     val takeoverInstruction: String = "",
     val isOAuthFlow: Boolean = false,
+    val navigationFailed: Boolean = false,
+    val errorMessage: String? = null,
+    val reloadNonce: Int = 0,
+    val initDataSigned: String? = null,
+    val launchReady: Boolean = true,
 )
 
 fun isSafeInChatBrowserUrl(raw: String): Boolean {
@@ -729,48 +773,51 @@ data class WhatsNewHighlight(
 )
 
 object FabushiWhatsNewCatalog {
-    const val CURRENT_RELEASE_VERSION = "2.6.0"
+    const val CURRENT_RELEASE_VERSION = "2.7.0"
 
-    val HIGHLIGHTS_V260: List<WhatsNewHighlight> = listOf(
+    val HIGHLIGHTS_V270: List<WhatsNewHighlight> = listOf(
         WhatsNewHighlight(
-            badge = "Zero-Simulation Core",
-            titleZh = "桌面端 v2.2.6+ 零模拟架构与弹性内核",
-            titleEn = "Desktop v2.2.6+ Zero-Simulation & Resilience Kernel",
-            bodyZh = "引入纯 Rust opencode_core 弹性内核（单调 Epoch 护栏、崩溃安全草稿日志、1000 字敏感信息脱敏）、真实服务端 /compact 上下文压缩、真实 ChatPlan/TurnTrace/ask_ui 与本地 SQLite 卡片持久化。",
-            bodyEn = "Pure-Rust opencode_core resilience kernel (monotonic attempt/epoch fencing, crash-safe drafts, 1000-char secret redaction), real server /compact, authentic ChatPlan/TurnTrace/ask_ui, and SQLite local assist cards.",
+            badge = "E2EE Security",
+            titleZh = "端到端加密聊天完整生命周期与防明文降级锁",
+            titleEn = "Full E2EE Secret Chat Lifecycle & Plaintext Lockdown",
+            bodyZh = "支持 Accept / Rekey / Destroy 服务端全生命周期、销毁墓碑与本地消息擦除，并在编辑、草稿、转发 (NoForwards) 与清单操作上强制防明文降级。",
+            bodyEn = "Server-backed Accept/Rekey/Destroy lifecycle with destroyed-chat tombstones, local key/plaintext scrubbing, and fail-closed cleartext blocking across edits, drafts, forwards, and checklists.",
         ),
         WhatsNewHighlight(
-            badge = "Media & Search",
-            titleZh = "真实云端媒体缓存、可缩放看图与无损聊内搜索",
-            titleEn = "Real Cached Media, Zoomable Viewer & Non-Destructive Search",
-            bodyZh = "远端图片与语音自动原子缓存并支持 0.75x–2.0x 真实音频播放；看图支持双指缩放、双击放大与 MediaStore 保存相册；聊内搜索高亮定位且完整保留上下文。",
-            bodyEn = "Atomic disk caching for remote photos and 0.75x–2.0x MediaPlayer voice playback, pinch/double-tap zoomable viewer with MediaStore Save-to-Gallery, and non-destructive ▲/▼ in-chat search.",
+            badge = "Workflows & Cron V55",
+            titleZh = "统一工作流引擎、纯脚本定时任务与人工审批恢复",
+            titleEn = "Unified Workflows, Pure-Script Schedules & Checkpoint Resume",
+            bodyZh = "对齐 gpui-fabushi v2.7.1，原生支持 /api/v1/fabushi/workflows 工作流管理、零 Token 脚本定时任务、时区排程预览、执行历史与 HumanCheckpoint 审批恢复。",
+            bodyEn = "Aligned with gpui-fabushi v2.7.1: manage workflows, zero-token script schedules, IANA timezone cron previews, execution history, and HumanCheckpoint approvals on Android.",
         ),
         WhatsNewHighlight(
-            badge = "Mika Phone Control",
-            titleZh = "Mika 本机操控深度融合与 SPAKE2 无线配对",
-            titleEn = "Mika On-Device Control & SPAKE2 Wireless Pairing",
-            bodyZh = "Magpie API Key 一键同步 Mika 主模型（ModelRole.Main），无线调试直达 SPAKE2 配对向导，并将本机任务、确认卡片与后台状态统一到 OpenBot 工作台。",
-            bodyEn = "Magpie API keys now sync directly to Mika ModelRole.Main, Wireless ADB opens Mika's SPAKE2 PhoneSetup directly, and runs unify into OpenBot tasks and approvals.",
+            badge = "MiniApps & .fapp",
+            titleZh = "离线 .fapp 小程序生态与 WebView SDK/WebMCP 加固",
+            titleEn = "Installable .fapp Mini Apps & Hardened WebView WebMCP",
+            bodyZh = "新增 .fapp 离线包目录、权限差异门控与增量同步，延迟签名 tgWebAppData 导航，注入 Telegram.WebView.receiveEvent 与失败重载恢复。",
+            bodyEn = "Installable .fapp catalog with Permission Diff Gate and sync, deferred signed tgWebAppData launch, Telegram.WebView.receiveEvent support, WS WebMCP routing, and reload recovery.",
         ),
         WhatsNewHighlight(
-            badge = "V51 Billing & Community",
-            titleZh = "V51 订阅计费、Bluesky 社区与 Apple 内容中心协议层",
-            titleEn = "V51 Subscriptions, Bluesky Community & Content Hub Ready",
-            bodyZh = "内置多通道订阅与额度环（含 Google Play IAP 验单）、ATProto/Bluesky 社区与 Ozone 内容保护、内容中心/创作发布以及自定义 JSON 主题校验。",
-            bodyEn = "Full protocol support for V51 multi-rail billing & Google Play IAP verification, Bluesky/ATProto community with Ozone moderation, Apple Content Hub, and validated custom JSON themes.",
+            badge = "IM & Queue Craft",
+            titleZh = "Antigravity 消息队列托盘、文档/音频说明与全量 IM 对齐",
+            titleEn = "Antigravity Queue Tray, Media Captions & Full IM Parity",
+            bodyZh = "升级单行队列托盘（排序/清空/空闲直发/自动续发）、支持点击+长按统一录音与真实 VU 波形、文档/音频独立说明以及互动待办清单、投票成员、入群审批与收藏标签。",
+            bodyEn = "Single-line composer queue tray with badges/reorder/clear/auto-drain, unified tap+hold voice recording with live VU bars, Document/Audio captions, interactive checklists, join requests, and saved tags.",
         ),
         WhatsNewHighlight(
-            badge = "Security & OTA",
-            titleZh = "异步 Argon2id 应用锁、多账号隔离与官方 OTA 自更新",
-            titleEn = "Async Argon2id Passcode, Multi-Account Isolation & Canonical OTA",
-            bodyZh = "应用锁 Argon2id 校验迁至后台 IO 线程杜绝卡顿，切换账号自动原子清理内存缓存并重连 WS，OTA 更新修复并指向 fabushiandroid/fabushi-android 官方仓库。",
-            bodyEn = "Non-blocking Dispatchers.IO Argon2id passcode verification, atomic multi-account cache isolation + WS reconnect, and canonical fabushiandroid/fabushi-android OTA self-updates.",
+            badge = "MCP, Billing & Community",
+            titleZh = "远程 MCP 连接器权限、社区实时流与浏览器扩展安全登录",
+            titleEn = "Remote MCP Connectors, Live Community & Extension PKCE Approval",
+            bodyZh = "支持 Remote MCP 连接器授权域展示、Stripe 计费门户与实时 Go 用量、社区实时事件刷新与 Bot 归属徽章，以及 Chrome 扩展三选一数字核验登录审批。",
+            bodyEn = "Account-scoped MCP connector allowlists, Billing Portal & live Go usage, live community_event refresh with bot attribution badges, and Chrome Extension 3-choice PKCE sign-in approval.",
         ),
     )
 
+    val HIGHLIGHTS_V260: List<WhatsNewHighlight>
+        get() = HIGHLIGHTS_V270
+
     val HIGHLIGHTS_V250: List<WhatsNewHighlight>
-        get() = HIGHLIGHTS_V260
+        get() = HIGHLIGHTS_V270
 }
 
 // ============================================================================
@@ -977,10 +1024,15 @@ data class BillingSubscriptionUiState(
     val lastExportedCsvFilename: String? = null,
     val lastMessage: String? = null,
     val lastSyncedAtMs: Long = 0L,
+    val billingPortalUrl: String? = null,
+    val goUsageLoading: Boolean = false,
+    val goUsageError: String? = null,
+    val goUsageWindows: List<BillingAllowanceWindow> = emptyList(),
+    val goUsageSummary: String? = null,
 )
 
 // ============================================================================
-// Bluesky / AT Protocol Fused Community State (v2.2.0-v2.2.3)
+// Bluesky / AT Protocol Fused Community State (v2.2.0-v2.7.0)
 // ============================================================================
 
 enum class CommunityThemeMode(val wire: String) {
@@ -1027,6 +1079,8 @@ data class CommunityPostItem(
     val allowTranslate: Boolean = true,
     val authorDid: String = "",
     val authorIsBot: Boolean = false,
+    val botUserId: Long? = null,
+    val botAttributionTag: String? = null,
 )
 
 @Immutable
@@ -1108,6 +1162,9 @@ data class CommunityUiState(
     val unreadNotificationCount: Int = 0,
     val translatedTextByUri: Map<String, String> = emptyMap(),
     val translatingUris: Set<String> = emptySet(),
+    val activeTab: String = "discover",
+    val liveEventCount: Int = 0,
+    val lastLiveEventAtMs: Long = 0L,
 )
 
 // ============================================================================
@@ -1206,5 +1263,211 @@ data class OrcaInboxUiState(
     val fyiItems: List<OrcaInboxItem> = emptyList(),
     val fyiCollapsed: Boolean = true,
     val lastSyncedAtMs: Long = 0L,
+)
+
+// ============================================================================
+// Desktop v2.7.1 Flagship Parity State Contracts (R7, R9, R12, R13, R14)
+// ============================================================================
+
+@Immutable
+data class FabushiWorkflowItem(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val schedule: String? = null,
+    val timezone: String = "UTC",
+    val executionMode: String = "workflow", // "workflow" | "script" | "agent"
+    val enabled: Boolean = true,
+    val paused: Boolean = false,
+    val status: String = "active",
+    val stepCount: Int = 0,
+    val botId: Long? = null,
+    val definitionJson: String = "{}",
+    val lastRunStatus: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
+@Immutable
+data class FabushiWorkflowStepTrace(
+    val stepId: String,
+    val name: String,
+    val kind: String = "step",
+    val status: String = "pending",
+    val output: String = "",
+    val error: String? = null,
+    val durationMs: Long? = null,
+)
+
+@Immutable
+data class FabushiWorkflowRunItem(
+    val runId: String,
+    val workflowId: String,
+    val status: String = "running",
+    val dryRun: Boolean = false,
+    val checkpointPrompt: String? = null,
+    val startedAtMs: Long = 0L,
+    val finishedAtMs: Long? = null,
+    val output: String = "",
+    val error: String? = null,
+    val steps: List<FabushiWorkflowStepTrace> = emptyList(),
+) {
+    val isWaitingCheckpoint: Boolean
+        get() = status.equals("waiting_checkpoint", ignoreCase = true) ||
+            status.equals("human_checkpoint", ignoreCase = true) ||
+            status.equals("awaiting_approval", ignoreCase = true) ||
+            (status.equals("paused", ignoreCase = true) && !checkpointPrompt.isNullOrBlank())
+}
+
+@Immutable
+data class CronExecutionHistoryItem(
+    val id: String,
+    val jobId: String,
+    val runId: String = "",
+    val status: String = "completed",
+    val startedAtMs: Long = 0L,
+    val finishedAtMs: Long? = null,
+    val output: String = "",
+    val error: String? = null,
+)
+
+@Immutable
+data class FabushiWorkflowsUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val workflows: List<FabushiWorkflowItem> = emptyList(),
+    val selectedWorkflowId: String? = null,
+    val runsByWorkflowId: Map<String, List<FabushiWorkflowRunItem>> = emptyMap(),
+    val selectedRunDetail: FabushiWorkflowRunItem? = null,
+    val cronHistoryByJobId: Map<String, List<CronExecutionHistoryItem>> = emptyMap(),
+    val schedulePreviewExpression: String = "",
+    val schedulePreviewTimezone: String = "UTC",
+    val schedulePreviewRuns: List<String> = emptyList(),
+    val lastValidationMessage: String? = null,
+    val lastValidationValid: Boolean? = null,
+    val lastSyncedAtMs: Long = 0L,
+)
+
+@Immutable
+data class FappCatalogEntry(
+    val appId: String,
+    val name: String,
+    val version: String,
+    val description: String = "",
+    val category: String = "general",
+    val publisher: String = "Fabushi",
+    val sha256: String? = null,
+    val permissions: List<String> = emptyList(),
+    val iconUrl: String? = null,
+    val verified: Boolean = false,
+    val installedVersion: String? = null,
+)
+
+@Immutable
+data class FappInstalledRecord(
+    val appId: String,
+    val name: String,
+    val version: String,
+    val grantedPermissions: List<String> = emptyList(),
+    val localPath: String? = null,
+    val sha256: String? = null,
+    val installedAtMs: Long = 0L,
+    val lastSyncCursor: String? = null,
+)
+
+@Immutable
+data class FappPermissionDiffPrompt(
+    val appId: String,
+    val appName: String,
+    val targetVersion: String,
+    val previousPermissions: List<String> = emptyList(),
+    val requestedPermissions: List<String> = emptyList(),
+    val addedPermissions: List<String> = emptyList(),
+)
+
+@Immutable
+data class FabushiFappCatalogUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val catalogApps: List<FappCatalogEntry> = emptyList(),
+    val installedApps: List<FappInstalledRecord> = emptyList(),
+    val pendingPermissionDiff: FappPermissionDiffPrompt? = null,
+    val syncingAppId: String? = null,
+    val lastSyncStatus: String? = null,
+    val lastSyncedAtMs: Long = 0L,
+)
+
+@Immutable
+data class ExtensionSignInRequestItem(
+    val requestId: String,
+    val choices: List<Int> = emptyList(),
+    val platform: String = "Chrome Extension",
+    val browserLabel: String = "",
+    val createdAt: String = "",
+    val expiresAt: String = "",
+)
+
+@Immutable
+data class ExtensionSignInUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val requests: List<ExtensionSignInRequestItem> = emptyList(),
+    val snoozedUntil: String? = null,
+    val lastMessage: String? = null,
+)
+
+@Immutable
+data class IntegrationProviderItem(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val category: String = "provider",
+    val authMethods: List<String> = emptyList(),
+    val connected: Boolean = false,
+    val status: String = "disconnected",
+    val defaultBaseUrl: String? = null,
+)
+
+@Immutable
+data class IntegrationCredentialItem(
+    val id: String,
+    val integrationId: String,
+    val label: String = "",
+    val authMethod: String = "key",
+    val active: Boolean = false,
+    val maskedHint: String = "",
+    val createdAt: String = "",
+)
+
+@Immutable
+data class IntegrationsUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val integrations: List<IntegrationProviderItem> = emptyList(),
+    val credentials: List<IntegrationCredentialItem> = emptyList(),
+    val lastSessionOpOutput: String? = null,
+    val lastSessionShareUrl: String? = null,
+    val lastSyncedAtMs: Long = 0L,
+)
+
+@Immutable
+data class CommunityAlgoPrefsUi(
+    val recencyWeight: Float = 0.5f,
+    val engagementWeight: Float = 0.5f,
+    val followingBoost: Float = 0.5f,
+    val hideBots: Boolean = false,
+    val hideReposts: Boolean = false,
+    val preferredTopics: List<String> = emptyList(),
+    val mutedKeywords: List<String> = emptyList(),
+)
+
+@Immutable
+data class CommunityTrendingItem(
+    val id: String,
+    val topic: String,
+    val displayName: String = topic,
+    val postCount: Int = 0,
+    val summary: String = "",
+    val category: String = "",
+    val postUri: String? = null,
 )
 

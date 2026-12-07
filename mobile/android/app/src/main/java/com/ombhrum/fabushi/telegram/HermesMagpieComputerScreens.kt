@@ -3,12 +3,15 @@ package com.ombhrum.fabushi.telegram
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -764,19 +768,38 @@ fun BotFatherWorkspaceScreen(
 // Clean Mobile AI Providers Settings Subpage (Desktop Settings parity — zero local CLI/PII debug)
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AiProvidersSettingsContent(
     gatewayState: MagpieGatewayUiState,
     onSetStrategy: (MagpieRoutingStrategy) -> Unit,
     onConfigureProvider: (providerId: String, apiKey: String) -> Unit,
     onSyncModelsDev: () -> Unit,
+    mcpGrants: List<RemoteMcpGrantItem> = emptyList(),
+    onIssueMcpGrant: (String) -> Unit = {},
+    onRevokeMcpGrant: (String) -> Unit = {},
+    integrationsState: IntegrationsUiState = IntegrationsUiState(),
+    onRefreshIntegrations: () -> Unit = {},
+    onConnectIntegrationApiKey: (integrationId: String, apiKey: String, baseUrl: String?) -> Unit = { _, _, _ -> },
+    onActivateCredential: (String) -> Unit = {},
+    onDeleteCredential: (String) -> Unit = {},
+    extensionSignInState: ExtensionSignInUiState = ExtensionSignInUiState(),
+    onRefreshExtensionSignIn: () -> Unit = {},
+    onAnswerExtensionSignIn: (requestId: String, number: Int) -> Unit = { _, _ -> },
+    onDenyExtensionSignIn: (requestId: String, snooze: String?) -> Unit = { _, _ -> },
+    onClearExtensionSignInSnooze: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
+    val isEn = strings.isEnglish
     val inputColors = appleFieldColors(palette)
     var selectedProviderId by remember { mutableStateOf("openai") }
     var apiKeyDraft by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
+    var newMcpClientName by remember { mutableStateOf("") }
+    var connectIntegrationId by remember { mutableStateOf<String?>(null) }
+    var connectApiKey by remember { mutableStateOf("") }
+    var connectBaseUrl by remember { mutableStateOf("") }
 
     val filteredPresets = remember(gatewayState.presets, query) {
         val q = query.trim().lowercase()
@@ -794,6 +817,353 @@ internal fun AiProvidersSettingsContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // R14: Chrome Extension PKCE 3-Choice Number-Matching Sign-In Approval Card
+        if (extensionSignInState.requests.isNotEmpty() || !extensionSignInState.snoozedUntil.isNullOrBlank()) {
+            item {
+                ExtensionSignInApprovalCard(
+                    state = extensionSignInState,
+                    isZh = !isEn,
+                    onRefresh = onRefreshExtensionSignIn,
+                    onAnswer = onAnswerExtensionSignIn,
+                    onDeny = onDenyExtensionSignIn,
+                    onClearSnooze = onClearExtensionSignInSnooze,
+                )
+            }
+        }
+
+        // R10: Official Remote MCP Hub — Account-Scoped Connectors & OAuth 2.1 Scopes
+        item {
+            AppleCard(modifier = Modifier.testTag("settings-mcp-grants-card")) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isEn) "AI MCP Hub · Remote Grants & Connectors" else "AI MCP 中心 · 远程授权与账号级连接器",
+                                color = palette.primaryText,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                            )
+                            Text(
+                                text = if (isEn) {
+                                    "Remote HTTP / Cloud MCP connectors (desktop-local STDIO stays on desktop)"
+                                } else {
+                                    "远程 HTTP / 云端 MCP 连接器授权（本地 STDIO 连接器仅在桌面端运行）"
+                                },
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = newMcpClientName,
+                            onValueChange = { newMcpClientName = it },
+                            label = { Text(if (isEn) "MCP Client Name" else "MCP 客户端名称") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = inputColors,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            enabled = newMcpClientName.isNotBlank(),
+                            onClick = {
+                                onIssueMcpGrant(newMcpClientName.trim())
+                                newMcpClientName = ""
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(if (isEn) "Issue" else "签发", fontSize = 12.sp)
+                        }
+                    }
+
+                    if (mcpGrants.isEmpty()) {
+                        Text(
+                            text = if (isEn) "No active Remote MCP OAuth 2.1 grants." else "暂无活跃的远程 MCP OAuth 2.1 授权。",
+                            color = palette.secondaryText,
+                            fontSize = 12.sp,
+                        )
+                    } else {
+                        mcpGrants.forEach { grant ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.inputBg,
+                                border = BorderStroke(0.6.dp, palette.borderColor),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("mcp-grant-row-${grant.familyId}"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = grant.clientName.ifBlank { grant.familyId },
+                                                color = palette.primaryText,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                            )
+                                            if (grant.expiresAtMs > 0L || grant.lastUsedMs > 0L) {
+                                                Text(
+                                                    text = buildList {
+                                                        if (grant.lastUsedMs > 0L) add(if (isEn) "Used" else "已使用")
+                                                        if (grant.expiresAtMs > 0L) add("exp ${grant.expiresAtMs / 1000L}")
+                                                    }.joinToString(" · "),
+                                                    color = palette.secondaryText,
+                                                    fontSize = 10.sp,
+                                                )
+                                            }
+                                        }
+                                        TextButton(onClick = { onRevokeMcpGrant(grant.familyId) }) {
+                                            Text(if (isEn) "Revoke" else "撤销", color = palette.destructiveRed, fontSize = 11.sp)
+                                        }
+                                    }
+
+                                    // Scopes (explicitly highlighting `connectors:read` & `connectors:use`)
+                                    if (grant.scopes.isNotEmpty()) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            grant.scopes.forEach { scope ->
+                                                val isConnectorScope = scope.equals("connectors:read", ignoreCase = true) ||
+                                                    scope.equals("connectors:use", ignoreCase = true)
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = if (isConnectorScope) palette.secretGreen.copy(alpha = 0.16f) else palette.primaryAccent.copy(alpha = 0.12f),
+                                                ) {
+                                                    Text(
+                                                        text = scope,
+                                                        color = if (isConnectorScope) palette.statusGreenText else palette.primaryAccent,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // R10: Account-Scoped `allowed_connector_ids` allowlist chips
+                                    if (grant.allowedConnectorIds.isNotEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = if (isEn) "Allowed Cloud/HTTP Connectors (${grant.allowedConnectorIds.size})" else "允许的云端/HTTP 连接器 (${grant.allowedConnectorIds.size})",
+                                                color = palette.secondaryText,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                grant.allowedConnectorIds.forEach { cid ->
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = palette.primaryAccent.copy(alpha = 0.14f),
+                                                        modifier = Modifier.testTag("mcp-connector-chip-$cid"),
+                                                    ) {
+                                                        Text(
+                                                            text = "MCP:$cid",
+                                                            color = palette.primaryAccent,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Device Nodes Allowlist
+                                    if (grant.allowedNodeIds.isNotEmpty()) {
+                                        Text(
+                                            text = (if (isEn) "Nodes: " else "设备节点：") + grant.allowedNodeIds.joinToString(", "),
+                                            color = palette.secondaryText,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // R12: OpenCode Integrations & Credentials Viewer
+        item {
+            AppleCard(modifier = Modifier.testTag("settings-integrations-card")) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (isEn) "Integrations & Credentials" else "模型集成与凭据库",
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                        )
+                        TextButton(onClick = onRefreshIntegrations) {
+                            Text(if (isEn) "Refresh" else "刷新", color = palette.primaryAccent, fontSize = 12.sp)
+                        }
+                    }
+                    if (integrationsState.loading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
+                    }
+                    if (!integrationsState.error.isNullOrBlank()) {
+                        Text(integrationsState.error, color = palette.destructiveRed, fontSize = 12.sp)
+                    }
+                    if (integrationsState.integrations.isNotEmpty()) {
+                        integrationsState.integrations.forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.inputBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(item.name, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            Text(
+                                                text = "${item.category} · ${item.status}",
+                                                color = if (item.connected) palette.statusGreenText else palette.secondaryText,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                connectIntegrationId = if (connectIntegrationId == item.id) null else item.id
+                                                connectBaseUrl = item.defaultBaseUrl.orEmpty()
+                                                connectApiKey = ""
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                if (item.connected) (if (isEn) "Reconnect" else "更新") else (if (isEn) "Connect" else "连接"),
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                    if (connectIntegrationId == item.id) {
+                                        OutlinedTextField(
+                                            value = connectApiKey,
+                                            onValueChange = { connectApiKey = it },
+                                            label = { Text("API Key") },
+                                            singleLine = true,
+                                            colors = inputColors,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        OutlinedTextField(
+                                            value = connectBaseUrl,
+                                            onValueChange = { connectBaseUrl = it },
+                                            label = { Text(if (isEn) "Base URL (optional)" else "接口地址（可选）") },
+                                            singleLine = true,
+                                            colors = inputColors,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Button(
+                                            enabled = connectApiKey.isNotBlank(),
+                                            onClick = {
+                                                onConnectIntegrationApiKey(
+                                                    item.id,
+                                                    connectApiKey.trim(),
+                                                    connectBaseUrl.trim().ifBlank { null },
+                                                )
+                                                connectIntegrationId = null
+                                                connectApiKey = ""
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(if (isEn) "Save Credential" else "保存并连接", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (integrationsState.credentials.isNotEmpty()) {
+                        Text(
+                            text = if (isEn) "Saved Credentials (${integrationsState.credentials.size})" else "已保存凭据 (${integrationsState.credentials.size})",
+                            color = palette.secondaryText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        integrationsState.credentials.forEach { cred ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.inputBg)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cred.label.ifBlank { cred.integrationId },
+                                        color = palette.primaryText,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp,
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            cred.authMethod.takeIf { it.isNotBlank() },
+                                            cred.maskedHint.takeIf { it.isNotBlank() },
+                                            if (cred.active) (if (isEn) "Active" else "当前启用") else null,
+                                        ).joinToString(" · "),
+                                        color = if (cred.active) palette.statusGreenText else palette.secondaryText,
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                                if (!cred.active) {
+                                    TextButton(onClick = { onActivateCredential(cred.id) }) {
+                                        Text(if (isEn) "Activate" else "启用", color = palette.primaryAccent, fontSize = 11.sp)
+                                    }
+                                }
+                                TextButton(onClick = { onDeleteCredential(cred.id) }) {
+                                    Text(if (isEn) "Delete" else "删除", color = palette.destructiveRed, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             AppleCard {
                 Column(
@@ -801,13 +1171,13 @@ internal fun AiProvidersSettingsContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = if (strings.isEnglish) "Configure Provider API Key" else "配置模型供应商 API Key",
+                        text = if (isEn) "Configure Provider API Key" else "配置模型供应商 API Key",
                         color = palette.primaryText,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 15.sp,
                     )
                     Text(
-                        text = if (strings.isEnglish) {
+                        text = if (isEn) {
                             "Selected: $selectedProviderId · Synced securely with Mika & Bot runtime."
                         } else {
                             "当前选中：$selectedProviderId · 配置后可用于智能体与 Mika 对话。"
@@ -848,7 +1218,7 @@ internal fun AiProvidersSettingsContent(
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text(
-                                if (strings.isEnglish) "Sync Models" else "同步模型目录",
+                                if (isEn) "Sync Models" else "同步模型目录",
                                 color = palette.primaryAccent,
                                 fontSize = 12.sp,
                             )
@@ -862,7 +1232,7 @@ internal fun AiProvidersSettingsContent(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text(if (strings.isEnglish) "Filter providers..." else "筛选供应商（OpenAI / Claude / Gemini / DeepSeek…）") },
+                label = { Text(if (isEn) "Filter providers..." else "筛选供应商（OpenAI / Claude / Gemini / DeepSeek…）") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 colors = inputColors,
@@ -908,9 +1278,9 @@ internal fun AiProvidersSettingsContent(
                     ) {
                         Text(
                             text = when {
-                                preset.configured -> if (strings.isEnglish) "Configured" else "已配置"
-                                selected -> if (strings.isEnglish) "Selected" else "已选"
-                                else -> if (strings.isEnglish) "Select" else "选择"
+                                preset.configured -> if (isEn) "Configured" else "已配置"
+                                selected -> if (isEn) "Selected" else "已选"
+                                else -> if (isEn) "Select" else "选择"
                             },
                             color = when {
                                 preset.configured -> palette.statusGreenText
@@ -921,6 +1291,176 @@ internal fun AiProvidersSettingsContent(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Chrome Extension PKCE 3-Choice Number-Matching Sign-In Approval Card (`R14`)
+// ============================================================================
+
+@Composable
+fun ExtensionSignInApprovalCard(
+    state: ExtensionSignInUiState,
+    isZh: Boolean,
+    onRefresh: () -> Unit,
+    onAnswer: (requestId: String, number: Int) -> Unit,
+    onDeny: (requestId: String, snooze: String?) -> Unit,
+    onClearSnooze: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalTelegramPalette.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = palette.cardBg,
+        border = BorderStroke(
+            width = if (state.requests.isNotEmpty()) 1.dp else 0.6.dp,
+            color = if (state.requests.isNotEmpty()) palette.primaryAccent.copy(alpha = 0.65f) else palette.borderColor,
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("extension-signin-approval-card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = palette.primaryAccent, size = 18.dp)
+                    Column {
+                        Text(
+                            text = if (isZh) "Chrome 扩展 PKCE 登录审批" else "Chrome Extension PKCE Sign-In",
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                        )
+                        Text(
+                            text = if (isZh) "点选与浏览器屏幕一致的数字完成授权" else "Tap the matching number shown in your browser",
+                            color = palette.secondaryText,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                TextButton(onClick = onRefresh) {
+                    Text(if (isZh) "刷新" else "Refresh", color = palette.primaryAccent, fontSize = 12.sp)
+                }
+            }
+
+            if (state.loading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
+            }
+            if (!state.error.isNullOrBlank()) {
+                Text(state.error, color = palette.destructiveRed, fontSize = 12.sp)
+            }
+            if (!state.lastMessage.isNullOrBlank()) {
+                Text(state.lastMessage, color = palette.statusGreenText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+
+            if (!state.snoozedUntil.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.warningSoftBg)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (isZh) "扩展登录提醒已暂缓至 ${state.snoozedUntil}" else "Sign-in prompts snoozed until ${state.snoozedUntil}",
+                        color = palette.warningTextColor,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onClearSnooze) {
+                        Text(if (isZh) "恢复提醒" else "Unsnooze", color = palette.primaryAccent, fontSize = 11.sp)
+                    }
+                }
+            }
+
+            state.requests.forEach { req ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.inputBg,
+                    border = BorderStroke(0.6.dp, palette.primaryAccent.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("extension-signin-request-${req.requestId}"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = listOfNotNull(
+                                req.platform.takeIf { it.isNotBlank() },
+                                req.browserLabel.takeIf { it.isNotBlank() },
+                            ).joinToString(" · "),
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        )
+                        if (req.expiresAt.isNotBlank()) {
+                            Text(
+                                text = (if (isZh) "有效期至：" else "Expires: ") + req.expiresAt,
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            req.choices.take(3).forEach { num ->
+                                Button(
+                                    onClick = { onAnswer(req.requestId, num) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.primaryAccent,
+                                        contentColor = Color.White,
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("extension-signin-choice-${req.requestId}-$num"),
+                                ) {
+                                    Text(
+                                        text = num.toString().padStart(2, '0'),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 18.sp,
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDeny(req.requestId, null) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isZh) "拒绝" else "Deny", color = palette.destructiveRed, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onDeny(req.requestId, "1h") },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isZh) "拒绝并静音 1h" else "Deny + Snooze 1h", color = palette.secondaryText, fontSize = 11.sp)
+                            }
+                        }
                     }
                 }
             }

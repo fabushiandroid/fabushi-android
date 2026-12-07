@@ -5,6 +5,7 @@ import android.content.Context
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,7 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // ============================================================================
-// 1. E2EE Secret Chat 8x8 Identicon + 4-Emoji Fingerprint Dialog
+// 1. E2EE Secret Chat Full Lifecycle & Key Fingerprint Dialog (R3)
 // ============================================================================
 
 @Composable
@@ -60,11 +62,20 @@ fun TelegramSecretChatDialog(
     chat: TelegramChatItem?,
     onVerify: (String) -> Unit,
     onDismiss: () -> Unit,
+    onAccept: (String) -> Unit = {},
+    onRekey: (String) -> Unit = {},
+    onDestroy: (String) -> Unit = {},
+    onRefresh: (String) -> Unit = {},
 ) {
     if (chat == null) return
     val palette = LocalTelegramPalette.current
-    val fp = remember(chat.secretFingerprintSeed) {
-        CallsEmojiFingerprint.deriveSecretChatIdenticon(chat.secretFingerprintSeed)
+    val strings = LocalAppleUiStrings.current
+    val isEn = strings.isEnglish
+    var confirmDestroy by remember(chat.id) { mutableStateOf(false) }
+
+    val fingerprintSeed = chat.secretChatFingerprint?.takeIf { it.isNotBlank() } ?: chat.secretFingerprintSeed
+    val fp = remember(fingerprintSeed) {
+        CallsEmojiFingerprint.deriveSecretChatIdenticon(fingerprintSeed)
     }
     val cellPalette = listOf(
         Color(0xFFE3F2FD),
@@ -72,73 +83,241 @@ fun TelegramSecretChatDialog(
         Color(0xFF1E88E5),
         Color(0xFF0D47A1),
     )
+    val stateNorm = chat.secretChatState?.trim()?.lowercase() ?: "active"
+    val isPending = stateNorm == "pending"
+    val isDestroyed = stateNorm == "destroyed"
+    val stateTint = when (stateNorm) {
+        "destroyed" -> palette.destructiveRed
+        "pending" -> palette.warningTextColor
+        "rekeyed" -> palette.primaryAccent
+        else -> palette.secretGreen
+    }
+    val stateLabel = when (stateNorm) {
+        "pending" -> if (isEn) "Pending Handshake" else "等待接受握手"
+        "rekeyed" -> if (isEn) "Rekeyed · Active" else "已轮换密钥 · 活跃"
+        "destroyed" -> if (isEn) "Destroyed · Scrubbed" else "已销毁 · 本地已擦除"
+        else -> if (isEn) "Active E2EE" else "端到端加密已建立"
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.modalBg,
         titleContentColor = palette.primaryText,
         textContentColor = palette.primaryText,
+        modifier = Modifier.testTag("telegram-secret-chat-dialog"),
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = palette.secretGreen, size = 20.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("端到端加密密钥指纹核验", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = stateTint, size = 20.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (isEn) "Secret Chat Security" else "端到端加密密钥与生命周期",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                TextButton(onClick = { onRefresh(chat.id) }) {
+                    Text(if (isEn) "Sync" else "刷新", color = palette.primaryAccent, fontSize = 12.sp)
+                }
             }
         },
         text = {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Canvas(
-                    modifier = Modifier
-                        .size(144.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .border(1.dp, palette.borderColor, RoundedCornerShape(14.dp)),
+                // State & Confidentiality Pill Row
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val cellW = size.width / 8f
-                    val cellH = size.height / 8f
-                    for (r in 0 until 8) {
-                        for (c in 0 until 8) {
-                            val v = fp.cells8x8[r * 8 + c].coerceIn(0, 3)
-                            drawRect(
-                                color = cellPalette[v],
-                                topLeft = Offset(c * cellW, r * cellH),
-                                size = Size(cellW + 0.5f, cellH + 0.5f),
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = stateTint.copy(alpha = 0.14f),
+                        modifier = Modifier.testTag("secret-chat-state-badge"),
+                    ) {
+                        Text(
+                            text = stateLabel,
+                            color = stateTint,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (chat.ttlSeconds > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.inputBg,
+                        ) {
+                            Text(
+                                text = "TTL ${chat.ttlSeconds}s",
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (chat.noForwards || chat.isSecretChat) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.inputBg,
+                        ) {
+                            Text(
+                                text = "NoForwards",
+                                color = palette.secondaryText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                             )
                         }
                     }
                 }
-                Text(fp.emojis4.joinToString("   "), fontSize = 28.sp)
-                Text(
-                    text = fp.hexBlocks,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                    color = palette.secondaryText,
-                )
-                Text(
-                    text = fp.protocolSummary,
-                    fontSize = 12.sp,
-                    color = palette.secretGreen,
-                    fontWeight = FontWeight.SemiBold,
-                )
+
+                if (isDestroyed) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.destructiveRed.copy(alpha = 0.12f),
+                        border = BorderStroke(0.6.dp, palette.destructiveRed.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("secret-chat-dialog-destroyed-banner"),
+                    ) {
+                        Text(
+                            text = if (isEn) {
+                                "This secret chat has been permanently destroyed. Ratchet keys and cached plaintext messages have been scrubbed; sending, editing, and forwarding remain locked."
+                            } else {
+                                "此秘密聊天已永久销毁。本地双棘轮密钥与明文消息缓存均已擦除，发送、编辑与转发已永久锁定。"
+                            },
+                            color = palette.destructiveRed,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                } else {
+                    Canvas(
+                        modifier = Modifier
+                            .size(136.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(1.dp, palette.borderColor, RoundedCornerShape(14.dp)),
+                    ) {
+                        val cellW = size.width / 8f
+                        val cellH = size.height / 8f
+                        for (r in 0 until 8) {
+                            for (c in 0 until 8) {
+                                val v = fp.cells8x8[r * 8 + c].coerceIn(0, 3)
+                                drawRect(
+                                    color = cellPalette[v],
+                                    topLeft = Offset(c * cellW, r * cellH),
+                                    size = Size(cellW + 0.5f, cellH + 0.5f),
+                                )
+                            }
+                        }
+                    }
+                    Text(fp.emojis4.joinToString("   "), fontSize = 26.sp)
+                    Text(
+                        text = chat.secretChatFingerprint?.takeIf { it.isNotBlank() } ?: fp.hexBlocks,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = palette.secondaryText,
+                    )
+                    Text(
+                        text = fp.protocolSummary,
+                        fontSize = 12.sp,
+                        color = palette.secretGreen,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                // Lifecycle Controls: Accept / Rekey / Destroy
+                if (!isDestroyed) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (isPending) {
+                            Button(
+                                onClick = { onAccept(chat.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.secretGreen,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("secret-chat-accept-button"),
+                            ) {
+                                Text(if (isEn) "Accept" else "接受加密", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onRekey(chat.id) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("secret-chat-rekey-button"),
+                            ) {
+                                Text(if (isEn) "Rekey" else "轮换密钥", color = palette.primaryAccent, fontSize = 12.sp)
+                            }
+                        }
+                        if (!confirmDestroy) {
+                            OutlinedButton(
+                                onClick = { confirmDestroy = true },
+                                border = BorderStroke(0.8.dp, palette.destructiveRed.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("secret-chat-destroy-button"),
+                            ) {
+                                Text(if (isEn) "Destroy" else "销毁会话", color = palette.destructiveRed, fontSize = 12.sp)
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    confirmDestroy = false
+                                    onDestroy(chat.id)
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.destructiveRed,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("secret-chat-confirm-destroy-button"),
+                            ) {
+                                Text(if (isEn) "Confirm Destroy" else "确认永久销毁", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onVerify(chat.id) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.primaryAccent,
-                    contentColor = Color.White,
-                ),
-            ) {
-                Text(if (chat.secretVerified) "已核验一致" else "标记为已核验")
+            if (!isDestroyed) {
+                Button(
+                    onClick = { onVerify(chat.id) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primaryAccent,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text(
+                        if (chat.secretVerified) {
+                            if (isEn) "Verified" else "已核验一致"
+                        } else {
+                            if (isEn) "Mark Verified" else "标记为已核验"
+                        },
+                    )
+                }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭", color = palette.topBarActionColor) }
+            TextButton(onClick = onDismiss) {
+                Text(if (isEn) "Close" else "关闭", color = palette.topBarActionColor)
+            }
         },
     )
 }

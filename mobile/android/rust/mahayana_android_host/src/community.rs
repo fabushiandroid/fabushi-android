@@ -690,7 +690,7 @@ pub fn handle_rpc(
     match submethod {
         "getFeed" => {
             let mut qs: Vec<String> = Vec::new();
-            if let Some(v) = param_str(params, &["tab"]) {
+            if let Some(v) = param_str(params, &["tab", "feedTab", "feed_tab"]) {
                 qs.push(format!("tab={}", url_encode_query(v)));
             }
             if let Some(v) = param_str(params, &["sort"]) {
@@ -1103,6 +1103,67 @@ pub fn handle_rpc(
                 20,
             )?;
             fb2.into_result("/api/v1/community/mod/report")
+        }
+
+        "getAlgoPrefs" => {
+            let outcome = authed_http_status_no_wipe(
+                db,
+                params,
+                "GET",
+                "/api/v1/community/algo-prefs",
+                None,
+                &[],
+                15,
+            )?;
+            outcome.into_result("/api/v1/community/algo-prefs")
+        }
+
+        "putAlgoPrefs" | "updateAlgoPrefs" => {
+            let body = if let Some(prefs) = params.get("prefs").filter(|v| v.is_object()) {
+                prefs.clone()
+            } else {
+                let mut map = Map::new();
+                if let Some(obj) = params.as_object() {
+                    for (k, v) in obj {
+                        if matches!(
+                            k.as_str(),
+                            "serverEndpoint" | "endpoint" | "authToken" | "token"
+                        ) {
+                            continue;
+                        }
+                        map.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Object(map)
+            };
+            let outcome = authed_http_status_no_wipe(
+                db,
+                params,
+                "PUT",
+                "/api/v1/community/algo-prefs",
+                Some(body),
+                &[],
+                15,
+            )?;
+            outcome.into_result("/api/v1/community/algo-prefs")
+        }
+
+        "getTrending" => {
+            let mut qs: Vec<String> = Vec::new();
+            if let Some(limit) = param_u64(params, &["limit"]) {
+                qs.push(format!("limit={}", limit.clamp(1, 100)));
+            }
+            if let Some(window) = param_str(params, &["window", "period"]) {
+                qs.push(format!("window={}", url_encode_query(window)));
+            }
+            let path = if qs.is_empty() {
+                "/api/v1/community/trending".to_string()
+            } else {
+                format!("/api/v1/community/trending?{}", qs.join("&"))
+            };
+            let (mut val, is_auth) = call_optional_with_fallback(db, params, &path, None, 20)?;
+            normalize_community_payload(&mut val, is_auth, &viewer_prefs);
+            Ok(val)
         }
 
         other => Err(format!("Unsupported community method: {other}")),

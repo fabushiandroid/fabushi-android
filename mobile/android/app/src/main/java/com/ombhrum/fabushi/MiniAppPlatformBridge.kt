@@ -199,6 +199,110 @@ internal class MiniAppPlatformBridge(
         body = JSONObject(),
     )
 
+    /**
+     * Builds canonical headers for Mini App `/action` HTTP calls (Spec `R6`: both
+     * `Authorization: Bearer <token>` and `X-Telegram-Init-Data` are forwarded).
+     */
+    fun buildMiniAppActionHeaders(bearerToken: String, initData: String): Map<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        val cleanToken = bearerToken.trim()
+        if (cleanToken.isNotEmpty()) {
+            headers["Authorization"] = "Bearer $cleanToken"
+        }
+        val cleanInit = initData.trim()
+        if (cleanInit.isNotEmpty()) {
+            headers["X-Telegram-Init-Data"] = cleanInit
+        }
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        return headers
+    }
+
+    /**
+     * Calls `POST /api/v1/miniapps/{bot}/{short}/launch` to obtain signed `tgWebAppData` before
+     * navigating a remote Mini App WebView (Spec `R6`).
+     */
+    fun launchTelegramMiniApp(
+        serverEndpoint: String,
+        bearerToken: String,
+        botUsername: String,
+        shortName: String,
+        chatId: Long? = null,
+        startParam: String? = null,
+    ): MiniAppLaunchResolution {
+        val base = serverEndpoint.trim().trimEnd('/')
+        require(base.startsWith("http://") || base.startsWith("https://")) { "Invalid server endpoint" }
+        val cleanBot = botUsername.trim().trimStart('@')
+        val cleanShort = shortName.trim()
+        require(cleanBot.isNotEmpty() && cleanShort.isNotEmpty()) { "botUsername and shortName are required" }
+        val encBot = java.net.URLEncoder.encode(cleanBot, StandardCharsets.UTF_8.toString())
+        val encShort = java.net.URLEncoder.encode(cleanShort, StandardCharsets.UTF_8.toString())
+        val body = JSONObject().put("platform", "android")
+        chatId?.let { body.put("chat_id", it) }
+        startParam?.takeIf { it.isNotBlank() }?.let { body.put("start_param", it) }
+        val resp = authedJsonPost(
+            urlStr = "$base/api/v1/miniapps/$encBot/$encShort/launch",
+            headers = buildMiniAppActionHeaders(bearerToken, ""),
+            payload = body,
+        )
+        val launchUrl = resp.optString("url", "").ifBlank { resp.optString("launch_url", "") }
+        val initData = resp.optString("init_data", "").ifBlank {
+            resp.optString("tgWebAppData", "").ifBlank { resp.optString("initData", "") }
+        }
+        return MiniAppLaunchResolution(
+            launchUrl = launchUrl,
+            signedInitData = initData,
+            platform = "android",
+        )
+    }
+
+    /**
+     * Calls `POST /api/v1/miniapps/{bot}/{short}/action` forwarding BOTH `Authorization: Bearer`
+     * and `X-Telegram-Init-Data` headers (Spec `R6`).
+     */
+    fun postMiniAppAction(
+        serverEndpoint: String,
+        bearerToken: String,
+        initData: String,
+        botUsername: String,
+        shortName: String,
+        action: JSONObject,
+    ): JSONObject {
+        val base = serverEndpoint.trim().trimEnd('/')
+        require(base.startsWith("http://") || base.startsWith("https://")) { "Invalid server endpoint" }
+        val encBot = java.net.URLEncoder.encode(botUsername.trim().trimStart('@'), StandardCharsets.UTF_8.toString())
+        val encShort = java.net.URLEncoder.encode(shortName.trim(), StandardCharsets.UTF_8.toString())
+        val headers = buildMiniAppActionHeaders(bearerToken, initData)
+        return authedJsonPost(
+            urlStr = "$base/api/v1/miniapps/$encBot/$encShort/action",
+            headers = headers,
+            payload = action,
+        )
+    }
+
+    private fun authedJsonPost(
+        urlStr: String,
+        headers: Map<String, String>,
+        payload: JSONObject,
+    ): JSONObject {
+        val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            doOutput = true
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        val bytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
+        connection.setFixedLengthStreamingMode(bytes.size)
+        connection.outputStream.use { it.write(bytes) }
+        val status = connection.responseCode
+        val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+        val raw = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+        connection.disconnect()
+        check(status in 200..299) { "Mini App HTTP $status: ${raw.take(800)}" }
+        return if (raw.isBlank()) JSONObject() else runCatching { JSONObject(raw) }.getOrElse { JSONObject().put("raw", raw) }
+    }
+
     private fun publishOperation(
         pluginId: String,
         operationId: String,

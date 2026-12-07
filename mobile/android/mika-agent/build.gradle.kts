@@ -5,13 +5,13 @@ plugins {
 }
 
 val resolvedVersionName: String =
-    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.6.0"
+    (project.findProperty("versionName")?.toString()?.trim()?.takeIf { it.isNotEmpty() }) ?: "2.7.0"
 val resolvedVersionCode: Int =
     (project.findProperty("versionCode")?.toString()?.trim()?.takeIf { it.isNotEmpty() })
         ?.let { raw ->
             raw.toIntOrNull()?.takeIf { it > 0 }
                 ?: throw GradleException("Invalid -PversionCode='$raw': must be a positive 32-bit integer")
-        } ?: 20600
+        } ?: 20700
 val resolvedGitHash: String =
     (project.findProperty("gitHash")?.toString()?.trim()?.takeIf { it.isNotEmpty() })
         ?: "v$resolvedVersionName"

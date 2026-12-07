@@ -108,7 +108,7 @@ fun GlobalDharmaMiniAppScreen(
                 pluginId = "global-dharma",
                 displayName = "全球法布施 · WebMCP 小程序",
                 description = "240+ 国家地球供养与摩尼转经轮 WebMCP 容器",
-                latestVersion = "2.0.0",
+                latestVersion = "2.7.0",
                 tools = listOf(
                     MiniAppToolContract("selection.country", "切换地球供养目标国家", "none"),
                     MiniAppToolContract("transfer.merit", "发送祈福心灯回向", "confirm"),
@@ -481,7 +481,7 @@ private fun EarthOfferingGlobeTab(
                         val ctrlY = minOf(y1, y2) - radius * 0.34f
                         val path = Path().apply {
                             moveTo(x1, y1)
-                            quadraticBezierTo(ctrlX, ctrlY, x2, y2)
+                            quadraticTo(ctrlX, ctrlY, x2, y2)
                         }
                         drawPath(
                             path = path,

@@ -173,16 +173,16 @@ class TelegramModelsAndEntitiesTest {
         assertTrue(AndroidUpdateValidator.isTrustedRepository("bhrumom/fabushi"))
         assertFalse(AndroidUpdateValidator.isTrustedRepository("evil/fork"))
 
-        assertTrue(AndroidUpdateValidator.isSupportedReleaseTag("v2.6.0"))
-        assertTrue(AndroidUpdateValidator.isSupportedReleaseTag("android-v2.6.0"))
-        assertFalse(AndroidUpdateValidator.isSupportedReleaseTag("desktop-v2.6.0"))
+        assertTrue(AndroidUpdateValidator.isSupportedReleaseTag("v2.7.0"))
+        assertTrue(AndroidUpdateValidator.isSupportedReleaseTag("android-v2.7.0"))
+        assertFalse(AndroidUpdateValidator.isSupportedReleaseTag("desktop-v2.7.0"))
 
-        val canonicalUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk"
+        val canonicalUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
         assertEquals(canonicalUrl, AndroidUpdateValidator.trustedReleaseDownloadUrl(canonicalUrl))
         val legacyUrl = "https://github.com/fabu-android/fabushi-android/releases/download/v2.0.0/fabushi-android-release.apk"
         assertEquals(legacyUrl, AndroidUpdateValidator.trustedReleaseDownloadUrl(legacyUrl))
 
-        assertTrue(AndroidVersion.isNewer("v2.6.0", 20600, "v2.5.0", 20500))
+        assertTrue(AndroidVersion.isNewer("v2.7.0", 20700, "v2.5.0", 20500))
         assertTrue(AndroidVersion.isNewer("android-v2.0.0", 200, "v1.0.5", 105))
     }
 }

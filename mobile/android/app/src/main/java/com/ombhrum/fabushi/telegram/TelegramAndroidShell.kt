@@ -227,6 +227,8 @@ fun TelegramAndroidShell(
                     settingsPage = state.settingsPage,
                 )
 
+                var showFappCatalogSheet by remember { mutableStateOf(false) }
+
                 val renderHomePane: @Composable () -> Unit = {
                     TelegramHomeScreen(
                         state = state,
@@ -251,6 +253,12 @@ fun TelegramAndroidShell(
                         onSwitchAccount = telegramViewModel::switchAccount,
                         onAddAccount = { name, phone, user -> telegramViewModel.addAccount(name, phone, user) },
                         onOpenStory = telegramViewModel::openStory,
+                        onSelectSavedTagFilter = telegramViewModel::setSavedTagFilter,
+                        onDeleteSavedTag = telegramViewModel::deleteSavedTag,
+                        onOpenFappCatalog = {
+                            telegramViewModel.refreshFappCatalog()
+                            showFappCatalogSheet = true
+                        },
                     )
                 }
 
@@ -432,6 +440,43 @@ fun TelegramAndroidShell(
                         },
                         onSendScheduledNow = { msgId -> telegramViewModel.sendScheduledMessageNow(activeChat.id, msgId) },
                         onRefreshScheduledMessages = { telegramViewModel.refreshScheduledMessages(activeChat.id) },
+                        onStartHandsFreeRecording = { telegramViewModel.startHandsFreeVoiceRecording(activeChat.id) },
+                        onLockRecording = { telegramViewModel.updateRecordingDrag(0f, -240f) },
+                        onRunQueuedMessageNow = { qId -> telegramViewModel.runQueuedMessageNow(activeChat.id, qId) },
+                        onMoveQueuedMessageUp = { qId -> telegramViewModel.moveQueuedMessageUp(activeChat.id, qId) },
+                        onClearQueuedMessages = { telegramViewModel.clearQueuedMessages(activeChat.id) },
+                        onToggleTodoItem = { msgId, itemId -> telegramViewModel.toggleTodoItem(activeChat.id, msgId, itemId) },
+                        onAppendTodoItem = { msgId, text -> telegramViewModel.appendTodoItem(activeChat.id, msgId, text) },
+                        onLoadPollVoters = { pollId -> telegramViewModel.loadPollVoters(pollId) },
+                        onUpdateScheduledMessage = { msgId, newText, newMs ->
+                            telegramViewModel.updateScheduledMessage(activeChat.id, msgId, newText, newMs)
+                        },
+                        onDeleteScheduledMessage = { msgId -> telegramViewModel.deleteScheduledMessage(activeChat.id, msgId) },
+                        onLoadJoinRequests = { telegramViewModel.loadJoinRequests(activeChat.id) },
+                        onDecideJoinRequest = { uid, approve -> telegramViewModel.decideJoinRequest(activeChat.id, uid, approve) },
+                        onLoadAdminLog = { telegramViewModel.loadAdminLog(activeChat.id) },
+                        onLoadChatBoosts = { telegramViewModel.loadChatBoosts(activeChat.id) },
+                        onBoostChat = { telegramViewModel.boostChat(activeChat.id) },
+                        onLoadSharedMedia = { mediaType -> telegramViewModel.loadSharedMedia(activeChat.id, mediaType) },
+                        onAddSavedTag = { msgId, tag -> telegramViewModel.addSavedTag(activeChat.id, msgId, tag) },
+                        onReportMessage = { msgId, reason ->
+                            telegramViewModel.reportContent(targetType = "message", targetId = msgId, reason = reason)
+                        },
+                        onQueryInlineBot = { botUser, q -> telegramViewModel.queryBotInline(botUser, q, activeChat.id) },
+                        onSelectInlineResult = { res -> telegramViewModel.enqueueOrSendMessage(activeChat.id, res.sendText) },
+                        onClearInlineResults = telegramViewModel::clearInlineBotResults,
+                        onDismissCallbackAlert = telegramViewModel::dismissCallbackAlert,
+                        onDismissMiniAppControlBanner = telegramViewModel::dismissMiniAppControlBanner,
+                        onUpdateChatPermissions = { perms -> telegramViewModel.updateChatPermissions(activeChat.id, perms) },
+                        onRestrictChatMember = { uid, rights -> telegramViewModel.restrictChatMember(activeChat.id, uid, rights) },
+                        onTransferChatOwnership = { uid, pwd -> telegramViewModel.transferChatOwnership(activeChat.id, uid, pwd) },
+                        onForkSession = telegramViewModel::forkAgentSession,
+                        onDiffSession = telegramViewModel::diffAgentSession,
+                        onRevertSession = telegramViewModel::revertAgentSession,
+                        onUnrevertSession = telegramViewModel::unrevertAgentSession,
+                        onShareSession = telegramViewModel::shareAgentSession,
+                        onSetSessionMode = telegramViewModel::setAgentSessionMode,
+                        onSetSessionGoal = telegramViewModel::setAgentSessionGoal,
                     )
                 }
 
@@ -691,6 +736,27 @@ fun TelegramAndroidShell(
                                                 telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE)
                                         }
                                     },
+                                    onRefreshWorkflows = telegramViewModel::refreshWorkflows,
+                                    onCreateOrUpdateWorkflow = { id, name, desc, sched, tz, mode, defJson, enabled ->
+                                        telegramViewModel.createOrUpdateWorkflow(
+                                            id = id,
+                                            name = name,
+                                            description = desc,
+                                            schedule = sched,
+                                            timezone = tz,
+                                            executionMode = mode,
+                                            definitionJson = defJson,
+                                            enabled = enabled,
+                                        )
+                                    },
+                                    onValidateWorkflow = telegramViewModel::validateWorkflow,
+                                    onDeleteWorkflow = telegramViewModel::deleteWorkflow,
+                                    onRunWorkflow = telegramViewModel::runWorkflow,
+                                    onPauseOrResumeWorkflow = telegramViewModel::pauseOrResumeWorkflow,
+                                    onLoadWorkflowRuns = telegramViewModel::loadWorkflowRuns,
+                                    onResumeWorkflowRunCheckpoint = telegramViewModel::resumeWorkflowRunCheckpoint,
+                                    onPreviewSchedule = telegramViewModel::previewSchedule,
+                                    onLoadCronHistory = telegramViewModel::loadCronHistory,
                                 )
                             }
 
@@ -745,6 +811,9 @@ fun TelegramAndroidShell(
                                     onLoadServerMediaBlob = telegramViewModel::loadMediaBlob,
                                     onShowToast = telegramViewModel::showToastBanner,
                                     onTranslatePost = telegramViewModel::translateCommunityPost,
+                                    onSelectCommunityTab = telegramViewModel::selectCommunityTab,
+                                    onRefreshTrendingAndAlgoPrefs = telegramViewModel::refreshCommunityTrendingAndAlgoPrefs,
+                                    onUpdateCommunityAlgoPrefs = telegramViewModel::updateCommunityAlgoPrefs,
                                 )
                             }
 
@@ -759,6 +828,7 @@ fun TelegramAndroidShell(
                                         telegramViewModel.refreshBudgets()
                                         telegramViewModel.refreshApiKeys()
                                         telegramViewModel.refreshByokProviders()
+                                        telegramViewModel.refreshGoUsage()
                                     },
                                     onCheckoutSubscription = { planId, rail, seats ->
                                         telegramViewModel.checkoutSubscription(planId, rail, seats)
@@ -796,6 +866,8 @@ fun TelegramAndroidShell(
                                     onOpenInChatBrowser = { u -> telegramViewModel.openInChatBrowser(u) },
                                     onOpenUsageAnalytics = { telegramViewModel.navigateTo(TelegramSubScreen.USAGE_CREDITS) },
                                     onShowToast = telegramViewModel::showToastBanner,
+                                    onOpenBillingPortal = telegramViewModel::openBillingPortal,
+                                    onRefreshGoUsage = telegramViewModel::refreshGoUsage,
                                 )
                             }
 
@@ -820,6 +892,11 @@ fun TelegramAndroidShell(
                                     onOpenGlobalDharma = { telegramViewModel.navigateTo(TelegramSubScreen.GLOBAL_DHARMA) },
                                     onOpenMiniAppPluginId = onOpenMiniAppPluginId,
                                     onPlayOrToggleMusicTrack = telegramViewModel::playOrToggleCatalogMusicTrack,
+                                    onRefreshFappCatalog = telegramViewModel::refreshFappCatalog,
+                                    onInstallFapp = telegramViewModel::installFappPackage,
+                                    onConfirmFappPermissionDiff = telegramViewModel::confirmFappPermissionDiff,
+                                    onUninstallFapp = telegramViewModel::uninstallFapp,
+                                    onSyncFapp = telegramViewModel::syncFappState,
                                 )
                             }
 
@@ -974,6 +1051,16 @@ fun TelegramAndroidShell(
                                     onOpenCommunity = { telegramViewModel.navigateTo(TelegramSubScreen.COMMUNITY) },
                                     onOpenContentHub = { telegramViewModel.navigateTo(TelegramSubScreen.CONTENT_HUB) },
                                     onOpenOrca = { telegramViewModel.navigateTo(TelegramSubScreen.ORCA_WORKSPACE) },
+                                    onIssueMcpGrant = telegramViewModel::issueRemoteMcpGrant,
+                                    onRevokeMcpGrant = telegramViewModel::revokeRemoteMcpGrant,
+                                    onRefreshIntegrations = telegramViewModel::refreshIntegrations,
+                                    onConnectIntegrationApiKey = telegramViewModel::connectIntegrationApiKey,
+                                    onActivateCredential = telegramViewModel::activateCredential,
+                                    onDeleteCredential = telegramViewModel::deleteCredential,
+                                    onRefreshExtensionSignIn = telegramViewModel::refreshExtensionSignInRequests,
+                                    onAnswerExtensionSignIn = telegramViewModel::answerExtensionSignIn,
+                                    onDenyExtensionSignIn = telegramViewModel::denyExtensionSignIn,
+                                    onClearExtensionSignInSnooze = telegramViewModel::clearExtensionSignInSnooze,
                                 )
                             }
 
@@ -1111,6 +1198,23 @@ fun TelegramAndroidShell(
                     chat = secretChat,
                     onVerify = telegramViewModel::markSecretChatVerified,
                     onDismiss = { telegramViewModel.openSecretChatFingerprintDialog(null) },
+                    onAccept = telegramViewModel::acceptSecretChat,
+                    onRekey = telegramViewModel::rekeySecretChat,
+                    onDestroy = telegramViewModel::destroySecretChat,
+                    onRefresh = telegramViewModel::refreshSecretChat,
+                )
+
+                FabushiFappCatalogSheet(
+                    visible = showFappCatalogSheet,
+                    fappState = state.fappCatalogState,
+                    palette = palette,
+                    isZh = isZh,
+                    onRefresh = telegramViewModel::refreshFappCatalog,
+                    onInstall = telegramViewModel::installFappPackage,
+                    onConfirmPermissionDiff = telegramViewModel::confirmFappPermissionDiff,
+                    onUninstall = telegramViewModel::uninstallFapp,
+                    onSync = telegramViewModel::syncFappState,
+                    onDismiss = { showFappCatalogSheet = false },
                 )
 
                 state.viewingMediaMessage?.let { mediaMsg ->
@@ -1175,6 +1279,8 @@ fun TelegramAndroidShell(
                     onDismiss = telegramViewModel::closeInChatBrowser,
                     onResumeBotTakeover = { telegramViewModel.resumeBrowserTakeover() },
                     onShowToast = telegramViewModel::showToastBanner,
+                    onReportNavigationFailed = telegramViewModel::reportInChatBrowserNavigationFailed,
+                    onReloadBrowser = telegramViewModel::reloadInChatBrowser,
                 )
 
                 WhatsNewSheet(
@@ -1184,7 +1290,7 @@ fun TelegramAndroidShell(
                     onDismiss = { telegramViewModel.setWhatsNewVisible(false) },
                 )
 
-                // Server-Backed Story Viewer Overlay (F33)
+                // Server-Backed Story Viewer Overlay (F33, R11 Story Reply)
                 state.viewingStoryId?.let { sid ->
                     state.stories.firstOrNull { it.id == sid }?.let { story ->
                         StoryViewerOverlay(
@@ -1192,6 +1298,7 @@ fun TelegramAndroidShell(
                             isZh = isZh,
                             reducedMotion = reducedMotion,
                             onClose = telegramViewModel::closeStory,
+                            onReplyStory = telegramViewModel::replyToStory,
                         )
                     }
                 }
@@ -1432,19 +1539,18 @@ private fun AppleTabletNavigationRail(
             }
         }
 
-        // Bottom Account Plush Switcher (`F10`)
+        // Bottom Account Plush Switcher (`F10`, R15 borderless floating plush polish)
         Box(
             modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
+                .size(44.dp)
                 .clickable(onClick = onOpenAccountSwitcher)
                 .testTag("tablet-rail-account-switcher"),
             contentAlignment = Alignment.Center,
         ) {
             FlowerFruitPlushAvatar(
                 seed = activeAccount?.id ?: "default-account",
-                size = 36.dp,
-                ringKind = SidebarPlushRingKind.RAISED,
+                size = 38.dp,
+                ringKind = null,
                 isDark = palette.isDark,
                 reducedMotion = reducedMotion,
             )

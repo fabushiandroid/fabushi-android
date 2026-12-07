@@ -915,7 +915,7 @@ class E2eV260Tier1FeatureCoverageTest {
             | Plush | Ready | 99 |
 
             ```kotlin
-            val version = "2.6.0"
+            val version = "2.7.0"
             ```
 
             Paragraph with **bold**, *italic*, `code`, ~~strike~~, and [Fabushi](https://connect.ombhrum.com).
@@ -1064,8 +1064,13 @@ class E2eV260Tier1FeatureCoverageTest {
                     assertEquals("https://connect.ombhrum.com/blog/v260", withIv.activeInstantView!!.url)
 
                     fx1.vm.sendScheduledMessage("503", "Future note", System.currentTimeMillis() + 3_600_000L)
-                    awaitCondition(description = "POST /api/v1/chats/503/scheduled recorded") {
-                        server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/chats/503/scheduled" }
+                    awaitCondition(description = "POST scheduled message recorded") {
+                        server.recordedRequests.any {
+                            it.method == "POST" && (
+                                it.path == "/api/v1/chats/503/scheduled" ||
+                                    (it.path == "/api/v1/chats/503/messages" && (it.bodyJsonOrNull()?.has("scheduled_at_ms") == true))
+                                )
+                        }
                     }
                     fx1.vm.refreshScheduledMessages("503")
                     awaitState(fx1.vm, description = "scheduled list hydrated") { st ->
@@ -1311,7 +1316,7 @@ class E2eV260Tier1FeatureCoverageTest {
                                 "chat_plan",
                                 JSONObject()
                                     .put("plan_id", "p1")
-                                    .put("title", "Release v2.6.0")
+                                    .put("title", "Release v2.7.0")
                                     .put(
                                         "steps",
                                         JSONArray()
@@ -1336,7 +1341,7 @@ class E2eV260Tier1FeatureCoverageTest {
                                 "chat_plan",
                                 JSONObject()
                                     .put("plan_id", "p1")
-                                    .put("title", "Release v2.6.0")
+                                    .put("title", "Release v2.7.0")
                                     .put(
                                         "steps",
                                         JSONArray()
@@ -1516,8 +1521,13 @@ class E2eV260Tier1FeatureCoverageTest {
                 }
                 val firstTask = withTasks.routinesTasks.serverTasks.first()
                 fx.vm.decideServerApproval("appr-1", approved = true)
-                awaitCondition(description = "POST /api/v1/hermes/approvals/appr-1/decide recorded") {
-                    server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/hermes/approvals/appr-1/decide" }
+                awaitCondition(description = "POST approval decide recorded") {
+                    server.recordedRequests.any {
+                        it.method == "POST" && (
+                            it.path == "/api/v1/fabushi/approvals/appr-1/decide" ||
+                                it.path == "/api/v1/hermes/approvals/appr-1/decide"
+                            )
+                    }
                 }
                 fx.vm.wakeBackgroundTask(firstTask.id)
                 fx.vm.stopBackgroundTask(firstTask.id)
@@ -1642,8 +1652,20 @@ class E2eV260Tier1FeatureCoverageTest {
                 awaitState(fx.vm, description = "connector card resolved to completed") { st ->
                     st.localCardsByChat[802L]?.any { it.cardKind.equals("ConnectorAction", ignoreCase = true) && it.terminal } == true
                 }
-                assertTrue(server.recordedRequests.any { it.path == "/api/v1/marketplace/connections/conn_gh_1/diagnose" })
-                assertTrue(server.recordedRequests.any { it.path == "/api/v1/marketplace/connections/conn_gh_1/reconnect" })
+                assertTrue(
+                    server.recordedRequests.any {
+                        it.path == "/api/v1/marketplace/connections/conn_gh_1/probe" ||
+                            it.path == "/api/v1/marketplace/connections/conn_gh_1/diagnose"
+                    },
+                )
+                assertTrue(
+                    server.recordedRequests.any {
+                        it.path == "/api/v1/marketplace/oauth/conn_gh_1/start" ||
+                            it.path == "/api/v1/marketplace/connections/conn_gh_1/connect" ||
+                            it.path == "/api/v1/marketplace/connections/connect" ||
+                            it.path == "/api/v1/marketplace/connections/conn_gh_1/reconnect"
+                    },
+                )
             }
         }
     }
@@ -1698,7 +1720,12 @@ class E2eV260Tier1FeatureCoverageTest {
                 val apprItem = part.visibleNeedsYou.first { it.approvalId == "appr-1" }
                 fx.vm.handleOrcaInboxDecision(apprItem, approved = true)
                 awaitCondition(description = "approval decision hit /decide") {
-                    server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/hermes/approvals/appr-1/decide" }
+                    server.recordedRequests.any {
+                        it.method == "POST" && (
+                            it.path == "/api/v1/fabushi/approvals/appr-1/decide" ||
+                                it.path == "/api/v1/hermes/approvals/appr-1/decide"
+                            )
+                    }
                 }
             }
         }
@@ -1824,14 +1851,14 @@ class E2eV260Tier1FeatureCoverageTest {
             E2eViewModelFixture(preseedEndpoint = server.baseUrl).use { fx ->
                 fx.loginAndConnect(server)
                 fx.vm.createCommunityPost(
-                    text = "Published via Fabushi v2.6.0",
+                    text = "Published via Fabushi v2.7.0",
                     threadgate = "following",
                     postgate = "disable_quote",
                 )
                 val created = awaitState(fx.vm, description = "community post created") { st ->
-                    st.communityState.posts.any { it.text == "Published via Fabushi v2.6.0" }
+                    st.communityState.posts.any { it.text == "Published via Fabushi v2.7.0" }
                 }
-                val post = created.communityState.posts.first { it.text == "Published via Fabushi v2.6.0" }
+                val post = created.communityState.posts.first { it.text == "Published via Fabushi v2.7.0" }
                 val createReq = server.recordedRequests.last { it.method == "POST" && it.path == "/api/v1/community/posts" }
                 assertEquals("following", createReq.bodyJsonOrNull()?.optString("threadgate"))
                 assertEquals("disable_quote", createReq.bodyJsonOrNull()?.optString("postgate"))
@@ -2235,7 +2262,7 @@ class E2eV260Tier1FeatureCoverageTest {
             "https://api.github.com/repos/fabushiandroid/fabushi-android/releases?per_page=100",
             AndroidUpdateViewModel.RELEASES_API,
         )
-        val validUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk"
+        val validUrl = "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk"
         assertEquals(validUrl, AndroidUpdateValidator.trustedReleaseDownloadUrl(validUrl))
     }
 
@@ -2247,19 +2274,19 @@ class E2eV260Tier1FeatureCoverageTest {
             try {
                 E2eViewModelFixture(app = rootApp, preseedEndpoint = server.baseUrl, deleteRootDirOnClose = false).use { fx1 ->
                     fx1.loginAndConnect(server)
-                    val shown = awaitState(fx1.vm, description = "whatsNewVisible == true on 2.5.0 -> 2.6.0") {
+                    val shown = awaitState(fx1.vm, description = "whatsNewVisible == true on 2.5.0 -> 2.7.0") {
                         it.whatsNewVisible
                     }
                     assertTrue(shown.whatsNewVisible)
-                    assertEquals("2.6.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+                    assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
                     assertTrue(FabushiWhatsNewCatalog.HIGHLIGHTS_V260.isNotEmpty())
 
                     fx1.vm.setWhatsNewVisible(false)
                     assertFalse(fx1.vm.state.value.whatsNewVisible)
-                    assertEquals("2.6.0", rootApp.telegramPrefs().getString("whats_new_seen_version", null))
+                    assertEquals("2.7.0", rootApp.telegramPrefs().getString("whats_new_seen_version", null))
                 }
 
-                // Cold restart with seen version 2.6.0 MUST NOT re-open WhatsNewSheet
+                // Cold restart with seen version 2.7.0 MUST NOT re-open WhatsNewSheet
                 E2eViewModelFixture(
                     app = rootApp.coldRestartApp(preservePrefs = true),
                     preseedEndpoint = server.baseUrl,
@@ -2278,16 +2305,16 @@ class E2eV260Tier1FeatureCoverageTest {
     fun t1_FA10_03_unified_v260_version_and_v226_parity_metadata() {
         assertStaticCheckPassed("STATIC-VERSION-01")
         assertStaticCheckPassed("STATIC-PARITY-01")
-        assertEquals("2.6.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+        assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
 
         val app = TestFabushiApplication()
         try {
             val prodHost = MahayanaHost(app)
             try {
                 val info = prodHost.request("feature.info", JSONObject())
-                assertEquals("2.6.0", info.getString("runtimeVersion"))
-                assertEquals("2.2.6", info.getString("desktopParityVersion"))
-                assertEquals("25fd2165", info.getString("desktopParityCommit"))
+                assertEquals("2.7.0", info.getString("runtimeVersion"))
+                assertEquals("2.7.1", info.getString("desktopParityVersion"))
+                assertEquals("f4dbe5462d", info.getString("desktopParityCommit"))
                 assertTrue(info.getBoolean("sqliteWal"))
             } finally {
                 prodHost.close()
@@ -2347,23 +2374,27 @@ class E2eV260Tier1FeatureCoverageTest {
 
     @Test
     fun t1_FA10_06_full_layer4_verifier_static_19_of_19_and_synthetic_apk_bundle_gate() {
-        // 1. Live static verifier == 19/19 PASS
+        // 1. Live static verifier == 23/23 PASS (19 core + 4 v2.7.0 parity checks)
+        assertStaticCheckPassed("STATIC-V270-CANONICAL-API-01")
+        assertStaticCheckPassed("STATIC-V270-WEBVIEW-E2EE-MCP-01")
+        assertStaticCheckPassed("STATIC-V270-NO-DEPRECATIONS-01")
+        assertStaticCheckPassed("STATIC-V270-APK-PARITY-GUARD-01")
         val staticJson = cachedStaticVerifierJson
         assertTrue(staticJson.getBoolean("passed"))
         val summary = staticJson.getJSONObject("summary")
-        assertEquals(19, summary.getInt("total"))
-        assertEquals(19, summary.getInt("passed"))
+        assertEquals(23, summary.getInt("total"))
+        assertEquals(23, summary.getInt("passed"))
         assertEquals(0, summary.getInt("failed"))
 
-        // 2. Real synthetic 3-APK v2.6.0 release bundle passes --mode=apk with exit 0
+        // 2. Real synthetic 3-APK v2.7.0 release bundle passes --mode=apk with exit 0
         withTempSyntheticDir("v260-t1-apk-full-") { bundleDir ->
             writeSyntheticReleaseBundle(bundleDir)
             val run = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${bundleDir.absolutePath}",
-                "--tag=v2.6.0",
-                "--version=2.6.0",
-                "--version-code=20600",
+                "--tag=v2.7.0",
+                "--version=2.7.0",
+                "--version-code=20700",
                 "--expected-repo=fabushiandroid/fabushi-android",
                 "--json",
             )
@@ -2376,9 +2407,9 @@ class E2eV260Tier1FeatureCoverageTest {
         // 3. Partial single-variant githubRelease bundle passes with --allow-partial-variants
         withTempSyntheticDir("v260-t1-apk-partial-") { partialDir ->
             writeSyntheticReleaseBundle(partialDir)
-            File(partialDir, "Fabushi-Telegram-Mika-v2.6.0-release.apk").delete()
-            File(partialDir, "Fabushi-Telegram-Mika-v2.6.0-debug.apk").delete()
-            val primaryApk = File(partialDir, "Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk")
+            File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-release.apk").delete()
+            File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-debug.apk").delete()
+            val primaryApk = File(partialDir, "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
             val manifestFile = File(partialDir, "fabushi-android-update.json")
             val sums = listOf(primaryApk, manifestFile)
                 .sortedBy { it.name }
@@ -2388,9 +2419,9 @@ class E2eV260Tier1FeatureCoverageTest {
             val runPartial = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${partialDir.absolutePath}",
-                "--tag=v2.6.0",
-                "--version=2.6.0",
-                "--version-code=20600",
+                "--tag=v2.7.0",
+                "--version=2.7.0",
+                "--version-code=20700",
                 "--allow-partial-variants",
                 "--json",
             )

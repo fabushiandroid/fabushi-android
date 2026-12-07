@@ -304,6 +304,8 @@ fun BillingSubscriptionHubScreen(
     onOpenInChatBrowser: (String) -> Unit,
     onOpenUsageAnalytics: () -> Unit = {},
     onShowToast: (String) -> Unit = {},
+    onOpenBillingPortal: () -> Unit = {},
+    onRefreshGoUsage: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     val bs = state.billingState
@@ -373,6 +375,26 @@ fun BillingSubscriptionHubScreen(
     }
     DisposableEffect(playBilling) {
         onDispose { playBilling?.close() }
+    }
+
+    // Launch Billing Portal URL safely via Custom Tabs or InChatBrowserSheet (`R12`)
+    LaunchedEffect(bs.billingPortalUrl) {
+        val url = bs.billingPortalUrl?.trim()
+        if (!url.isNullOrBlank()) {
+            if (isSafeInChatBrowserUrl(url)) {
+                val openedCustomTab = runCatching {
+                    CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .build()
+                        .launchUrl(context, Uri.parse(url))
+                }.isSuccess
+                if (!openedCustomTab) {
+                    onOpenInChatBrowser(url)
+                }
+            } else {
+                onShowToast(if (isZh) "已拦截不安全的账单门户链接" else "Blocked unsafe billing portal URL")
+            }
+        }
     }
 
     // Launch external checkout URLs via Custom Tabs (http(s)-only) or fallback InChatBrowserSheet
@@ -641,17 +663,27 @@ fun BillingSubscriptionHubScreen(
                                         onClick = { showRedeemDialog = true },
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Text(if (isZh) "兑换码" else "Redeem Code", fontSize = 12.sp)
+                                        Text(if (isZh) "兑换码" else "Redeem", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenBillingPortal,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("billing-portal-button"),
+                                    ) {
+                                        Text(if (isZh) "账单门户" else "Portal", fontSize = 12.sp)
                                     }
                                     OutlinedButton(
                                         onClick = onOpenUsageAnalytics,
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Text(if (isZh) "用量图表" else "Usage Chart", fontSize = 12.sp)
+                                        Text(if (isZh) "用量" else "Usage", fontSize = 12.sp)
                                     }
-                                    if (bs.activePlanId != "free" && bs.subscriptionStatus.equals("active", ignoreCase = true)) {
+                                }
+                                if (bs.activePlanId != "free" && bs.subscriptionStatus.equals("active", ignoreCase = true)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                         TextButton(onClick = { showCancelDialog = true }) {
-                                            Text(if (isZh) "取消订阅" else "Cancel", color = palette.destructiveRed, fontSize = 12.sp)
+                                            Text(if (isZh) "取消订阅" else "Cancel Subscription", color = palette.destructiveRed, fontSize = 12.sp)
                                         }
                                     }
                                 }
@@ -659,30 +691,68 @@ fun BillingSubscriptionHubScreen(
                         }
                     }
 
-                    // 2. Animated 5h / Weekly / Monthly Go Allowance Rings
-                    if (bs.allowanceWindows.isNotEmpty()) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(0.7.dp, palette.groupedBorder),
-                                modifier = Modifier.fillMaxWidth(),
+                    // 2. Live Go Usage & Quotas + 5h / Weekly / Monthly Allowance Rings (`R12`)
+                    item {
+                        val effectiveWindows = bs.goUsageWindows.ifEmpty { bs.allowanceWindows }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = palette.groupedRowBg,
+                            border = BorderStroke(0.7.dp, palette.groupedBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("billing-live-go-usage-card"),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isZh) "实时 Go 额度与配额" else "Live Go Usage & Quotas",
+                                            color = palette.primaryText,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (!bs.goUsageSummary.isNullOrBlank()) {
+                                            Text(
+                                                text = bs.goUsageSummary,
+                                                color = palette.groupedSecondaryText,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = onRefreshGoUsage,
+                                        modifier = Modifier.testTag("billing-refresh-go-usage"),
+                                    ) {
+                                        Text(
+                                            text = if (bs.goUsageLoading) (if (isZh) "刷新中…" else "Syncing…") else (if (isZh) "刷新配额" else "Refresh"),
+                                            color = palette.primaryAccent,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
+                                if (bs.goUsageLoading) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
+                                }
+                                if (!bs.goUsageError.isNullOrBlank()) {
                                     Text(
-                                        text = if (isZh) "Go 周期额度环 (5h / 周 / 月)" else "Go Allowance Windows (5h / Weekly / Monthly)",
-                                        color = palette.primaryText,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        text = bs.goUsageError,
+                                        color = palette.warningTextColor,
+                                        fontSize = 11.sp,
                                     )
+                                }
+                                if (effectiveWindows.isNotEmpty()) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceEvenly,
                                     ) {
-                                        bs.allowanceWindows.take(3).forEach { w ->
+                                        effectiveWindows.take(3).forEach { w ->
                                             val spec = resolveAllowanceRingSpec(w)
                                             GoAllowanceRingTile(
                                                 spec = spec,
@@ -692,6 +762,12 @@ fun BillingSubscriptionHubScreen(
                                             )
                                         }
                                     }
+                                } else if (!bs.goUsageLoading) {
+                                    Text(
+                                        text = if (isZh) "点击“刷新配额”查询服务端实时 5h / 周 / 月 Go 推理额度。" else "Tap Refresh to query live 5h / Weekly / Monthly Go inference quotas.",
+                                        color = palette.groupedSecondaryText,
+                                        fontSize = 12.sp,
+                                    )
                                 }
                             }
                         }

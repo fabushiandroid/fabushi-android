@@ -1,5 +1,5 @@
 # ============================================================================
-# Fabushi Android (GPUI-Telegram + Mahayana Rust JNI + Mika Phone Agent)
+# Fabushi Android (GPUI-Fabushi + Mahayana Rust JNI + Mika Phone Agent)
 # Production R8 / ProGuard Rules
 # ============================================================================
 
@@ -18,7 +18,7 @@
 }
 
 # ----------------------------------------------------------------------------
-# 2. WebView @JavascriptInterface & MiniApp WebMCP Bridge
+# 2. WebView @JavascriptInterface, MiniApp WebMCP & .fapp Host Bridges
 # ----------------------------------------------------------------------------
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
@@ -27,6 +27,32 @@
 -keep class com.ombhrum.fabushi.MiniAppNativeWebMcpBridge {
     *;
 }
+
+-keep class com.ombhrum.fabushi.MiniAppPlatformBridge** {
+    *;
+}
+
+-keep class com.ombhrum.fabushi.FabushiFappHost** {
+    *;
+}
+
+-keep class com.ombhrum.fabushi.**$*JsBridge {
+    *;
+}
+
+-keep class com.ombhrum.fabushi.**$*JavascriptInterface {
+    *;
+}
+
+# ----------------------------------------------------------------------------
+# 2b. Google Play Billing 9.1.0 & CommonMark GFM Extensions
+# ----------------------------------------------------------------------------
+-keep class com.android.billingclient.api.** { *; }
+-keep interface com.android.billingclient.api.** { *; }
+-keep class com.ombhrum.fabushi.FabushiPayBilling** {
+    *;
+}
+-keep class org.commonmark.ext.gfm.** { *; }
 
 # ----------------------------------------------------------------------------
 # 3. Mika On-Device Phone Control (:mika-core, :mika-agent, app_process Helper & AIDL)

@@ -29,7 +29,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,7 +39,9 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -58,7 +59,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -1073,7 +1076,7 @@ private fun fetchBoundedCommunityImage(url: String): Result<ByteArray> = runCatc
     val req = Request.Builder().url(url).get().build()
     communityImageHttpClient.newCall(req).execute().use { resp ->
         check(resp.isSuccessful) { "Image download failed (HTTP ${resp.code})" }
-        val body = resp.body ?: error("Empty image body")
+        val body = resp.body
         val stream = body.byteStream()
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
@@ -1121,6 +1124,9 @@ fun CommunityHubScreen(
     },
     onShowToast: (String) -> Unit = {},
     onTranslatePost: (CommunityPostItem) -> Unit = {},
+    onSelectCommunityTab: (String) -> Unit = {},
+    onRefreshTrendingAndAlgoPrefs: () -> Unit = {},
+    onUpdateCommunityAlgoPrefs: (CommunityAlgoPrefsUi) -> Unit = {},
 ) {
     val cs = state.communityState
     val colors = remember(cs.themeMode) { resolveCommunityColorScheme(cs.themeMode) }
@@ -1132,6 +1138,7 @@ fun CommunityHubScreen(
     var activeThreadUri by remember { mutableStateOf<String?>(null) }
     var activeProfileActor by remember { mutableStateOf<String?>(null) }
     var showComposer by remember { mutableStateOf(false) }
+    var showAlgoPrefsDialog by remember { mutableStateOf(false) }
     var composerReplyUri by remember { mutableStateOf<String?>(null) }
     var composerQuoteUri by remember { mutableStateOf<String?>(null) }
     var reportTargetPostId by remember { mutableStateOf<String?>(null) }
@@ -1141,6 +1148,7 @@ fun CommunityHubScreen(
 
     BackHandler {
         when {
+            showAlgoPrefsDialog -> showAlgoPrefsDialog = false
             lightboxImage != null -> lightboxImage = null
             activeThreadUri != null -> activeThreadUri = null
             activeProfileActor != null -> activeProfileActor = null
@@ -1186,7 +1194,7 @@ fun CommunityHubScreen(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Top Bar with Back, Title, Light/Dim/Dark switcher & Compose CTA
+            // Top Bar with Back, Title, Live indicator, Algo-Prefs, Light/Dim/Dark switcher & Compose CTA
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1207,22 +1215,82 @@ fun CommunityHubScreen(
                     TelegramIcon(TelegramGlyph.BACK, tint = colors.textPrimary, size = 20.dp)
                 }
                 Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = when {
+                                activeThreadUri != null -> if (isZh) "帖子详情" else "Post Thread"
+                                activeProfileActor != null -> "@${activeProfileActor!!.trimStart('@')}"
+                                else -> if (isZh) "Bluesky 社区" else "Community"
+                            },
+                            color = colors.textPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        // R13: Live refresh indicator on WS `community_event`
+                        if (cs.liveEventCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xFF1F8F5F).copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        onRefreshFeeds()
+                                        onLoadFeed(cs.activeFeedUri, null, false, null)
+                                    }
+                                    .testTag("community-live-event-indicator"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF2ECC71)),
+                                    )
+                                    Text(
+                                        text = if (isZh) "实时+${cs.liveEventCount}" else "Live +${cs.liveEventCount}",
+                                        color = Color(0xFF2ECC71),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Text(
-                        text = when {
-                            activeThreadUri != null -> if (isZh) "帖子详情" else "Post Thread"
-                            activeProfileActor != null -> "@${activeProfileActor!!.trimStart('@')}"
-                            else -> if (isZh) "Bluesky 社区" else "Community"
-                        },
-                        color = colors.textPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "ATProto · ${cs.themeMode.wire.uppercase(Locale.ROOT)}",
+                        text = "ATProto · ${cs.activeTab.uppercase(Locale.ROOT)} · ${cs.themeMode.wire.uppercase(Locale.ROOT)}",
                         color = colors.textSecondary,
                         fontSize = 11.sp,
+                    )
+                }
+
+                // R13: Algo-Prefs Tuner Trigger
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.surfaceElevated,
+                    border = BorderStroke(0.6.dp, colors.border),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            onRefreshTrendingAndAlgoPrefs()
+                            showAlgoPrefsDialog = true
+                        }
+                        .testTag("community-algo-prefs-button"),
+                ) {
+                    Text(
+                        text = if (isZh) "算法" else "Algo",
+                        color = colors.accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                     )
                 }
 
@@ -1390,9 +1458,9 @@ fun CommunityHubScreen(
                                             color = colors.textSecondary,
                                             fontSize = 13.sp,
                                         )
-                                        if (!profile?.did.isNullOrBlank()) {
+                                        profile?.did?.takeIf { it.isNotBlank() }?.let { didText ->
                                             Text(
-                                                text = profile!!.did,
+                                                text = didText,
                                                 color = colors.textSecondary,
                                                 fontSize = 10.sp,
                                                 maxLines = 1,
@@ -1417,8 +1485,8 @@ fun CommunityHubScreen(
                                         }
                                     }
                                 }
-                                if (!profile?.description.isNullOrBlank()) {
-                                    Text(text = profile!!.description, color = colors.textPrimary, fontSize = 13.sp)
+                                profile?.description?.takeIf { it.isNotBlank() }?.let { descText ->
+                                    Text(text = descText, color = colors.textPrimary, fontSize = 13.sp)
                                 }
                                 if (profile != null) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1540,34 +1608,100 @@ fun CommunityHubScreen(
 
                 when (activeTab) {
                     CommunityTab.FEED -> {
-                        // Horizontal Saved Feeds bar
-                        if (cs.savedFeeds.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(colors.background)
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                val allSelected = cs.activeFeedUri.isNullOrBlank()
-                                CommunityFeedChip(
-                                    label = if (isZh) "推荐时间线" else "Following",
-                                    selected = allSelected,
-                                    colors = colors,
-                                    onClick = { onLoadFeed(null, null, false, null) },
-                                )
-                                cs.savedFeeds.forEach { feed ->
-                                    CommunityFeedChip(
-                                        label = feed.displayName,
-                                        selected = cs.activeFeedUri == feed.uri,
-                                        colors = colors,
-                                        onClick = { onLoadFeed(feed.uri, null, false, null) },
+                        // R13: Feed Mode Switcher (`discover` | `following` | `communities`)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.background)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                "discover" to (if (isZh) "发现" else "Discover"),
+                                "following" to (if (isZh) "关注" else "Following"),
+                                "communities" to (if (isZh) "社区圈子" else "Communities"),
+                            ).forEach { (tabWire, label) ->
+                                val selected = cs.activeTab.equals(tabWire, ignoreCase = true)
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) colors.accent else colors.surfaceElevated,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onSelectCommunityTab(tabWire) }
+                                        .testTag("community-feed-tab-$tabWire"),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) colors.onAccent else colors.textPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                                     )
                                 }
                             }
-                            HorizontalDivider(color = colors.border, thickness = 0.5.dp)
+                            cs.savedFeeds.forEach { feed ->
+                                CommunityFeedChip(
+                                    label = feed.displayName,
+                                    selected = cs.activeFeedUri == feed.uri,
+                                    colors = colors,
+                                    onClick = { onLoadFeed(feed.uri, null, false, null) },
+                                )
+                            }
                         }
+
+                        // R13: Trending Topics Strip
+                        if (state.communityTrending.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.surface)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("community-trending-strip"),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (isZh) "热门" else "Trending",
+                                    color = colors.accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                state.communityTrending.forEach { trend ->
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = colors.surfaceElevated,
+                                        border = BorderStroke(0.5.dp, colors.border),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                val uri = trend.postUri
+                                                if (!uri.isNullOrBlank()) {
+                                                    openThread(uri)
+                                                } else {
+                                                    activeTab = CommunityTab.SEARCH
+                                                    searchDraft = trend.topic
+                                                    onSearch(trend.topic)
+                                                }
+                                            },
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                append("#")
+                                                append(trend.displayName.trimStart('#'))
+                                                if (trend.postCount > 0) append(" · ${trend.postCount}")
+                                            },
+                                            color = colors.textPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = colors.border, thickness = 0.5.dp)
 
                         PullToRefreshBox(
                             isRefreshing = cs.loading,
@@ -2052,6 +2186,100 @@ fun CommunityHubScreen(
             },
         )
 
+        // R13: Community Algorithm Preferences Tuner Sheet
+        if (showAlgoPrefsDialog) {
+            val curPrefs = state.communityAlgoPrefs
+            var recency by remember(curPrefs) { mutableStateOf(curPrefs.recencyWeight) }
+            var engagement by remember(curPrefs) { mutableStateOf(curPrefs.engagementWeight) }
+            var followingBoost by remember(curPrefs) { mutableStateOf(curPrefs.followingBoost) }
+            var hideBots by remember(curPrefs) { mutableStateOf(curPrefs.hideBots) }
+            var hideReposts by remember(curPrefs) { mutableStateOf(curPrefs.hideReposts) }
+            var mutedDraft by remember(curPrefs) { mutableStateOf(curPrefs.mutedKeywords.joinToString(", ")) }
+            AlertDialog(
+                onDismissRequest = { showAlgoPrefsDialog = false },
+                containerColor = colors.surface,
+                titleContentColor = colors.textPrimary,
+                textContentColor = colors.textPrimary,
+                modifier = Modifier.testTag("community-algo-prefs-dialog"),
+                title = {
+                    Text(
+                        text = if (isZh) "推荐算法偏好调校" else "Feed Algorithm Preferences",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = (if (isZh) "时效权重：" else "Recency: ") + "${(recency * 100).toInt()}%",
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                        )
+                        Slider(value = recency, onValueChange = { recency = it }, valueRange = 0f..1f)
+                        Text(
+                            text = (if (isZh) "互动权重：" else "Engagement: ") + "${(engagement * 100).toInt()}%",
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                        )
+                        Slider(value = engagement, onValueChange = { engagement = it }, valueRange = 0f..1f)
+                        Text(
+                            text = (if (isZh) "关注加权：" else "Following Boost: ") + "${(followingBoost * 100).toInt()}%",
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                        )
+                        Slider(value = followingBoost, onValueChange = { followingBoost = it }, valueRange = 0f..1f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (isZh) "隐藏机器人动态" else "Hide Bot Posts", color = colors.textPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Switch(checked = hideBots, onCheckedChange = { hideBots = it })
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (isZh) "隐藏转发帖" else "Hide Reposts", color = colors.textPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Switch(checked = hideReposts, onCheckedChange = { hideReposts = it })
+                        }
+                        OutlinedTextField(
+                            value = mutedDraft,
+                            onValueChange = { mutedDraft = it },
+                            label = { Text(if (isZh) "屏蔽关键词（逗号分隔）" else "Muted keywords (comma-separated)", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val mutedList = mutedDraft.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                            onUpdateCommunityAlgoPrefs(
+                                curPrefs.copy(
+                                    recencyWeight = recency,
+                                    engagementWeight = engagement,
+                                    followingBoost = followingBoost,
+                                    hideBots = hideBots,
+                                    hideReposts = hideReposts,
+                                    mutedKeywords = mutedList,
+                                ),
+                            )
+                            showAlgoPrefsDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    ) {
+                        Text(if (isZh) "保存偏好" else "Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAlgoPrefsDialog = false }) {
+                        Text(if (isZh) "取消" else "Cancel", color = colors.textSecondary)
+                    }
+                },
+            )
+        }
+
         // Moderation Report Dialog
         reportTargetPostId?.let { targetId ->
             CommunityModReportDialog(
@@ -2199,13 +2427,17 @@ private fun CommunityPostRow(
                         if (post.authorHandle.isNotBlank()) onOpenProfile(post.authorHandle)
                     },
                 )
-                if (post.authorIsBot) {
+                if (post.authorIsBot || post.botUserId != null || !post.botAttributionTag.isNullOrBlank()) {
+                    val botBadgeText = post.botAttributionTag?.takeIf { it.isNotBlank() }
+                        ?: post.botUserId?.let { "b:$it" }
+                        ?: "BOT"
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = colors.accent.copy(alpha = 0.16f),
+                        modifier = Modifier.testTag("community-bot-badge-${post.id}"),
                     ) {
                         Text(
-                            text = "BOT",
+                            text = botBadgeText,
                             color = colors.accent,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
@@ -2287,41 +2519,36 @@ private fun CommunityPostRow(
             } else {
                 // RichText Faceted Body
                 if (post.text.isNotBlank()) {
-                    val annotated = remember(post.text, spans, colors.accent) {
+                    val annotated = remember(post.text, spans, colors.accent, onOpenProfile, onSearchTag, onOpenUrl) {
                         buildAnnotatedString {
                             append(post.text)
+                            val linkStyles = TextLinkStyles(
+                                style = SpanStyle(color = colors.accent, fontWeight = FontWeight.Medium),
+                            )
                             spans.forEach { s ->
-                                addStyle(
-                                    style = SpanStyle(color = colors.accent, fontWeight = FontWeight.Medium),
-                                    start = s.startChar,
-                                    end = s.endChar,
-                                )
-                                addStringAnnotation(
-                                    tag = s.kind.name,
-                                    annotation = s.target,
+                                addLink(
+                                    clickable = LinkAnnotation.Clickable(
+                                        tag = "${s.kind.name}:${s.target}",
+                                        styles = linkStyles,
+                                        linkInteractionListener = {
+                                            when (s.kind) {
+                                                CommunityFacetKind.MENTION -> onOpenProfile(s.target)
+                                                CommunityFacetKind.TAG -> onSearchTag(s.target)
+                                                CommunityFacetKind.LINK -> onOpenUrl(s.target)
+                                            }
+                                        },
+                                    ),
                                     start = s.startChar,
                                     end = s.endChar,
                                 )
                             }
                         }
                     }
-                    @Suppress("DEPRECATION")
-                    ClickableText(
+                    Text(
                         text = annotated,
                         style = TextStyle(color = colors.textPrimary, fontSize = 14.sp, lineHeight = 20.sp),
-                        onClick = { offset ->
-                            val ann = annotated.getStringAnnotations(offset, offset).firstOrNull()
-                            if (ann == null) {
-                                if (!policy.effectiveNoOverride && post.uri.isNotBlank()) {
-                                    onOpenThreadByUri(post.uri)
-                                }
-                            } else {
-                                when (ann.tag) {
-                                    CommunityFacetKind.MENTION.name -> onOpenProfile(ann.item)
-                                    CommunityFacetKind.TAG.name -> onSearchTag(ann.item)
-                                    CommunityFacetKind.LINK.name -> onOpenUrl(ann.item)
-                                }
-                            }
+                        modifier = Modifier.clickable(enabled = !policy.effectiveNoOverride && post.uri.isNotBlank()) {
+                            onOpenThreadByUri(post.uri)
                         },
                     )
                 }

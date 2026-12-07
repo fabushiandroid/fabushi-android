@@ -292,7 +292,12 @@ class E2eV260Tier4RealWorldJourneysTest {
                     awaitState(fx1.vm, description = "9701 translated") { !it.messagesByChat["970"]?.firstOrNull { m -> m.id == "9701" }?.translatedText.isNullOrBlank() }
                     fx1.vm.sendScheduledMessage("970", "Follow up tomorrow", System.currentTimeMillis() + 3_600_000L)
                     awaitCondition(description = "scheduled message sent") {
-                        server.recordedRequests.any { it.method == "POST" && it.path == "/api/v1/chats/970/scheduled" }
+                        server.recordedRequests.any {
+                            it.method == "POST" && (
+                                it.path == "/api/v1/chats/970/scheduled" ||
+                                    (it.path == "/api/v1/chats/970/messages" && (it.bodyJsonOrNull()?.has("scheduled_at_ms") == true))
+                                )
+                        }
                     }
                 }
 
@@ -418,7 +423,10 @@ class E2eV260Tier4RealWorldJourneysTest {
                     val appr = part.visibleNeedsYou.first { it.approvalId == "appr-1" }
                     fx1.vm.handleOrcaInboxDecision(appr, approved = true)
                     awaitCondition(description = "approval decided") {
-                        server.recordedRequests.any { it.path == "/api/v1/hermes/approvals/appr-1/decide" }
+                        server.recordedRequests.any {
+                            it.path == "/api/v1/fabushi/approvals/appr-1/decide" ||
+                                it.path == "/api/v1/hermes/approvals/appr-1/decide"
+                        }
                     }
 
                     // 2. Browser takeover card + scheme guard + connector 401 deduplicated card
@@ -758,12 +766,12 @@ class E2eV260Tier4RealWorldJourneysTest {
                 // 1. Save draft, endure 503 + WS drop -> error sanitized, draft survives cold restart
                 E2eViewModelFixture(app = rootApp, preseedEndpoint = server.baseUrl, deleteRootDirOnClose = false).use { fx1 ->
                     fx1.loginAndConnect(server)
-                    awaitState(fx1.vm, description = "WhatsNew auto-shown for 2.5.0 -> 2.6.0") { it.whatsNewVisible }
+                    awaitState(fx1.vm, description = "WhatsNew auto-shown for 2.5.0 -> 2.7.0") { it.whatsNewVisible }
                     fx1.vm.setWhatsNewVisible(false)
 
                     val host = MahayanaHost(fx1.app)
                     try {
-                        host.request("resilience.draftSave", JSONObject().put("accountId", "1").put("chatId", 990L).put("text", "Critical v2.6.0 release note"))
+                        host.request("resilience.draftSave", JSONObject().put("accountId", "1").put("chatId", 990L).put("text", "Critical v2.7.0 release note"))
                     } finally {
                         host.close()
                     }
@@ -792,7 +800,7 @@ class E2eV260Tier4RealWorldJourneysTest {
                     try {
                         val loaded = host2.request("resilience.draftLoad", JSONObject().put("accountId", "1").put("chatId", 990L))
                         assertTrue(loaded.getBoolean("found"))
-                        assertEquals("Critical v2.6.0 release note", loaded.getString("text"))
+                        assertEquals("Critical v2.7.0 release note", loaded.getString("text"))
                         host2.request("resilience.draftDelete", JSONObject().put("accountId", "1").put("chatId", 990L))
                     } finally {
                         host2.close()
@@ -803,20 +811,20 @@ class E2eV260Tier4RealWorldJourneysTest {
             }
         }
 
-        // 3. Canonical OTA check + Layer-4 static (19/19) + synthetic 3-APK release bundle gate
+        // 3. Canonical OTA check + Layer-4 static (23/23) + synthetic 3-APK release bundle gate
         assertEquals("fabushiandroid/fabushi-android", AndroidUpdateValidator.CANONICAL_REPOSITORY)
-        assertTrue(AndroidVersion.isNewer("2.6.0", 20600L, "2.5.0", 20500L))
+        assertTrue(AndroidVersion.isNewer("2.7.0", 20700L, "2.5.0", 20500L))
         assertTrue(cachedStaticVerifierJson.getBoolean("passed"))
-        assertEquals(19, cachedStaticVerifierJson.getJSONObject("summary").getInt("passed"))
+        assertEquals(23, cachedStaticVerifierJson.getJSONObject("summary").getInt("passed"))
 
         withTempSyntheticDir("v260-journey10-apk-") { distDir ->
             writeSyntheticReleaseBundle(distDir)
             val runApk = runPythonVerifier(
                 "--mode=apk",
                 "--apk-dir=${distDir.absolutePath}",
-                "--tag=v2.6.0",
-                "--version=2.6.0",
-                "--version-code=20600",
+                "--tag=v2.7.0",
+                "--version=2.7.0",
+                "--version-code=20700",
                 "--expected-repo=fabushiandroid/fabushi-android",
                 "--json",
             )

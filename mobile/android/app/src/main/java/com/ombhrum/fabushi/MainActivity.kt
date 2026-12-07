@@ -171,7 +171,7 @@ class MainActivity : ComponentActivity() {
                                     pluginId = pluginId,
                                     displayName = if (pluginId == MiniAppPlatformBridge.GLOBAL_DHARMA_ID) "全球法布施" else pluginId,
                                     description = "Telegram Mini App · WebMCP Runtime",
-                                    latestVersion = "2.0.0",
+                                    latestVersion = BuildConfig.VERSION_NAME,
                                 )
                             openedMiniApp = resolved
                         },

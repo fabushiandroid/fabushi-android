@@ -6,22 +6,29 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,12 +45,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val WEB_MCP_ORIGIN = "fabushi.ombhrum.com"
 private const val LOCAL_WEB_MCP_ORIGIN = "miniapp.local.fabushi.invalid"
+
+data class MiniAppLaunchResolution(
+    val launchUrl: String,
+    val signedInitData: String,
+    val platform: String = "android",
+)
 
 internal fun isAllowedMiniAppUrl(url: String): Boolean {
     val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
@@ -60,40 +74,97 @@ internal fun isLocalMiniAppUrl(url: String?): Boolean {
     return host == LOCAL_WEB_MCP_ORIGIN
 }
 
+/**
+ * Appends signed `tgWebAppData` onto a validated Mini App URL fragment cleanly without duplicating
+ * existing `#tgWebAppData=...` parameters (Spec `R6`).
+ */
+internal fun buildDeferredMiniAppLaunchUrl(baseUrl: String, signedInitData: String?, version: String = "8.0"): String {
+    val cleanBase = baseUrl.trim()
+    val initData = signedInitData?.trim().orEmpty()
+    if (cleanBase.isEmpty() || initData.isEmpty()) return cleanBase
+    val baseWithoutFragment = cleanBase.substringBefore('#')
+    val encodedInit = URLEncoder.encode(initData, StandardCharsets.UTF_8.toString())
+    val encodedVer = URLEncoder.encode(version.ifBlank { "8.0" }, StandardCharsets.UTF_8.toString())
+    return "$baseWithoutFragment#tgWebAppData=$encodedInit&tgWebAppVersion=$encodedVer&tgWebAppPlatform=android"
+}
+
+/**
+ * Builds a JS evaluation snippet invoking `window.Telegram.WebView.receiveEvent(eventType, eventData)`.
+ */
+internal fun buildTelegramWebViewReceiveEventScript(eventType: String, eventData: JSONObject = JSONObject()): String {
+    val safeType = JSONObject.quote(eventType)
+    val safeData = JSONObject.quote(eventData.toString())
+    return "window.Telegram?.WebView?.receiveEvent?.($safeType, JSON.parse($safeData));"
+}
+
 internal class MiniAppLifecycleGate {
     private var _localPageLoaded = false
     private var _lifecycleActive = true
     private var _disposed = false
+    private var _navigationFailed = false
+    private var _navigationError: String? = null
+    private val pendingWebMcpSettleCallbacks = CopyOnWriteArrayList<(String) -> Unit>()
 
     val localPageLoaded: Boolean
         get() = synchronized(this) { _localPageLoaded }
     val lifecycleActive: Boolean
         get() = synchronized(this) { _lifecycleActive }
     val localDocumentActive: Boolean
-        get() = synchronized(this) { !_disposed && _lifecycleActive && _localPageLoaded }
+        get() = synchronized(this) { !_disposed && _lifecycleActive && _localPageLoaded && !_navigationFailed }
     val disposed: Boolean
         get() = synchronized(this) { _disposed }
+    val navigationFailed: Boolean
+        get() = synchronized(this) { _navigationFailed }
+    val navigationError: String?
+        get() = synchronized(this) { _navigationError }
+
+    fun registerPendingWebMcpSettlement(onSettled: (reason: String) -> Unit): () -> Unit {
+        pendingWebMcpSettleCallbacks.add(onSettled)
+        return { pendingWebMcpSettleCallbacks.remove(onSettled) }
+    }
+
+    private fun settlePendingWebMcp(reason: String) {
+        val callbacks = pendingWebMcpSettleCallbacks.toList()
+        pendingWebMcpSettleCallbacks.clear()
+        callbacks.forEach { cb -> runCatching { cb(reason) } }
+    }
 
     fun onLocalHtmlLoaded() {
         synchronized(this) {
             if (_disposed) return
             _localPageLoaded = true
+            _navigationFailed = false
+            _navigationError = null
         }
     }
 
     fun onHostedUrlLoaded() {
         synchronized(this) {
             _localPageLoaded = false
+            _navigationFailed = false
+            _navigationError = null
         }
     }
 
     fun onPageStarted(url: String?) {
         synchronized(this) {
             _localPageLoaded = !_disposed && isLocalMiniAppUrl(url)
+            _navigationFailed = false
+            _navigationError = null
         }
     }
 
+    fun onNavigationFailed(reason: String) {
+        synchronized(this) {
+            _navigationFailed = true
+            _navigationError = reason.ifBlank { "NavigationFailed" }
+            _localPageLoaded = false
+        }
+        settlePendingWebMcp("NavigationFailed: ${reason.ifBlank { "load error" }}")
+    }
+
     fun onLifecycleEvent(event: Lifecycle.Event) {
+        var shouldSettle = false
         synchronized(this) {
             when (event) {
                 Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
@@ -105,15 +176,18 @@ internal class MiniAppLifecycleGate {
                     // execution grant. Long work must be resumed through the
                     // Host task owner after the page returns.
                     _lifecycleActive = false
+                    shouldSettle = true
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     _disposed = true
                     _lifecycleActive = false
                     _localPageLoaded = false
+                    shouldSettle = true
                 }
                 else -> Unit
             }
         }
+        if (shouldSettle) settlePendingWebMcp("Lifecycle revoked (${event.name})")
     }
 
     fun onDispose() {
@@ -122,10 +196,11 @@ internal class MiniAppLifecycleGate {
             _lifecycleActive = false
             _localPageLoaded = false
         }
+        settlePendingWebMcp("MiniApp surface disposed")
     }
 
     fun canDispatchHostEvent(): Boolean = synchronized(this) {
-        !_disposed && _lifecycleActive && _localPageLoaded
+        !_disposed && _lifecycleActive && _localPageLoaded && !_navigationFailed
     }
 
     fun dispatchHostEvent(event: JSONObject, deliver: (JSONObject) -> Unit): Boolean {
@@ -188,6 +263,7 @@ internal class MiniAppNativeWebMcpBridge(
     private val localDocumentActive: () -> Boolean,
     private val callRuntimeToolJson: (pluginId: String, name: String, argumentsJson: String) -> String,
     private val approvalPrompt: (MiniAppToolContract) -> Boolean = { tool -> requestNativeApproval(context, tool) },
+    private val onTelegramWebViewPostEvent: ((eventType: String, eventData: String) -> Unit)? = null,
 ) {
     private val tools = plugin.tools.associateBy { it.name }
 
@@ -227,6 +303,14 @@ internal class MiniAppNativeWebMcpBridge(
                 .put("error", error.message ?: "WebMCP runtime call failed")
                 .toString()
         }
+    }
+
+    @JavascriptInterface
+    fun postEvent(eventType: String, eventData: String) {
+        if (!localDocumentActive()) return
+        val cleanType = eventType.trim().take(128)
+        if (cleanType.isEmpty()) return
+        onTelegramWebViewPostEvent?.invoke(cleanType, eventData.take(16_384))
     }
 }
 
@@ -319,12 +403,119 @@ private fun escapeJsonForHtmlScript(json: String): String =
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
 
+/**
+ * Non-clobbering early WebView SDK + WebMCP shim (Spec `R6` / `v2.6.1`):
+ * - Preserves existing `window.__GPUI_WEBMCP__` and `navigator.modelContext` across script loads
+ * - Exposes `window.Telegram.WebView.receiveEvent(eventType, eventData)` and `window.TelegramWebviewProxy.postEvent`
+ */
+internal fun buildTelegramWebViewAndWebMcpShimScript(): String = """
+    (function(){
+      const listeners = (window.__FABUSHI_TG_WEBVIEW_LISTENERS__ = window.__FABUSHI_TG_WEBVIEW_LISTENERS__ || new Map());
+      window.Telegram = window.Telegram || {};
+      const existingWebView = window.Telegram.WebView || {};
+      if (typeof existingWebView.onEvent !== 'function') {
+        existingWebView.onEvent = function(eventType, cb) {
+          if (!eventType || typeof cb !== 'function') return;
+          const set = listeners.get(eventType) || new Set();
+          set.add(cb);
+          listeners.set(eventType, set);
+        };
+      }
+      if (typeof existingWebView.offEvent !== 'function') {
+        existingWebView.offEvent = function(eventType, cb) {
+          const set = listeners.get(eventType);
+          if (set) set.delete(cb);
+        };
+      }
+      if (typeof existingWebView.receiveEvent !== 'function') {
+        existingWebView.receiveEvent = function(eventType, eventData) {
+          const set = listeners.get(eventType);
+          if (set) {
+            for (const cb of Array.from(set)) {
+              try { cb(eventType, eventData); } catch (_) {}
+            }
+          }
+          try {
+            window.dispatchEvent(new CustomEvent('telegram:webview-event', { detail: { eventType, eventData } }));
+          } catch (_) {}
+        };
+      }
+      if (typeof existingWebView.postEvent !== 'function') {
+        existingWebView.postEvent = function(eventType, callback, eventData) {
+          const payload = typeof eventData === 'string' ? eventData : JSON.stringify(eventData || {});
+          if (window.FabushiWebMcpNative && typeof window.FabushiWebMcpNative.postEvent === 'function') {
+            window.FabushiWebMcpNative.postEvent(String(eventType || ''), payload);
+          }
+          if (typeof callback === 'function') { try { callback(); } catch (_) {} }
+        };
+      }
+      window.Telegram.WebView = existingWebView;
+      if (!window.TelegramWebviewProxy || typeof window.TelegramWebviewProxy.postEvent !== 'function') {
+        window.TelegramWebviewProxy = {
+          postEvent: function(eventType, eventData) {
+            const payload = typeof eventData === 'string' ? eventData : JSON.stringify(eventData || {});
+            if (window.FabushiWebMcpNative && typeof window.FabushiWebMcpNative.postEvent === 'function') {
+              window.FabushiWebMcpNative.postEvent(String(eventType || ''), payload);
+            }
+          }
+        };
+      }
+      const existingRegistry = window.__GPUI_WEBMCP__ || { version: 1, tools: new Map(), list: null, call: null, registerTool: null };
+      if (!(existingRegistry.tools instanceof Map)) {
+        existingRegistry.tools = new Map();
+      }
+      if (typeof existingRegistry.registerTool !== 'function') {
+        existingRegistry.registerTool = function(tool) {
+          if (tool && tool.name) existingRegistry.tools.set(tool.name, tool);
+        };
+      }
+      if (typeof existingRegistry.list !== 'function') {
+        existingRegistry.list = function() {
+          return Array.from(existingRegistry.tools.values()).map(function(t) {
+            const copy = Object.assign({}, t);
+            delete copy.execute;
+            return copy;
+          });
+        };
+      }
+      if (typeof existingRegistry.call !== 'function') {
+        existingRegistry.call = async function(name, input) {
+          const t = existingRegistry.tools.get(name);
+          if (!t || typeof t.execute !== 'function') throw new Error('Unknown WebMCP tool: ' + name);
+          return t.execute(input || {});
+        };
+      }
+      if (!window.__GPUI_WEBMCP__) {
+        Object.defineProperty(window, '__GPUI_WEBMCP__', { configurable: true, writable: false, value: existingRegistry });
+      }
+      if (typeof navigator !== 'undefined' && !navigator.modelContext) {
+        try {
+          Object.defineProperty(navigator, 'modelContext', {
+            configurable: true,
+            value: {
+              registerTool: function(tool, opts) {
+                existingRegistry.registerTool(tool);
+                if (opts && opts.signal && typeof opts.signal.addEventListener === 'function') {
+                  opts.signal.addEventListener('abort', function() { existingRegistry.tools.delete(tool.name); }, { once: true });
+                }
+              },
+              listTools: function() { return existingRegistry.list(); },
+              callTool: function(name, input) { return existingRegistry.call(name, input); }
+            }
+          });
+        } catch (_) {}
+      }
+    })();
+""".trimIndent()
+
 internal fun injectLocalWebMcp(html: String, plugin: MarketplacePlugin, account: JSONObject): String {
     val tools = escapeJsonForHtmlScript(toolContractJson(plugin))
     val safeAccount = escapeJsonForHtmlScript(account.toString())
     val safePluginId = escapeJsonForHtmlScript(JSONObject.quote(plugin.pluginId))
+    val earlyShim = buildTelegramWebViewAndWebMcpShimScript()
     val bootstrap = """
         <script>
+        $earlyShim
         (function(){
           const definitions=$tools;
           const account=$safeAccount;
@@ -340,6 +531,9 @@ internal fun injectLocalWebMcp(html: String, plugin: MarketplacePlugin, account:
           function register(item){
             const tool={name:item.name,title:item.title||item.name,description:item.description||item.name,inputSchema:item.inputSchema||{type:'object',properties:{}},annotations:{readOnlyHint:item.readOnlyHint===true},execute:(input)=>nativeCall(item.name,input)};
             localTools.set(tool.name,tool);
+            if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.registerTool==='function'){
+              window.__GPUI_WEBMCP__.registerTool(tool);
+            }
             if(document.modelContext&&typeof document.modelContext.registerTool==='function'){
               const controller=new AbortController();controllers.push(controller);
               Promise.resolve(document.modelContext.registerTool(tool,{signal:controller.signal})).catch(()=>{});
@@ -379,6 +573,8 @@ fun MiniAppWebMcpSurface(
     loadLocalHtml: suspend (pluginId: String) -> String?,
     callRuntimeToolJson: (pluginId: String, name: String, argumentsJson: String) -> String,
     onClose: () -> Unit,
+    launchSignedInitData: (suspend (pluginId: String) -> MiniAppLaunchResolution?)? = null,
+    onNavigationFailed: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -387,19 +583,35 @@ fun MiniAppWebMcpSurface(
     var localHtml by remember(plugin.pluginId) { mutableStateOf<String?>(null) }
     var accountProjection by remember(plugin.pluginId) { mutableStateOf(JSONObject().put("loggedIn", false).put("user", JSONObject())) }
     var sourceResolved by remember(plugin.pluginId) { mutableStateOf(false) }
+    var resolvedHostedUrl by remember(plugin.pluginId) { mutableStateOf<String?>(null) }
+    var navigationError by remember(plugin.pluginId) { mutableStateOf<String?>(null) }
+    var reloadNonce by remember(plugin.pluginId) { mutableIntStateOf(0) }
     val gate = remember(plugin.pluginId) { MiniAppLifecycleGate() }
     val encodedId = URLEncoder.encode(plugin.pluginId, StandardCharsets.UTF_8.toString())
-    val hostedUrl = "https://fabushi.ombhrum.com/miniapps/$encodedId/"
+    val defaultHostedUrl = "https://fabushi.ombhrum.com/miniapps/$encodedId/"
 
-    LaunchedEffect(plugin.pluginId) {
+    LaunchedEffect(plugin.pluginId, reloadNonce) {
+        sourceResolved = false
+        navigationError = null
         accountProjection = runCatching { miniAppAccountProjection(host.request("feature.auth.status")) }
             .getOrElse { JSONObject().put("loggedIn", false).put("user", JSONObject()) }
-        localHtml = loadLocalHtml(plugin.pluginId)
-        sourceResolved = true
-        status = if (localHtml != null) {
-            if (accountProjection.optBoolean("loggedIn")) "正在加载本地 WebMCP · Fabushi 已登录" else "正在加载本地 WebMCP…"
+        val loadedLocal = loadLocalHtml(plugin.pluginId)
+        localHtml = loadedLocal
+        if (loadedLocal != null) {
+            resolvedHostedUrl = null
+            sourceResolved = true
+            status = if (accountProjection.optBoolean("loggedIn")) "正在加载本地 WebMCP · Fabushi 已登录" else "正在加载本地 WebMCP…"
         } else {
-            "正在加载 Hosted WebMCP…"
+            // R6: Defer remote MiniApp WebView navigation until `/launch` returns signed tgWebAppData
+            status = "正在签发 tgWebAppData 启动会话…"
+            val launchRes = runCatching { launchSignedInitData?.invoke(plugin.pluginId) }.getOrNull()
+            val targetUrl = launchRes?.let { res ->
+                val candidate = res.launchUrl.takeIf { isAllowedMiniAppUrl(it) } ?: defaultHostedUrl
+                buildDeferredMiniAppLaunchUrl(candidate, res.signedInitData)
+            } ?: defaultHostedUrl
+            resolvedHostedUrl = targetUrl
+            sourceResolved = true
+            status = "正在加载 Hosted WebMCP…"
         }
     }
 
@@ -413,6 +625,31 @@ fun MiniAppWebMcpSurface(
             Column(modifier = Modifier.padding(start = 12.dp)) {
                 Text(plugin.displayName, style = MaterialTheme.typography.titleMedium)
                 Text(status, style = MaterialTheme.typography.labelSmall, modifier = Modifier.testTag("miniapp-webmcp-status"))
+            }
+        }
+
+        val activeNavError = navigationError
+        if (activeNavError != null) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("miniapp-webmcp-error-card"),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("页面加载失败 (NavigationFailed)", style = MaterialTheme.typography.titleSmall)
+                    Text(activeNavError, style = MaterialTheme.typography.bodySmall)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = {
+                            navigationError = null
+                            reloadNonce += 1
+                        },
+                        modifier = Modifier.testTag("miniapp-webmcp-reload"),
+                    ) {
+                        Text("重新加载 · Reload")
+                    }
+                }
             }
         }
 
@@ -445,18 +682,49 @@ fun MiniAppWebMcpSurface(
 
                     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                         gate.onPageStarted(url)
+                        navigationError = null
                         status = "正在加载 WebMCP…"
+                        // Inject non-clobbering early Telegram.WebView + __GPUI_WEBMCP__ shim
+                        runCatching { view.evaluateJavascript(buildTelegramWebViewAndWebMcpShimScript(), null) }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView,
+                        request: WebResourceRequest,
+                        error: WebResourceError,
+                    ) {
+                        if (!request.isForMainFrame) return
+                        val msg = "NavigationFailed (${error.errorCode}): ${error.description}"
+                        gate.onNavigationFailed(msg)
+                        navigationError = msg
+                        status = "加载失败 · 点击重新加载"
+                        onNavigationFailed?.invoke(msg)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView,
+                        request: WebResourceRequest,
+                        errorResponse: WebResourceResponse,
+                    ) {
+                        if (!request.isForMainFrame || errorResponse.statusCode < 500) return
+                        val msg = "NavigationFailed (HTTP ${errorResponse.statusCode}): ${errorResponse.reasonPhrase.orEmpty()}"
+                        gate.onNavigationFailed(msg)
+                        navigationError = msg
+                        status = "服务错误 · 点击重新加载"
+                        onNavigationFailed?.invoke(msg)
                     }
 
                     override fun onPageFinished(view: WebView, url: String?) {
+                        if (gate.navigationFailed) return
+                        runCatching { view.evaluateJavascript(buildTelegramWebViewAndWebMcpShimScript(), null) }
                         val probe = """
                             (() => {
-                              const tools = window.__fabushiWebMcp?.list?.() || [];
+                              const tools = window.__fabushiWebMcp?.list?.() || window.__GPUI_WEBMCP__?.list?.() || [];
                               return JSON.stringify({ ready: tools.length > 0, tools: tools.map(t => t.name), loggedIn: window.__fabushiMiniAppHost?.account?.loggedIn === true });
                             })()
                         """.trimIndent()
                         view.evaluateJavascript(probe) { value ->
-                            status = if (value.contains("\\\"ready\\\":true")) {
+                            status = if (value != null && value.contains("\\\"ready\\\":true")) {
                                 if (url?.contains(LOCAL_WEB_MCP_ORIGIN) == true) {
                                     if (value.contains("\\\"loggedIn\\\":true")) "本地 WebMCP 已连接 · Fabushi 已登录" else "本地 WebMCP 已连接"
                                 } else {
@@ -487,7 +755,12 @@ fun MiniAppWebMcpSurface(
             update = { view ->
                 if (!sourceResolved) return@AndroidView
                 val local = localHtml
-                val desiredTag = if (local != null) "local:${plugin.pluginId}:${accountProjection.optBoolean("loggedIn")}" else "hosted:${plugin.pluginId}"
+                val hostedTarget = resolvedHostedUrl ?: defaultHostedUrl
+                val desiredTag = if (local != null) {
+                    "local:${plugin.pluginId}:${accountProjection.optBoolean("loggedIn")}:$reloadNonce"
+                } else {
+                    "hosted:${plugin.pluginId}:$hostedTarget:$reloadNonce"
+                }
                 if (view.tag == desiredTag) return@AndroidView
                 view.tag = desiredTag
                 if (local != null) {
@@ -502,7 +775,7 @@ fun MiniAppWebMcpSurface(
                     )
                 } else {
                     gate.onHostedUrlLoaded()
-                    view.loadUrl(hostedUrl)
+                    view.loadUrl(hostedTarget)
                 }
             },
             modifier = Modifier.fillMaxSize().testTag("miniapp-webmcp-webview"),

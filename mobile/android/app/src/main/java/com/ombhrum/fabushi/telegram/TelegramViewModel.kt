@@ -9,6 +9,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ombhrum.fabushi.ChatReaction
 import com.ombhrum.fabushi.ConversationKind
+import com.ombhrum.fabushi.FabushiFappHost
+import com.ombhrum.fabushi.FabushiFappPermissionDiffGate
+import com.ombhrum.fabushi.MiniAppPlatformBridge
+import com.ombhrum.fabushi.buildDeferredMiniAppLaunchUrl
 import com.ombhrum.fabushi.core.MahayanaHost
 import com.ombhrum.fabushi.mika.MikaChannelCardEvent
 import com.ombhrum.fabushi.mika.TelegramMikaChannel
@@ -219,6 +223,26 @@ data class TelegramUiState(
     // M4 Flagship UI state hooks
     val isRefreshingChats: Boolean = false,
     val pausedQueueChats: Set<String> = emptySet(),
+    // Desktop v2.7.1 Flagship Parity slices (Spec §8.4)
+    val workflowsState: FabushiWorkflowsUiState = FabushiWorkflowsUiState(),
+    val fappCatalogState: FabushiFappCatalogUiState = FabushiFappCatalogUiState(),
+    val extensionSignInState: ExtensionSignInUiState = ExtensionSignInUiState(),
+    val integrationsState: IntegrationsUiState = IntegrationsUiState(),
+    val savedTags: List<SavedMessageTagItem> = emptyList(),
+    val communityAlgoPrefs: CommunityAlgoPrefsUi = CommunityAlgoPrefsUi(),
+    val communityTrending: List<CommunityTrendingItem> = emptyList(),
+    val activeInlineBotResults: List<BotInlineResultItem> = emptyList(),
+    val miniAppControlBanner: String? = null,
+    val pollVotersByPollId: Map<String, List<PollVoterItem>> = emptyMap(),
+    val joinRequestsByChat: Map<String, List<ChatJoinRequestItem>> = emptyMap(),
+    val adminLogByChat: Map<String, List<ChatAdminLogEntry>> = emptyMap(),
+    val chatBoostsByChat: Map<String, ChatBoostSummary> = emptyMap(),
+    val sharedMediaByChatAndType: Map<String, List<TelegramMessageItem>> = emptyMap(),
+    val activeCallbackAlert: Pair<String, String>? = null,
+    val streamingHudByChat: Map<String, StreamingSessionHudState> = emptyMap(),
+    val streamingRevealOverlayByMessage: Map<String, String> = emptyMap(),
+    val agentWorkspaceByChat: Map<String, Map<String, String>> = emptyMap(),
+    val activeSavedTagFilter: String? = null,
 ) {
     val activeAccount: TelegramAccount?
         get() = accounts.firstOrNull { it.id == activeAccountId } ?: accounts.firstOrNull()
@@ -231,6 +255,9 @@ data class TelegramUiState(
 
     val activeChat: TelegramChatItem?
         get() = activeChatId?.let { id -> chats.firstOrNull { it.id == id } }
+
+    val remoteMcpGrants: List<RemoteMcpGrantItem>
+        get() = cloudComputer.mcpGrants
 }
 
 class TelegramViewModel(application: Application) : AndroidViewModel(application) {
@@ -254,6 +281,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private val mikaStepCounter = AtomicInteger(0)
     private val chatPtsMap = ConcurrentHashMap<Long, Long>()
     private val typingTimeoutJobs = ConcurrentHashMap<String, Job>()
+    private val streamStartMsByChat = ConcurrentHashMap<String, Long>()
+    private val pendingFappInstallByAppId = ConcurrentHashMap<String, Pair<FappCatalogEntry, String>>()
 
     // 5-Rule Anti-Flicker In-Flight Mutation Guards (Tokenized CAS)
     private val inFlightMutationSeq = AtomicLong(0L)
@@ -969,7 +998,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     var capturedRemoteSessionsEpoch = remoteSessionsEpoch.get()
                     var capturedMcpGrantsEpoch = mcpGrantsEpoch.get()
 
-                    if (hasServerToken && sessionToken.isNotBlank()) {
+                    if (serverSession != null && hasServerToken && sessionToken.isNotBlank()) {
                         capturedProfileEpoch = profileEpoch.get()
                         val meResult = hostRequestResult("telegram.server.me")
                         val meResp = meResult.getOrNull()
@@ -978,11 +1007,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             liveAuthenticated = true
                             liveUserId = meResp.optLong("user_id").takeIf { it > 0L }
                                 ?: meResp.optLong("id").takeIf { it > 0L }
-                                ?: serverSession?.optLong("userId")?.takeIf { it > 0L }
+                                ?: serverSession.optLong("userId").takeIf { it > 0L }
                             liveUsername = meResp.optNullableString("username")
-                                ?: serverSession?.optNullableString("username")
+                                ?: serverSession.optNullableString("username")
                             liveFirstName = meResp.optNullableString("first_name")
-                                ?: serverSession?.optNullableString("firstName")
+                                ?: serverSession.optNullableString("firstName")
                             liveBio = meResp.optNonNullString("bio", "")
                             livePhone = meResp.optNonNullString("phone", "")
 
@@ -1033,9 +1062,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         } else {
                             // Offline or transient network error: keep stored identity without fabricating chats
                             liveAuthenticated = true
-                            liveUserId = serverSession?.optLong("userId")?.takeIf { it > 0L }
-                            liveUsername = serverSession?.optNullableString("username")
-                            liveFirstName = serverSession?.optNullableString("firstName")
+                            liveUserId = serverSession.optLong("userId").takeIf { it > 0L }
+                            liveUsername = serverSession.optNullableString("username")
+                            liveFirstName = serverSession.optNullableString("firstName")
                         }
                     }
 
@@ -1174,32 +1203,37 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             storageCacheMb = measureLocalMediaCacheMb(),
                         )
 
-                        if (serverChatsParsed != null) {
+                        val chatsParsed = serverChatsParsed
+                        if (chatsParsed != null) {
                             if (chatsEpoch.get() == capturedChatsEpoch) {
-                                val merged = mergeServerChats(next.chats, serverChatsParsed!!)
+                                val merged = mergeServerChats(next.chats, chatsParsed)
                                 next = next.copy(chats = sortTelegramChats(merged))
                             }
                         } else if (!liveAuthenticated && !prev.offlineLocalMode) {
                             next = next.copy(chats = emptyList(), messagesByChat = emptyMap())
                         }
 
-                        if (serverFoldersParsed != null && foldersEpoch.get() == capturedFoldersEpoch) {
+                        val foldersParsed = serverFoldersParsed
+                        if (foldersParsed != null && foldersEpoch.get() == capturedFoldersEpoch) {
                             next = next.copy(
-                                folderTabs = TelegramFolderFilter.DEFAULT_BUILT_IN_TABS + serverFoldersParsed!!,
+                                folderTabs = TelegramFolderFilter.DEFAULT_BUILT_IN_TABS + foldersParsed,
                             )
                         }
-                        if (serverContactsParsed != null && contactsEpoch.get() == capturedContactsEpoch) {
-                            next = next.copy(serverContacts = serverContactsParsed!!)
+                        val contactsParsed = serverContactsParsed
+                        if (contactsParsed != null && contactsEpoch.get() == capturedContactsEpoch) {
+                            next = next.copy(serverContacts = contactsParsed)
                         }
-                        if (serverSessionsParsed != null && sessionsEpoch.get() == capturedSessionsEpoch) {
-                            next = next.copy(serverSessions = serverSessionsParsed!!)
+                        val sessionsParsed = serverSessionsParsed
+                        if (sessionsParsed != null && sessionsEpoch.get() == capturedSessionsEpoch) {
+                            next = next.copy(serverSessions = sessionsParsed)
                         }
-                        if (serverBotsParsed != null && botsEpoch.get() == capturedBotsEpoch) {
-                            val codingFromBots = serverBotsParsed!!.mapNotNull { it.codingAgent }
+                        val botsParsed = serverBotsParsed
+                        if (botsParsed != null && botsEpoch.get() == capturedBotsEpoch) {
+                            val codingFromBots = botsParsed.mapNotNull { it.codingAgent }
                             next = next.copy(
-                                fabushiBots = serverBotsParsed!!,
+                                fabushiBots = botsParsed,
                                 codingAgentBots = codingFromBots,
-                                chats = syncFabushiBotsToChats(next.chats, serverBotsParsed!!),
+                                chats = syncFabushiBotsToChats(next.chats, botsParsed),
                             )
                         } else if (next.fabushiBots.isNotEmpty() && next.chats.isNotEmpty()) {
                             next = next.copy(
@@ -1326,8 +1360,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                 actionBusCategoryCount = actionBusCatsResp.optInt("total", nextComputer.actionBusCategoryCount),
                             )
                         }
-                        if (serverRemoteSessionsParsed != null && remoteSessionsEpoch.get() == capturedRemoteSessionsEpoch) {
-                            nextComputer = nextComputer.copy(remoteSessions = serverRemoteSessionsParsed!!)
+                        val remoteSessionsParsed = serverRemoteSessionsParsed
+                        if (remoteSessionsParsed != null && remoteSessionsEpoch.get() == capturedRemoteSessionsEpoch) {
+                            nextComputer = nextComputer.copy(remoteSessions = remoteSessionsParsed)
                         }
                         if (serverMcpGrantsResp != null && mcpGrantsEpoch.get() == capturedMcpGrantsEpoch) {
                             nextComputer = nextComputer.copy(mcpGrants = parseMcpGrants(serverMcpGrantsResp))
@@ -2406,17 +2441,58 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun toggleUnreadChat(chatId: String) {
         val target = _state.value.chats.firstOrNull { it.id == chatId } ?: return
         val markingRead = target.unreadCount > 0 || target.markedUnread
+        if (markingRead) {
+            _state.update { current ->
+                val updated = current.chats.map { chat ->
+                    if (chat.id == chatId) chat.copy(unreadCount = 0, markedUnread = false) else chat
+                }
+                current.copy(chats = updated, selectedChatIds = emptySet())
+            }
+            if (_state.value.isAuthenticated && chatId.toLongOrNull() != null) {
+                markChatRead(chatId)
+            }
+        } else {
+            markChatUnread(chatId, unread = true)
+        }
+    }
+
+    fun markChatUnread(chatId: String, unread: Boolean) {
+        val prevChat = _state.value.chats.firstOrNull { it.id == chatId }
         _state.update { current ->
             val updated = current.chats.map { chat ->
                 if (chat.id == chatId) {
-                    if (markingRead) chat.copy(unreadCount = 0, markedUnread = false)
-                    else chat.copy(markedUnread = true)
+                    if (unread) chat.copy(markedUnread = true)
+                    else chat.copy(unreadCount = 0, markedUnread = false)
                 } else chat
             }
             current.copy(chats = updated, selectedChatIds = emptySet())
         }
-        if (markingRead && _state.value.isAuthenticated && chatId.toLongOrNull() != null) {
+        val numericChatId = chatId.toLongOrNull() ?: return
+        if (!_state.value.isAuthenticated) return
+        if (!unread) {
             markChatRead(chatId)
+            return
+        }
+        chatsEpoch.incrementAndGet()
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.markChatUnread",
+                    JSONObject().put("chatId", numericChatId).put("unread", true),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            result.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else if (prevChat != null) {
+                    _state.update { cur ->
+                        cur.copy(chats = cur.chats.map { if (it.id == chatId) it.copy(markedUnread = prevChat.markedUnread) else it })
+                    }
+                    postBanner("标记未读失败：${err.message ?: "网络异常"}")
+                }
+            }
         }
     }
 
@@ -2473,6 +2549,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     ) {
         val targetChat = _state.value.chats.firstOrNull { it.id == chatId }
         val hadUnread = (targetChat?.unreadCount ?: 0) > 0
+        val isSecret = targetChat?.isSecretChat == true || targetChat?.kind == ConversationKind.SECRET
         val nowMs = System.currentTimeMillis()
         _state.update { current ->
             val exists = current.chats.any { it.id == chatId }
@@ -2515,6 +2592,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 )
                 sortTelegramChats(listOf(provisional) + current.chats)
             }
+            // R8: Flush transient streaming reveal overlay verbatim on chat switch
             current.copy(
                 subScreen = TelegramSubScreen.CHAT,
                 activeChatId = chatId,
@@ -2527,7 +2605,24 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 replyTarget = null,
                 editTarget = null,
                 selectedChatIds = emptySet(),
+                streamingRevealOverlayByMessage = emptyMap(),
+                activeInlineBotResults = emptyList(),
             )
+        }
+        val numericId = chatId.toLongOrNull()
+        if (isSecret) {
+            // R3: Never hydrate/fetch cleartext cloud drafts for Secret Chats; verify tombstone & refresh E2EE state
+            val capturedGen = generationFence.currentGeneration
+            viewModelScope.launch {
+                val destroyed = withContext(Dispatchers.IO) { agentResilienceController.isSecretChatDestroyed(chatId) }
+                if (!generationFence.isCurrent(capturedGen)) return@launch
+                if (destroyed) {
+                    agentResilienceController.handleSecretChatUpdatedWs(chatId, "destroyed")
+                } else if (_state.value.isAuthenticated) {
+                    agentResilienceController.refreshSecretChat(chatId)
+                }
+            }
+            return
         }
         val capturedLocalDraftEpoch = chatDraftEpochFor(chatId).get()
         agentResilienceController.hydrateLocalDraft(
@@ -2536,7 +2631,6 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             capturedDraftEpoch = capturedLocalDraftEpoch,
             currentDraftEpoch = { chatDraftEpochFor(chatId).get() },
         )
-        val numericId = chatId.toLongOrNull()
         if (numericId != null) {
             agentResilienceController.hydrateLocalCards(numericId)
         }
@@ -2866,7 +2960,9 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun closeChat() {
         val snapshot = _state.value
         val closingChatId = snapshot.activeChatId
-        val closingDraft = closingChatId?.let { cid -> snapshot.chats.firstOrNull { it.id == cid }?.draftText }
+        val closingChat = closingChatId?.let { cid -> snapshot.chats.firstOrNull { it.id == cid } }
+        val isClosingSecret = closingChat?.isSecretChat == true || closingChat?.kind == ConversationKind.SECRET
+        val closingDraft = closingChat?.draftText
         val closingReplyId = snapshot.replyTarget
             ?.takeIf { it.conversationId == closingChatId }
             ?.id
@@ -2881,9 +2977,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 replyTarget = null,
                 editTarget = null,
                 composerAttachmentSheetOpen = false,
+                streamingRevealOverlayByMessage = emptyMap(),
+                activeInlineBotResults = emptyList(),
             )
         }
-        if (closingChatId != null && snapshot.isAuthenticated && closingChatId.toLongOrNull() != null) {
+        if (closingChatId != null && !isClosingSecret && snapshot.isAuthenticated && closingChatId.toLongOrNull() != null) {
             if (!closingDraft.isNullOrBlank()) {
                 saveServerDraft(closingChatId, closingDraft, closingReplyId)
             } else {
@@ -3014,8 +3112,19 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     fun createSecretChat(peerName: String) = agentResilienceController.createSecretChat(peerName)
 
+    fun acceptSecretChat(chatId: String) = agentResilienceController.acceptSecretChat(chatId)
+
+    fun rekeySecretChat(chatId: String) = agentResilienceController.rekeySecretChat(chatId)
+
+    fun destroySecretChat(chatId: String) = agentResilienceController.destroySecretChat(chatId)
+
+    fun refreshSecretChat(chatId: String) = agentResilienceController.refreshSecretChat(chatId)
+
     fun openSecretChatFingerprintDialog(chatId: String?) {
         _state.update { it.copy(secretChatDialogChatId = chatId) }
+        if (!chatId.isNullOrBlank() && _state.value.isAuthenticated) {
+            agentResilienceController.refreshSecretChat(chatId)
+        }
     }
 
     fun markSecretChatVerified(chatId: String) {
@@ -3075,21 +3184,37 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     // ------------------------------------------------------------------------
 
     fun updateDraft(conversationId: String, draft: String) {
+        val chat = _state.value.chats.firstOrNull { it.id == conversationId }
+        val isSecret = chat?.isSecretChat == true || chat?.kind == ConversationKind.SECRET
+        if (isSecret && chat.secretChatState.equals("destroyed", ignoreCase = true)) {
+            if (draft.isNotEmpty()) postBanner("Secret chat destroyed — messages scrubbed")
+            return
+        }
         chatDraftEpochFor(conversationId).incrementAndGet()
         _state.update { current ->
             current.copy(
                 chats = current.chats.map { if (it.id == conversationId) it.copy(draftText = draft) else it },
             )
         }
-        agentResilienceController.persistLocalDraft(
-            accountId = _state.value.activeAccountId,
-            chatId = conversationId,
-            text = draft,
-            replyToId = _state.value.replyTarget?.id,
-        )
+        // R3: Never persist cleartext drafts to SQLite/disk or sync them remotely for Secret Chats
+        if (!isSecret) {
+            agentResilienceController.persistLocalDraft(
+                accountId = _state.value.activeAccountId,
+                chatId = conversationId,
+                text = draft,
+                replyToId = _state.value.replyTarget?.id,
+            )
+        }
     }
 
     fun saveServerDraft(conversationId: String, text: String, replyToId: Long? = null) {
+        val secretBlock = agentResilienceController.isSecretChatCleartextBlocked(conversationId)
+        if (secretBlock != null) {
+            if (text.isNotBlank()) {
+                postBanner("$secretBlock: 加密聊天禁止明文草稿云同步")
+            }
+            return
+        }
         updateDraft(conversationId, text)
         val numericId = conversationId.toLongOrNull() ?: return
         if (!_state.value.isAuthenticated) return
@@ -3113,6 +3238,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     fun clearServerDraft(conversationId: String) {
         updateDraft(conversationId, "")
+        if (agentResilienceController.isSecretChatCleartextBlocked(conversationId) != null) return
         val numericId = conversationId.toLongOrNull() ?: return
         if (!_state.value.isAuthenticated) return
         val capturedGen = generationFence.currentGeneration
@@ -3128,6 +3254,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun fetchServerDraft(conversationId: String) {
+        if (agentResilienceController.isSecretChatCleartextBlocked(conversationId) != null) return
         val numericId = conversationId.toLongOrNull() ?: return
         if (!_state.value.isAuthenticated) return
         val capturedGen = generationFence.currentGeneration
@@ -3163,6 +3290,13 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setEditTarget(message: TelegramMessageItem?) {
+        if (message != null) {
+            val secretBlock = agentResilienceController.isSecretChatCleartextBlocked(message.conversationId)
+            if (secretBlock != null) {
+                postBanner("$secretBlock: 加密聊天禁止明文编辑消息")
+                return
+            }
+        }
         _state.update { current ->
             val convId = message?.conversationId ?: current.activeChatId
             val updatedChats = if (convId != null && message != null) {
@@ -3190,6 +3324,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
     fun prevInChatSearchMatch() = agentResilienceController.prevInChatSearchMatch()
 
+    private fun formatE2eeOrNetworkError(prefix: String, err: Throwable?): String {
+        val msg = err?.message.orEmpty()
+        return if (msg.contains("e2ee_plaintext_forbidden", ignoreCase = true) ||
+            (msg.contains("403") && msg.contains("plaintext", ignoreCase = true))
+        ) {
+            "403 e2ee_plaintext_forbidden: 加密聊天拒绝明文操作"
+        } else {
+            "$prefix：${msg.ifBlank { "网络异常" }}"
+        }
+    }
+
     fun sendComposerMessage(
         conversationId: String,
         rawText: String,
@@ -3199,6 +3344,25 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     ) {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return
+
+        // R3: Fail-closed Secret Chat lockdown (destroyed tombstone, scheduled block, and edit block)
+        val currentChatCheck = _state.value.chats.firstOrNull { it.id == conversationId }
+        val isSecretChat = currentChatCheck?.isSecretChat == true || currentChatCheck?.kind == ConversationKind.SECRET
+        if (isSecretChat) {
+            if (currentChatCheck.secretChatState.equals("destroyed", ignoreCase = true)) {
+                postBanner("Secret chat destroyed — messages scrubbed")
+                return
+            }
+            if (scheduledAtMs != null) {
+                postBanner("E2EE_PLAINTEXT_FORBIDDEN: 加密聊天禁止明文定时发送")
+                return
+            }
+            if (_state.value.editTarget?.conversationId == conversationId) {
+                _state.update { it.copy(editTarget = null) }
+                postBanner("E2EE_PLAINTEXT_FORBIDDEN: 加密聊天禁止明文编辑消息")
+                return
+            }
+        }
 
         // If Mika is waiting for an `ask_user` input on this thread, answer it directly!
         val bridge = mikaBridge
@@ -3243,7 +3407,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
                         } else {
                             updateMessageInChat(conversationId, editing.id) { prevMsg }
-                            postBanner("编辑消息失败：${err.message ?: "网络异常"}")
+                            postBanner(formatE2eeOrNetworkError("编辑消息失败", err))
                         }
                     }
                 }
@@ -3399,7 +3563,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         updateMessageInChat(conversationId, msg.id) { it.copy(deliveryState = "failed") }
                         updateChatLastDeliveryState(conversationId, "failed")
-                        postBanner("发送失败：${err.message ?: "网络异常"}")
+                        postBanner(formatE2eeOrNetworkError("发送失败", err))
                     }
                 }
             } else if (currentChat?.isSecretChat == true) {
@@ -3420,7 +3584,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                 }.onFailure { err ->
                     updateMessageInChat(conversationId, msg.id) { it.copy(deliveryState = "failed") }
                     updateChatLastDeliveryState(conversationId, "failed")
-                    postBanner("端到端加密发送失败：${err.message ?: "未知错误"}")
+                    postBanner(formatE2eeOrNetworkError("端到端加密发送失败", err))
                 }
             } else {
                 val result = withContext(Dispatchers.IO) {
@@ -3470,9 +3634,6 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         when {
             plainText.startsWith("/wallet") -> navigateTo(TelegramSubScreen.TON_WALLET)
             plainText.startsWith("/dharma") -> navigateTo(TelegramSubScreen.GLOBAL_DHARMA)
-            plainText.startsWith("/hermes") -> navigateTo(TelegramSubScreen.HERMES_STUDIO)
-            plainText.startsWith("/magpie") -> navigateTo(TelegramSubScreen.MAGPIE_GATEWAY)
-            plainText.startsWith("/computer") -> navigateTo(TelegramSubScreen.CLOUD_COMPUTER)
             plainText.startsWith("/newbot") -> navigateTo(TelegramSubScreen.BOTFATHER)
             plainText.startsWith("/mika") -> {
                 val taskPrompt = plainText.removePrefix("/mika").trim()
@@ -3873,7 +4034,16 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun forwardMessage(sourceMessage: TelegramMessageItem, targetConversationId: String) {
+        val sourceChat = _state.value.chats.firstOrNull { it.id == sourceMessage.conversationId }
         val targetChat = _state.value.chats.firstOrNull { it.id == targetConversationId } ?: return
+        if (sourceChat?.isSecretChat == true || sourceChat?.kind == ConversationKind.SECRET || sourceChat?.noForwards == true) {
+            postBanner("NO_FORWARDS_PROTECTED: 受保护会话或加密聊天禁止转发消息")
+            return
+        }
+        if (targetChat.isSecretChat || targetChat.kind == ConversationKind.SECRET) {
+            postBanner("E2EE_PLAINTEXT_FORBIDDEN: 禁止向加密聊天明文转发消息")
+            return
+        }
         chatMessagesEpochFor(targetConversationId).incrementAndGet()
         chatsEpoch.incrementAndGet()
         val nowMs = System.currentTimeMillis()
@@ -3914,12 +4084,54 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     postBanner("已转发至「${targetChat.title}」")
                 }.onFailure { err ->
                     updateMessageInChat(targetConversationId, forwarded.id) { it.copy(deliveryState = "failed") }
-                    postBanner("转发失败：${err.message ?: "网络异常"}")
+                    postBanner(formatE2eeOrNetworkError("转发失败", err))
                 }
             }
         } else {
             updateMessageInChat(targetConversationId, forwarded.id) { it.copy(deliveryState = "sent") }
             postBanner("已转发至「${targetChat.title}」")
+        }
+    }
+
+    fun forwardMessagesBatch(fromChatId: String, toChatId: String, messageIds: List<String>) {
+        if (messageIds.isEmpty()) return
+        val sourceChat = _state.value.chats.firstOrNull { it.id == fromChatId }
+        val targetChat = _state.value.chats.firstOrNull { it.id == toChatId }
+        if (sourceChat?.isSecretChat == true || sourceChat?.kind == ConversationKind.SECRET || sourceChat?.noForwards == true) {
+            postBanner("NO_FORWARDS_PROTECTED: 受保护会话或加密聊天禁止转发消息")
+            return
+        }
+        if (targetChat?.isSecretChat == true || targetChat?.kind == ConversationKind.SECRET) {
+            postBanner("E2EE_PLAINTEXT_FORBIDDEN: 禁止向加密聊天明文转发消息")
+            return
+        }
+        val fromNum = fromChatId.toLongOrNull()
+        val toNum = toChatId.toLongOrNull()
+        val numIds = messageIds.mapNotNull { it.toLongOrNull() }
+        if (!_state.value.isAuthenticated || fromNum == null || toNum == null || numIds.isEmpty()) {
+            messageIds.forEach { mid ->
+                val src = _state.value.messagesByChat[fromChatId]?.firstOrNull { it.id == mid }
+                if (src != null) forwardMessage(src, toChatId)
+            }
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("fromChatId", fromNum)
+                .put("toChatId", toNum)
+                .put("messageIds", JSONArray(numIds))
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.forwardMessagesBatch", payload)
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                postBanner("已批量转发 ${numIds.size} 条消息至「${targetChat?.title ?: toChatId}」")
+                fetchServerMessagesForChat(toChatId, toNum, markReadAfterLoad = false)
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner(formatE2eeOrNetworkError("批量转发失败", err))
+            }
         }
     }
 
@@ -4218,7 +4430,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             ),
             clearDraft = false,
         )
-        if (isAuthedServerChat && numericChatId != null) {
+        if (_state.value.isAuthenticated && numericChatId != null) {
             val capturedGen = generationFence.currentGeneration
             viewModelScope.launch {
                 val contentJson = JSONObject()
@@ -4288,7 +4500,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             ),
             clearDraft = false,
         )
-        if (isAuthedServerChat && numericChatId != null) {
+        if (_state.value.isAuthenticated && numericChatId != null) {
             val capturedGen = generationFence.currentGeneration
             viewModelScope.launch {
                 val dataObj = JSONObject().put("display_name", cleanName)
@@ -4368,8 +4580,21 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun ensureMediaCached(mediaId: String, mimeType: String? = null, onReady: ((CachedMediaState) -> Unit)? = null) =
         mediaVoiceController.ensureMediaCached(mediaId, mimeType, onReady)
 
-    fun sendMediaAttachment(conversationId: String, fileName: String, mimeType: String, bytes: ByteArray) =
-        mediaVoiceController.sendMediaAttachment(conversationId, fileName, mimeType, bytes)
+    fun sendMediaAttachment(
+        conversationId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        caption: String? = null,
+    ) = mediaVoiceController.sendMediaAttachment(conversationId, fileName, mimeType, bytes, caption)
+
+    fun sendMediaWithCaption(
+        chatId: String,
+        localUri: String,
+        mimeType: String,
+        fileName: String,
+        caption: String?,
+    ) = mediaVoiceController.sendMediaWithCaption(chatId, localUri, mimeType, fileName, caption)
 
     fun openMediaViewer(message: TelegramMessageItem?) =
         mediaVoiceController.openMediaViewer(message)
@@ -4745,6 +4970,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun toggleComposerRecordMode() = mediaVoiceController.toggleComposerRecordMode()
 
     fun startVoiceOrVideoRecording() = mediaVoiceController.startVoiceOrVideoRecording()
+
+    fun startHandsFreeVoiceRecording(chatId: String) = mediaVoiceController.startHandsFreeVoiceRecording(chatId)
 
     fun updateRecordingDrag(dx: Float, dy: Float) = mediaVoiceController.updateRecordingDrag(dx, dy)
 
@@ -8125,7 +8352,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         val chatIdStr = chatIdNum?.toString()
 
         when (type) {
-            "NewMessage" -> {
+            "NewMessage", "MessageCreated" -> {
                 val cid = data.optLong("chat_id").takeIf { it > 0L }
                     ?: data.optLong("chatId").takeIf { it > 0L }
                     ?: fallbackChatId
@@ -8312,14 +8539,23 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             }
             "TodoUpdated" -> {
                 val cid = chatIdStr ?: return
-                val msgId = data.optLong("message_id").takeIf { it > 0L }?.toString() ?: return
-                val title = data.optJSONObject("todo")?.optNonNullString("title").orEmpty()
-                if (title.isNotBlank()) {
-                    updateMessageInChat(cid, msgId) { it.copy(text = title) }
+                val msgId = data.optLong("message_id").takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("message_id")
+                    ?: return
+                val todoObj = data.optJSONObject("todo") ?: data
+                val title = todoObj.optNullableString("title")
+                val parsedItems = parseTodoItems(todoObj.optJSONArray("items"))
+                updateMessageInChat(cid, msgId) { msg ->
+                    msg.copy(
+                        text = title?.ifBlank { msg.text } ?: msg.text,
+                        todoTitle = title ?: msg.todoTitle,
+                        todoItems = if (parsedItems.isNotEmpty()) parsedItems else msg.todoItems,
+                    )
                 }
             }
             "DraftUpdated" -> {
                 val cid = chatIdStr ?: return
+                if (agentResilienceController.isSecretChatCleartextBlocked(cid) != null) return
                 val draftObj = data.optJSONObject("draft")
                 val draftText = draftObj?.optNonNullString("text").orEmpty()
                 chatDraftEpochFor(cid).incrementAndGet()
@@ -8380,6 +8616,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     ?: data.optNullableString("active_turn_kind")
                     ?: data.optNullableString("turnKind")
                     ?: if (execState == "routine_running") "routine-run" else ""
+                val isIdle = execState.isEmpty() || execState == "idle"
                 botsEpoch.incrementAndGet()
                 val uiLang = _state.value.uiLanguage
                 val subtitle = formatBotActivitySubtitle(execState, detail, uiLang)
@@ -8396,17 +8633,183 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                                 typingLabel = subtitle,
                                 botExecutionState = execState,
                                 botActivityDetail = detail,
-                                activeTurnKind = if (execState.isEmpty() || execState == "idle") "" else turnKind.ifBlank { c.activeTurnKind },
+                                activeTurnKind = if (isIdle) "" else turnKind.ifBlank { c.activeTurnKind },
                             )
                         } else c
                     }
-                    cur.copy(fabushiBots = updatedBots, chats = updatedChats)
+                    val nextHud = cur.streamingHudByChat.toMutableMap()
+                    val nextCompaction = cur.contextUsageByChat.toMutableMap()
+                    matchedChats.forEach { (cid, _) ->
+                        if (isIdle) {
+                            streamStartMsByChat.remove(cid)
+                            nextHud[cid]?.let { prevHud -> nextHud[cid] = prevHud.copy(active = false, phase = "") }
+                            nextCompaction[cid]?.let { usage ->
+                                if (usage.compacting) {
+                                    nextCompaction[cid] = usage.copy(
+                                        compacting = false,
+                                        compactionFinishedAtMs = usage.compactionFinishedAtMs ?: System.currentTimeMillis(),
+                                    )
+                                }
+                            }
+                        } else {
+                            val startMs = streamStartMsByChat.computeIfAbsent(cid) { System.currentTimeMillis() }
+                            val prevHud = nextHud[cid] ?: StreamingSessionHudState(chatId = cid)
+                            nextHud[cid] = prevHud.copy(
+                                active = true,
+                                elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                                phase = execState,
+                            )
+                        }
+                    }
+                    cur.copy(
+                        fabushiBots = updatedBots,
+                        chats = updatedChats,
+                        streamingHudByChat = nextHud,
+                        contextUsageByChat = nextCompaction,
+                        streamingRevealOverlayByMessage = if (isIdle && matchedChats.isNotEmpty()) {
+                            val chatMsgIds = matchedChats.flatMap { (cid, _) -> cur.messagesByChat[cid].orEmpty().map { it.id } }.toSet()
+                            cur.streamingRevealOverlayByMessage.filterKeys { it !in chatMsgIds }
+                        } else {
+                            cur.streamingRevealOverlayByMessage
+                        },
+                    )
                 }
                 matchedChats.forEach { (cid, title) ->
                     syncActiveSleepBackgroundTask(cid, title, execState, detail)
-                    if (execState.isEmpty() || execState == "idle") {
+                    if (isIdle) {
                         drainNextQueuedMessageIfIdle(cid)
                     }
+                }
+            }
+            "StreamDelta", "BotStreamDelta", "StreamChunk" -> {
+                val cid = chatIdStr ?: return
+                val msgId = data.optLong("message_id").takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("message_id")
+                    ?: data.optNullableString("messageId")
+                    ?: return
+                val delta = data.optNonNullString("delta").ifEmpty { data.optNonNullString("text_delta") }
+                val fullText = data.optNullableString("full_text") ?: data.optNullableString("text")
+                val outputTokens = data.optLong("output_tokens", data.optLong("tokens", 0L)).coerceAtLeast(0L)
+                val startMs = streamStartMsByChat.computeIfAbsent(cid) { System.currentTimeMillis() }
+                val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                _state.update { cur ->
+                    val existingList = cur.messagesByChat[cid].orEmpty()
+                    val existingMsg = existingList.firstOrNull { it.id == msgId }
+                    val canonicalText = when {
+                        fullText != null -> fullText
+                        existingMsg != null -> existingMsg.text + delta
+                        else -> delta
+                    }
+                    val (plain, ents) = TelegramEntitiesEngine.parseMarkdownAndAutoEntities(canonicalText)
+                    val updatedMsgs = if (existingMsg != null) {
+                        existingList.map { m ->
+                            if (m.id == msgId) m.copy(text = plain, rawMarkdownText = canonicalText, entities = ents) else m
+                        }
+                    } else {
+                        existingList + TelegramMessageItem(
+                            id = msgId,
+                            conversationId = cid,
+                            senderId = data.optLong("sender_id").takeIf { it > 0L }?.toString() ?: "bot",
+                            senderName = data.optNullableString("sender_name") ?: cur.chats.firstOrNull { it.id == cid }?.title ?: "Bot",
+                            text = plain,
+                            rawMarkdownText = canonicalText,
+                            entities = ents,
+                            outgoing = false,
+                            time = nowTimeLabel(),
+                            deliveryState = "sent",
+                        )
+                    }
+                    val resolvedTokens = if (outputTokens > 0L) outputTokens else ContextUsageEngine.estimateTextTokens(canonicalText)
+                    val tps = (resolvedTokens.toDouble() / (elapsedMs.toDouble() / 1000.0)).coerceAtLeast(0.0)
+                    cur.copy(
+                        messagesByChat = cur.messagesByChat + (cid to updatedMsgs),
+                        streamingRevealOverlayByMessage = cur.streamingRevealOverlayByMessage + (msgId to plain),
+                        streamingHudByChat = cur.streamingHudByChat + (
+                            cid to StreamingSessionHudState(
+                                chatId = cid,
+                                active = true,
+                                tokensPerSecond = tps,
+                                outputTokens = resolvedTokens,
+                                elapsedMs = elapsedMs,
+                                phase = "streaming",
+                            )
+                            ),
+                    )
+                }
+            }
+            "Commentary", "ToolStart", "ToolEnd", "Done", "TurnDone", "StreamDone", "StreamError" -> {
+                // R8: Flush transient streaming reveal overlay verbatim on Commentary, pre-tool ToolStart, Done, or StreamError
+                val cid = chatIdStr
+                val msgId = data.optLong("message_id").takeIf { it > 0L }?.toString()
+                    ?: data.optNullableString("message_id")
+                    ?: data.optNullableString("messageId")
+                val finalText = data.optNullableString("full_text") ?: data.optNullableString("text")
+                val isTerminal = type == "Done" || type == "TurnDone" || type == "StreamDone" || type == "StreamError"
+                _state.update { cur ->
+                    var nextMsgs = cur.messagesByChat
+                    if (cid != null && msgId != null && finalText != null) {
+                        val (plain, ents) = TelegramEntitiesEngine.parseMarkdownAndAutoEntities(finalText)
+                        nextMsgs = nextMsgs + (
+                            cid to nextMsgs[cid].orEmpty().map { m ->
+                                if (m.id == msgId) m.copy(text = plain, rawMarkdownText = finalText, entities = ents) else m
+                            }
+                            )
+                    }
+                    val nextOverlays = when {
+                        msgId != null -> cur.streamingRevealOverlayByMessage - msgId
+                        cid != null -> {
+                            val ids = nextMsgs[cid].orEmpty().map { it.id }.toSet()
+                            cur.streamingRevealOverlayByMessage.filterKeys { it !in ids }
+                        }
+                        else -> emptyMap()
+                    }
+                    val nextHud = if (cid != null && isTerminal) {
+                        streamStartMsByChat.remove(cid)
+                        val prev = cur.streamingHudByChat[cid]
+                        if (prev != null) cur.streamingHudByChat + (cid to prev.copy(active = false, phase = type.lowercase())) else cur.streamingHudByChat
+                    } else if (cid != null) {
+                        val prev = cur.streamingHudByChat[cid] ?: StreamingSessionHudState(chatId = cid)
+                        cur.streamingHudByChat + (cid to prev.copy(active = true, phase = type.lowercase()))
+                    } else cur.streamingHudByChat
+                    val nextCompaction = if (cid != null && isTerminal) {
+                        val usage = cur.contextUsageByChat[cid]
+                        if (usage != null && usage.compacting) {
+                            cur.contextUsageByChat + (cid to usage.copy(compacting = false, compactionFinishedAtMs = System.currentTimeMillis()))
+                        } else cur.contextUsageByChat
+                    } else cur.contextUsageByChat
+                    cur.copy(
+                        messagesByChat = nextMsgs,
+                        streamingRevealOverlayByMessage = nextOverlays,
+                        streamingHudByChat = nextHud,
+                        contextUsageByChat = nextCompaction,
+                    )
+                }
+                if (cid != null && isTerminal) {
+                    drainNextQueuedMessageIfIdle(cid)
+                }
+            }
+            "CompactionStarted", "CompactionFinished" -> {
+                val cid = chatIdStr ?: return
+                val running = type == "CompactionStarted"
+                val afterTokens = data.optLong("after_tokens", data.optLong("afterTokens", -1L)).takeIf { it >= 0L }
+                _state.update { cur ->
+                    val existing = cur.contextUsageByChat[cid] ?: ContextUsageState(chatId = cid)
+                    val updated = if (running) {
+                        existing.copy(
+                            compacting = true,
+                            compactionStartedAtMs = System.currentTimeMillis(),
+                            compactionStatus = ContextCompactionStatus.RUNNING,
+                        )
+                    } else {
+                        existing.copy(
+                            compacting = false,
+                            compactionFinishedAtMs = System.currentTimeMillis(),
+                            compactionStatus = if (data.optBoolean("failed", false)) ContextCompactionStatus.FAILED else ContextCompactionStatus.COMPLETED,
+                            usedTokens = afterTokens?.coerceAtMost(existing.windowTokens) ?: existing.usedTokens,
+                            estimated = if (afterTokens != null) false else existing.estimated,
+                        )
+                    }
+                    cur.copy(contextUsageByChat = cur.contextUsageByChat + (cid to updated))
                 }
             }
             "ChatPlanUpdated", "ChatPlan", "PlanUpdated" -> {
@@ -8451,13 +8854,122 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     agentResilienceController.recordAskUiBlock(msgId, block)
                 }
             }
+            "CallbackQueryAnswered" -> {
+                val text = data.optNullableString("text") ?: data.optNullableString("message") ?: ""
+                val showAlert = data.optBoolean("show_alert", data.optBoolean("showAlert", false))
+                val url = data.optNullableString("url")
+                if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
+                    openInChatBrowser(url, text.ifBlank { "Bot Link" })
+                } else if (showAlert && text.isNotBlank()) {
+                    _state.update { cur -> cur.copy(activeCallbackAlert = "提示" to text) }
+                } else if (text.isNotBlank()) {
+                    postBanner(text)
+                }
+            }
+            "SecretChatUpdated" -> {
+                val cid = chatIdStr
+                    ?: data.optNullableString("secret_chat_id")
+                    ?: data.optNullableString("chat_id")
+                    ?: return
+                val scState = data.optNonNullString("state", "active")
+                val fp = data.optNullableString("key_fingerprint") ?: data.optNullableString("keyFingerprint")
+                val ttl = data.optInt("ttl_seconds", -1).takeIf { it >= 0 }
+                agentResilienceController.handleSecretChatUpdatedWs(cid, scState, fp, ttl)
+            }
+            "GroupCallUpdated" -> {
+                val cid = chatIdStr ?: return
+                val participantsArrLen = data.optJSONArray("participants")?.length() ?: 0
+                val participantCount = data.optInt(
+                    "participant_count",
+                    data.optInt("participants_count", participantsArrLen),
+                ).coerceAtLeast(0)
+                val active = data.optBoolean("active", participantCount > 0)
+                val resolvedCount = if (active) participantCount else 0
+                _state.update { cur ->
+                    cur.copy(
+                        chats = cur.chats.map { c ->
+                            if (c.id == cid) c.copy(activeGroupCallParticipants = resolvedCount) else c
+                        },
+                    )
+                }
+            }
+            "AdminLogEntryAdded" -> {
+                val cid = chatIdStr ?: return
+                val entryObj = data.optJSONObject("entry") ?: data
+                val entry = ChatAdminLogEntry(
+                    id = entryObj.optNullableString("id") ?: "alog-${System.currentTimeMillis()}",
+                    chatId = cid,
+                    actorName = entryObj.optNullableString("actor_name") ?: entryObj.optNullableString("actorName") ?: "Admin",
+                    action = entryObj.optNullableString("action") ?: "update",
+                    detail = entryObj.optNullableString("detail") ?: entryObj.optNullableString("summary") ?: "",
+                    createdAtMs = entryObj.optLong("created_at_ms", System.currentTimeMillis()),
+                )
+                _state.update { cur ->
+                    val existing = cur.adminLogByChat[cid].orEmpty().filterNot { it.id == entry.id }
+                    cur.copy(adminLogByChat = cur.adminLogByChat + (cid to (listOf(entry) + existing).take(100)))
+                }
+            }
+            "JoinRequestUpdated" -> {
+                val cid = chatIdStr ?: return
+                val reqObj = data.optJSONObject("request") ?: data
+                val uid = reqObj.optLong("user_id", 0L).takeIf { it > 0L }?.toString()
+                    ?: reqObj.optNullableString("user_id")
+                    ?: ""
+                val reqStatus = reqObj.optNonNullString("status", "pending").lowercase()
+                _state.update { cur ->
+                    val currentReqs = cur.joinRequestsByChat[cid].orEmpty()
+                    val nextReqs = if (uid.isNotBlank()) {
+                        if (reqStatus in setOf("approved", "declined", "rejected")) {
+                            currentReqs.filterNot { it.userId == uid }
+                        } else {
+                            val item = ChatJoinRequestItem(
+                                userId = uid,
+                                chatId = cid,
+                                displayName = reqObj.optNullableString("display_name") ?: reqObj.optNullableString("username") ?: "User #$uid",
+                                username = reqObj.optNullableString("username").orEmpty(),
+                                bio = reqObj.optNullableString("bio").orEmpty(),
+                                status = reqStatus,
+                                requestedAtMs = reqObj.optLong("requested_at_ms", System.currentTimeMillis()),
+                            )
+                            listOf(item) + currentReqs.filterNot { it.userId == uid }
+                        }
+                    } else currentReqs
+                    val pendingCount = data.optInt("pending_count", nextReqs.count { it.status == "pending" }).coerceAtLeast(0)
+                    cur.copy(
+                        joinRequestsByChat = cur.joinRequestsByChat + (cid to nextReqs),
+                        chats = cur.chats.map { c ->
+                            if (c.id == cid) c.copy(pendingJoinRequestsCount = pendingCount) else c
+                        },
+                    )
+                }
+            }
+            "community_event", "CommunityEvent" -> {
+                val kind = data.optNonNullString("event_kind", data.optNonNullString("kind", "post_updated"))
+                val communityId = data.optNullableString("community_id") ?: data.optNullableString("feed_uri")
+                val postId = data.optNullableString("post_id") ?: data.optNullableString("uri")
+                val ts = data.optLong("timestamp_ms", System.currentTimeMillis())
+                billingCommunityController.onCommunityLiveEvent(kind, communityId, postId, ts)
+            }
+            "UserCreationChanged" -> {
+                billingCommunityController.refreshCreations()
+            }
+            "PublicCatalogChanged" -> {
+                billingCommunityController.loadCatalog(_state.value.contentHubState.activeCategory)
+            }
             "MiniAppControlStatus" -> {
-                val mode = data.optNonNullString("mode", "idle")
                 val statusText = data.optNonNullString("status_text", "")
                 val activeTool = data.optNullableString("active_tool")
+                val rawMode = data.optNullableString("mode")?.trim()?.lowercase()
+                val mode = rawMode ?: if (statusText.isNotBlank() || !activeTool.isNullOrBlank()) "active" else "idle"
                 val appTitle = data.optNonNullString("app_title").ifBlank { _state.value.miniAppPip.appTitle }
                 val botUsername = data.optNonNullString("bot_username").ifBlank { _state.value.miniAppPip.botUsername }
                 val shortName = data.optNonNullString("short_name").ifBlank { _state.value.miniAppPip.shortName }
+                val bannerText = when {
+                    mode == "idle" || mode == "closed" -> null
+                    statusText.isNotBlank() -> "$appTitle · $statusText"
+                    !activeTool.isNullOrBlank() -> "$appTitle · $activeTool"
+                    else -> "$appTitle · $mode"
+                }
                 _state.update { cur ->
                     cur.copy(
                         miniAppPip = cur.miniAppPip.copy(
@@ -8469,7 +8981,55 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                             statusText = statusText,
                             activeTool = activeTool,
                         ),
+                        miniAppControlBanner = bannerText,
                     )
+                }
+            }
+            "MiniAppWebMcpCommand" -> {
+                // R6 / AND-GD-04 / AND-GD-05: Route WS WebMCP command through Host-gated event bus (never leak credentials, never drop silently)
+                val cmdId = data.optNullableString("command_id")
+                    ?: data.optNullableString("request_id")
+                    ?: "wmcp-${System.currentTimeMillis()}"
+                val toolName = data.optNullableString("tool")
+                    ?: data.optNullableString("method")
+                    ?: data.optNullableString("action")
+                    ?: "status"
+                val pluginId = data.optNullableString("plugin_id")
+                    ?: data.optNullableString("short_name")
+                    ?: _state.value.miniAppPip.shortName
+                val summary = "WebMCP · $toolName"
+                _state.update { cur ->
+                    cur.copy(
+                        miniAppPip = cur.miniAppPip.copy(
+                            active = true,
+                            activeTool = toolName,
+                            lastWebMcpCommandId = cmdId,
+                            lastWebMcpCommandSummary = summary,
+                            statusText = summary,
+                        ),
+                        miniAppControlBanner = "${cur.miniAppPip.appTitle} · $summary",
+                    )
+                }
+                // Project strictly safe scalar fields to active local MiniApp document via MahayanaHost feature events
+                mahayanaHost?.publishFeatureEvent(
+                    JSONObject()
+                        .put("type", "miniapp.webmcp.command")
+                        .put("requestId", cmdId)
+                        .put("miniAppId", pluginId)
+                        .put("pluginId", pluginId)
+                        .put("tool", toolName)
+                        .put("status", "dispatched")
+                        .put("message", summary),
+                )
+            }
+            "AgentWorkspaceUpdated" -> {
+                val cid = chatIdStr ?: "global"
+                val key = data.optNullableString("key") ?: data.optNullableString("path") ?: return
+                val value = data.optNonNullString("value", data.optNonNullString("summary", ""))
+                _state.update { cur ->
+                    val prevMap = cur.agentWorkspaceByChat[cid].orEmpty()
+                    val nextMap = if (data.optBoolean("deleted", false)) prevMap - key else prevMap + (key to value)
+                    cur.copy(agentWorkspaceByChat = cur.agentWorkspaceByChat + (cid to nextMap))
                 }
             }
             "AgentFloorChanged" -> {
@@ -8536,8 +9096,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     cur.copy(multiBotFloorByChat = cur.multiBotFloorByChat + (cid to next))
                 }
             }
-            "CallUpdated", "AgentWorkspaceUpdated",
-            "MiniAppWebMcpCommand", "CodingHostCommand" -> Unit
+            "CallUpdated", "CodingHostCommand" -> Unit
         }
     }
 
@@ -8729,7 +9288,14 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
         runCatching { active?.close(1000, "client_disconnect") }
         if (clearIntent) {
-            _state.update { it.copy(serverWsConnected = false) }
+            streamStartMsByChat.clear()
+            _state.update { cur ->
+                cur.copy(
+                    serverWsConnected = false,
+                    streamingRevealOverlayByMessage = emptyMap(),
+                    streamingHudByChat = cur.streamingHudByChat.mapValues { (_, v) -> v.copy(active = false) },
+                )
+            }
         }
     }
 
@@ -8772,10 +9338,21 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             ?: 0L
 
         val pinnedMsgId = c.optLong("pinned_message_id").takeIf { it > 0L }?.toString()
-        val draftText = c.optJSONObject("draft")?.optNonNullString("text").orEmpty()
+        val isSecret = kind == ConversationKind.SECRET || c.optBoolean("is_secret_chat", false)
+        val draftText = if (isSecret) "" else c.optJSONObject("draft")?.optNonNullString("text").orEmpty()
         val peerUsername = c.optNonNullString("peer_username").ifBlank { c.optNonNullString("username") }.ifBlank { null }
         val pts = c.optLong("pts", 0L)
         id.toLongOrNull()?.let { cid -> if (pts > 0L) chatPtsMap[cid] = maxOf(chatPtsMap[cid] ?: 0L, pts) }
+        val secretState = c.optNullableString("secret_chat_state")
+            ?: c.optJSONObject("secret_chat")?.optNullableString("state")
+            ?: if (isSecret) "active" else null
+        val secretFp = c.optNullableString("key_fingerprint")
+            ?: c.optNullableString("secret_chat_fingerprint")
+            ?: c.optJSONObject("secret_chat")?.optNullableString("key_fingerprint")
+        val noForwards = isSecret ||
+            c.optBoolean("no_forwards", false) ||
+            c.optBoolean("has_protected_content", false) ||
+            c.optBoolean("noforwards", false)
 
         return TelegramChatItem(
             id = id,
@@ -8790,9 +9367,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             isPinned = c.optBoolean("is_pinned", false),
             isMuted = c.optBoolean("is_muted", false),
             isArchived = c.optBoolean("is_archived", false),
+            markedUnread = c.optBoolean("marked_unread", false),
             isBot = isBot,
             isForum = c.optBoolean("is_forum", false),
-            isSecretChat = kind == ConversationKind.SECRET,
+            isSecretChat = isSecret,
+            secretFingerprintSeed = secretFp ?: id,
             online = c.optBoolean("online", false),
             memberCount = c.optInt("member_count", 0),
             subscriberCount = if (kind == ConversationKind.CHANNEL) c.optInt("member_count", 0) else 0,
@@ -8816,6 +9395,11 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     c.optLong("peer_user_id").takeIf { it > 0L }?.toString(),
                     peerUsername,
                 ),
+            secretChatState = secretState,
+            secretChatFingerprint = secretFp,
+            noForwards = noForwards,
+            activeGroupCallParticipants = c.optInt("active_group_call_participants", 0).coerceAtLeast(0),
+            pendingJoinRequestsCount = c.optInt("pending_join_requests_count", 0).coerceAtLeast(0),
         )
     }
 
@@ -9037,6 +9621,48 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
 
         val mediaGroupId = m.optMediaGroupId() ?: contentData?.optMediaGroupId() ?: contentObj?.optMediaGroupId()
 
+        // R5: Extract explicit media caption on Document/Audio/Photo/Video; NEVER substitute filename as caption
+        val explicitCaption = m.optNullableString("caption")
+            ?: contentData?.optNullableString("caption")
+            ?: contentObj?.optNullableString("caption")
+            ?: contentData?.optJSONObject("caption")?.optNullableString("text")
+        val resolvedMediaCaption = explicitCaption?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (contentType in setOf("photo", "video", "document", "audio") && rawText.isNotBlank() && rawText != mediaFileName) {
+                rawText
+            } else null
+
+        val todoObj = m.optJSONObject("todo")
+            ?: contentData?.takeIf { contentType == "todo" || it.has("items") }
+        val parsedTodoItems = parseTodoItems(todoObj?.optJSONArray("items") ?: m.optJSONArray("todo_items"))
+        val parsedTodoTitle = todoObj?.optNullableString("title")
+
+        val htmlWidgetObj = m.optJSONObject("html_widget")
+            ?: m.optJSONObject("htmlWidget")
+            ?: contentData?.takeIf { contentType == "html_widget" }
+        val htmlWidgetUrl = htmlWidgetObj?.optNullableString("url")
+            ?: htmlWidgetObj?.optNullableString("widget_url")
+            ?: m.optNullableString("html_widget_url")
+        val htmlWidgetTitle = htmlWidgetObj?.optNullableString("title") ?: m.optNullableString("html_widget_title")
+        val htmlWidgetHeightPx = htmlWidgetObj?.optInt("height_px", htmlWidgetObj.optInt("height", 0))
+            ?.takeIf { it > 0 }
+
+        val webPageObj = m.optJSONObject("web_page")
+            ?: m.optJSONObject("webpage")
+            ?: m.optJSONObject("webpage_preview")
+            ?: m.optJSONObject("web_page_preview")
+            ?: contentData?.optJSONObject("web_page")
+        val parsedWebPage = parseWebPagePreview(webPageObj)
+
+        val mediaSpoiler = m.optBoolean("media_spoiler", false) ||
+            m.optBoolean("has_media_spoiler", false) ||
+            (contentData?.optBoolean("has_spoiler", false) == true)
+        val invertCaption = m.optBoolean("invert_caption", false) ||
+            m.optBoolean("invert_media", false) ||
+            (contentData?.optBoolean("invert_caption", false) == true)
+        val expiresAtMs = m.optLong("expires_at_ms", 0L).takeIf { it > 0L }
+            ?: m.optLong("self_destruct_at_ms", 0L).takeIf { it > 0L }
+        val effectId = m.optLong("effect_id", 0L).takeIf { it > 0L }
+
         return TelegramMessageItem(
             id = idStr,
             conversationId = chatId,
@@ -9078,6 +9704,53 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             toolCallsJson = toolCallsJson,
             reasoning = reasoning,
             mediaGroupId = mediaGroupId,
+            mediaCaption = resolvedMediaCaption,
+            todoItems = parsedTodoItems,
+            todoTitle = parsedTodoTitle,
+            htmlWidgetUrl = htmlWidgetUrl,
+            htmlWidgetTitle = htmlWidgetTitle,
+            htmlWidgetHeightPx = htmlWidgetHeightPx,
+            webPagePreview = parsedWebPage,
+            mediaSpoiler = mediaSpoiler,
+            invertCaption = invertCaption,
+            expiresAtMs = expiresAtMs,
+            effectId = effectId,
+        )
+    }
+
+    internal fun parseTodoItems(arr: JSONArray?): List<TelegramTodoItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNullableString("id")
+                    ?: o.optLong("id", 0L).takeIf { it > 0L }?.toString()
+                    ?: "todo-$i"
+                val text = o.optNonNullString("text", o.optNonNullString("title"))
+                if (text.isBlank()) continue
+                add(
+                    TelegramTodoItem(
+                        id = id,
+                        text = text,
+                        completed = o.optBoolean("completed", o.optBoolean("done", false)),
+                        completedBy = o.optNullableString("completed_by") ?: o.optNullableString("completedBy"),
+                        completedAtMs = o.optLong("completed_at_ms", 0L).takeIf { it > 0L },
+                    ),
+                )
+            }
+        }
+    }
+
+    internal fun parseWebPagePreview(obj: JSONObject?): TelegramWebPagePreview? {
+        if (obj == null) return null
+        val url = obj.optNullableString("url") ?: return null
+        return TelegramWebPagePreview(
+            url = url,
+            displayUrl = obj.optNonNullString("display_url", obj.optNonNullString("displayUrl", url)),
+            siteName = obj.optNonNullString("site_name", obj.optNonNullString("siteName", "")),
+            title = obj.optNonNullString("title", ""),
+            description = obj.optNonNullString("description", ""),
+            imageUrl = obj.optNullableString("image_url") ?: obj.optNullableString("imageUrl") ?: obj.optNullableString("photo_url"),
         )
     }
 
@@ -9105,6 +9778,8 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     private fun extractMessageText(m: JSONObject): String {
         val direct = m.optNonNullString("text", "")
         if (direct.isNotEmpty()) return direct
+        val directCaption = m.optNonNullString("caption", "")
+        if (directCaption.isNotEmpty()) return directCaption
         val contentObj = m.optJSONObject("content")
         if (contentObj != null) {
             val data = contentObj.optJSONObject("data")
@@ -9135,11 +9810,15 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
             "document", "file" -> "document"
             "sticker" -> "sticker"
             "poll" -> "poll"
+            "todo", "checklist" -> "todo"
+            "html_widget", "widget" -> "html_widget"
             "location" -> "location"
             "contact" -> "contact"
             "service" -> "service"
             else -> {
                 if (m.has("poll") && !m.isNull("poll")) "poll"
+                else if (m.has("todo") && !m.isNull("todo")) "todo"
+                else if (m.has("html_widget") && !m.isNull("html_widget")) "html_widget"
                 else if (m.optNonNullString("media_id").isNotBlank() || m.optNonNullString("file_id").isNotBlank()) {
                     val mime = m.optNonNullString("mime_type", "")
                     when {
@@ -9530,25 +10209,39 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun parseMcpGrants(resp: JSONObject): List<RemoteMcpGrantItem> {
+    internal fun parseMcpGrants(resp: JSONObject): List<RemoteMcpGrantItem> {
         val arr = resp.optJSONArray("grants") ?: return emptyList()
         return buildList {
             for (i in 0 until arr.length()) {
                 val g = arr.optJSONObject(i) ?: continue
                 val scopes = buildList {
                     val sArr = g.optJSONArray("scopes")
-                    if (sArr != null) for (j in 0 until sArr.length()) add(sArr.optNonNullString(j))
+                    if (sArr != null) for (j in 0 until sArr.length()) {
+                        sArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
                 }
                 val nodes = buildList {
-                    val nArr = g.optJSONArray("allowed_node_ids")
-                    if (nArr != null) for (j in 0 until nArr.length()) add(nArr.optNonNullString(j))
+                    val nArr = g.optJSONArray("allowed_node_ids") ?: g.optJSONArray("allowedNodeIds")
+                    if (nArr != null) for (j in 0 until nArr.length()) {
+                        nArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+                val connectors = buildList {
+                    val cArr = g.optJSONArray("allowed_connector_ids") ?: g.optJSONArray("allowedConnectorIds")
+                    if (cArr != null) for (j in 0 until cArr.length()) {
+                        cArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
                 }
                 add(
                     RemoteMcpGrantItem(
-                        familyId = g.optNonNullString("family_id"),
-                        clientName = g.optNonNullString("client_name"),
+                        familyId = g.optNonNullString("family_id").ifBlank { g.optNonNullString("familyId") },
+                        clientName = g.optNonNullString("client_name").ifBlank { g.optNonNullString("clientName") },
                         scopes = scopes,
                         allowedNodeIds = nodes,
+                        allowedConnectorIds = connectors,
+                        createdAtMs = g.optLong("created_at_ms", g.optLong("createdAtMs", 0L)).coerceAtLeast(0L),
+                        lastUsedMs = g.optLong("last_used_ms", g.optLong("lastUsedMs", 0L)).coerceAtLeast(0L),
+                        expiresAtMs = g.optLong("expires_at_ms", g.optLong("expiresAtMs", 0L)).coerceAtLeast(0L),
                     ),
                 )
             }
@@ -10153,6 +10846,132 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(inChatBrowser = InChatBrowserState()) }
     }
 
+    fun reportInChatBrowserNavigationFailed(errorMessage: String) {
+        val clean = errorMessage.trim().ifBlank { "NavigationFailed" }
+        _state.update { cur ->
+            cur.copy(
+                inChatBrowser = cur.inChatBrowser.copy(
+                    isLoading = false,
+                    navigationFailed = true,
+                    errorMessage = clean,
+                ),
+                miniAppPip = cur.miniAppPip.copy(
+                    navigationFailed = true,
+                    errorMessage = clean,
+                ),
+            )
+        }
+    }
+
+    fun reloadInChatBrowser() {
+        _state.update { cur ->
+            cur.copy(
+                inChatBrowser = cur.inChatBrowser.copy(
+                    isLoading = true,
+                    navigationFailed = false,
+                    errorMessage = null,
+                    reloadNonce = cur.inChatBrowser.reloadNonce + 1,
+                ),
+                miniAppPip = cur.miniAppPip.copy(
+                    navigationFailed = false,
+                    errorMessage = null,
+                    reloadNonce = cur.miniAppPip.reloadNonce + 1,
+                ),
+            )
+        }
+    }
+
+    fun launchRemoteMiniApp(
+        botUsername: String,
+        shortName: String,
+        chatId: String? = null,
+        startParam: String? = null,
+    ) {
+        val cleanBot = botUsername.trim().trimStart('@').ifBlank { return }
+        val cleanShort = shortName.trim().ifBlank { return }
+        if (!_state.value.isAuthenticated) {
+            postBanner("启动远端小程序需连接已登录服务器会话")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        // R6: Defer WebView navigation (`launchReady = false`) until `/launch` returns signed tgWebAppData
+        _state.update { cur ->
+            cur.copy(
+                inChatBrowser = InChatBrowserState(
+                    visible = true,
+                    url = "",
+                    title = cleanShort,
+                    isLoading = true,
+                    navigationFailed = false,
+                    errorMessage = null,
+                    launchReady = false,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val session = hostRequestResult("telegram.server.session").getOrNull()
+                    val ep = session?.optNonNullString("endpoint")?.trim()?.trimEnd('/')
+                        ?.takeIf { it.isNotBlank() }
+                        ?: _state.value.serverEndpoint.trim().trimEnd('/')
+                    val token = session?.optNonNullString("token")?.trim().orEmpty()
+                    val host = mahayanaHost ?: error("MahayanaHost unavailable")
+                    MiniAppPlatformBridge(host).launchTelegramMiniApp(
+                        serverEndpoint = ep,
+                        bearerToken = token,
+                        botUsername = cleanBot,
+                        shortName = cleanShort,
+                        chatId = chatId?.toLongOrNull(),
+                        startParam = startParam,
+                    )
+                }
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { launch ->
+                val finalUrl = buildDeferredMiniAppLaunchUrl(launch.launchUrl, launch.signedInitData)
+                if (!isSafeInChatBrowserUrl(finalUrl)) {
+                    reportInChatBrowserNavigationFailed("Invalid Mini App launch URL")
+                    return@onSuccess
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        inChatBrowser = cur.inChatBrowser.copy(
+                            visible = true,
+                            url = finalUrl,
+                            title = cleanShort,
+                            isLoading = true,
+                            navigationFailed = false,
+                            errorMessage = null,
+                            initDataSigned = launch.signedInitData,
+                            launchReady = true,
+                        ),
+                        miniAppPip = cur.miniAppPip.copy(
+                            active = true,
+                            botUsername = cleanBot,
+                            shortName = cleanShort,
+                            appTitle = cleanShort,
+                            launchUrl = finalUrl,
+                            signedInitData = launch.signedInitData,
+                            navigationFailed = false,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                reportInChatBrowserNavigationFailed(err.message ?: "Mini App /launch failed")
+            }
+        }
+    }
+
+    fun dismissCallbackAlert() {
+        _state.update { it.copy(activeCallbackAlert = null) }
+    }
+
+    fun dismissMiniAppControlBanner() {
+        _state.update { it.copy(miniAppControlBanner = null) }
+    }
+
     // ------------------------------------------------------------------------
     // Live Server Marketplace (GET/POST/DELETE /api/v1/marketplace/*)
     // ------------------------------------------------------------------------
@@ -10643,12 +11462,29 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun createRoutineCron(name: String, schedule: String, prompt: String, botId: Long? = null) {
+    fun createRoutineCron(
+        name: String,
+        schedule: String,
+        prompt: String,
+        botId: Long? = null,
+        timezone: String = "UTC",
+        executionMode: String = "agent",
+        scriptProgram: String? = null,
+        inlineScript: String? = null,
+        interpreter: String? = null,
+        workflowJson: String? = null,
+    ) {
         val cleanName = name.trim()
         val cleanPrompt = prompt.trim()
         val cleanSched = schedule.trim().ifBlank { "0 9 * * *" }
-        if (cleanName.isEmpty() || cleanPrompt.isEmpty()) {
-            postBanner("请填写定时任务名称与执行提示词")
+        val cleanMode = executionMode.trim().lowercase(Locale.ROOT).ifBlank { "agent" }
+        val cleanTz = timezone.trim().ifBlank { "UTC" }
+        val hasPayload = cleanPrompt.isNotEmpty() ||
+            !scriptProgram.isNullOrBlank() ||
+            !inlineScript.isNullOrBlank() ||
+            !workflowJson.isNullOrBlank()
+        if (cleanName.isEmpty() || !hasPayload) {
+            postBanner("请填写定时任务名称与执行内容")
             return
         }
         val scheduleCheck = validateRoutineCronInterval(cleanSched)
@@ -10672,8 +11508,24 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     .put("name", cleanName)
                     .put("schedule", cleanSched)
                     .put("prompt", cleanPrompt)
+                    .put("timezone", cleanTz)
+                    .put("execution_mode", cleanMode)
+                    .put("executionMode", cleanMode)
                     .put("enabled", true)
                 if (botId != null && botId > 0L) payload.put("botId", botId)
+                scriptProgram?.takeIf { it.isNotBlank() }?.let {
+                    payload.put("script_program", it)
+                    payload.put("scriptProgram", it)
+                }
+                inlineScript?.takeIf { it.isNotBlank() }?.let {
+                    payload.put("inline_script", it)
+                    payload.put("inlineScript", it)
+                }
+                interpreter?.takeIf { it.isNotBlank() }?.let { payload.put("interpreter", it) }
+                workflowJson?.takeIf { it.isNotBlank() }?.let {
+                    payload.put("workflow_json", it)
+                    payload.put("workflowJson", it)
+                }
                 hostRequestResult("telegram.server.hermesCronCreate", payload)
             }
             if (!generationFence.isCurrent(capturedGen)) return@launch
@@ -10687,6 +11539,12 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                     enabled = obj.optBoolean("enabled", true),
                     lastRunStatus = obj.optNonNullString("last_run_status"),
                     botId = botId,
+                    timezone = obj.optNonNullString("timezone", cleanTz).ifBlank { cleanTz },
+                    executionMode = obj.optNonNullString("execution_mode", cleanMode).ifBlank { cleanMode },
+                    scriptProgram = obj.optNullableString("script_program") ?: scriptProgram,
+                    inlineScript = obj.optNullableString("inline_script") ?: inlineScript,
+                    interpreter = obj.optNullableString("interpreter") ?: interpreter,
+                    workflowJson = obj.optNullableString("workflow_json") ?: workflowJson,
                 )
                 _state.update { cur ->
                     cur.copy(
@@ -11033,13 +11891,15 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun enqueueBotMessage(chatId: String, text: String) {
+    fun enqueueBotMessage(chatId: String, text: String, badgeKind: String? = null) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         val item = QueuedMessageItem(
             id = "q-${UUID.randomUUID().toString().take(8)}",
             chatId = chatId,
             text = clean,
+            badgeKind = QueuedMessageFormatter.detectBadgeKind(clean, badgeKind),
+            sanitizedSingleLine = QueuedMessageFormatter.sanitizeSingleLine(clean),
         )
         _state.update { cur ->
             val next = cur.queuedMessagesByChat[chatId].orEmpty() + item
@@ -11057,6 +11917,17 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     fun steerQueuedMessage(chatId: String, queuedId: String) {
         agentResilienceController.steerQueuedMessage(chatId, queuedId)
     }
+
+    fun moveQueuedMessageUp(chatId: String, itemId: String) {
+        agentResilienceController.moveQueuedMessageUp(chatId, itemId)
+    }
+
+    fun clearQueuedMessages(chatId: String) {
+        agentResilienceController.clearQueuedMessages(chatId)
+    }
+
+    fun runQueuedMessageNow(chatId: String, itemId: String): Boolean =
+        agentResilienceController.runQueuedMessageNow(chatId, itemId)
 
     fun moveQueuedMessage(chatId: String, queuedId: String, moveUp: Boolean) {
         _state.update { cur ->
@@ -11076,7 +11947,13 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         if (clean.isEmpty()) return
         _state.update { cur ->
             val updated = cur.queuedMessagesByChat[chatId].orEmpty().map {
-                if (it.id == queuedId) it.copy(text = clean) else it
+                if (it.id == queuedId) {
+                    it.copy(
+                        text = clean,
+                        badgeKind = QueuedMessageFormatter.detectBadgeKind(clean, it.badgeKind),
+                        sanitizedSingleLine = QueuedMessageFormatter.sanitizeSingleLine(clean),
+                    )
+                } else it
             }
             cur.copy(queuedMessagesByChat = cur.queuedMessagesByChat + (chatId to updated))
         }
@@ -11488,7 +12365,7 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
         }
         // 2. Live server bot preferred models
         cur.fabushiBots.forEach { bot ->
-            val mid = bot.preferredModel?.trim().orEmpty()
+            val mid = bot.preferredModel.trim()
             if (mid.isNotEmpty() && seen.add("bot:$mid")) {
                 result += LiveModelOption(
                     modelId = mid,
@@ -11856,6 +12733,1557 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
     }
 
     // ------------------------------------------------------------------------
+    // Desktop v2.7.1 Flagship Parity Facades (R7, R9, R11, R12, R13, R14)
+    // ------------------------------------------------------------------------
+
+    fun refreshChatsFromServer() {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        val capturedChatsEpoch = chatsEpoch.get()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.listChats") }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val parsed = parseServerChats(resp)
+                _state.update { cur ->
+                    if (chatsEpoch.get() != capturedChatsEpoch) cur
+                    else cur.copy(chats = sortTelegramChats(mergeServerChats(cur.chats, parsed)))
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+            }
+        }
+    }
+
+    // R12 Billing Portal & Go Usage facades
+    fun openBillingPortal() = billingCommunityController.openBillingPortal()
+    fun refreshGoUsage() = billingCommunityController.refreshGoUsage()
+
+    // R13 Community Trending, Algo-Prefs & Tabs facades
+    fun refreshCommunityTrendingAndAlgoPrefs() = billingCommunityController.refreshCommunityTrendingAndAlgoPrefs()
+    fun updateCommunityAlgoPrefs(prefs: CommunityAlgoPrefsUi) = billingCommunityController.updateCommunityAlgoPrefs(prefs)
+    fun selectCommunityTab(tab: String) = billingCommunityController.selectCommunityTab(tab)
+
+    // R11 Scheduled Message edit/delete facades
+    fun updateScheduledMessage(chatId: String, msgId: String, text: String?, scheduleAtMs: Long?) =
+        billingCommunityController.updateScheduledMessage(chatId, msgId, text, scheduleAtMs)
+    fun deleteScheduledMessage(chatId: String, msgId: String) =
+        billingCommunityController.deleteScheduledMessage(chatId, msgId)
+
+    // ========================================================================
+    // R9: Unified Internal Workflows & Cron Execution History
+    // ========================================================================
+
+    fun refreshWorkflows(botId: Long? = null, enabledOnly: Boolean = false) {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(workflowsState = cur.workflowsState.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val params = JSONObject()
+            botId?.takeIf { it > 0L }?.let { params.put("botId", it.toString()) }
+            if (enabledOnly) params.put("enabledOnly", true)
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.list", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val items = parseWorkflowList(resp)
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            loading = false,
+                            error = null,
+                            workflows = items,
+                            lastSyncedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) {
+                    handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                } else {
+                    _state.update { cur ->
+                        cur.copy(workflowsState = cur.workflowsState.copy(loading = false, error = err.message))
+                    }
+                }
+            }
+        }
+    }
+
+    fun createOrUpdateWorkflow(
+        id: String? = null,
+        name: String,
+        description: String = "",
+        schedule: String? = null,
+        timezone: String = "UTC",
+        executionMode: String = "workflow",
+        definitionJson: String = "{}",
+        botId: Long? = null,
+        enabled: Boolean = true,
+    ) {
+        val cleanName = name.trim().ifBlank {
+            postBanner("请填写工作流名称")
+            return
+        }
+        val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("name", cleanName)
+                .put("description", description.trim())
+                .put("timezone", timezone.trim().ifBlank { "UTC" })
+                .put("execution_mode", executionMode.trim().ifBlank { "workflow" })
+                .put("enabled", enabled)
+            schedule?.trim()?.takeIf { it.isNotEmpty() }?.let { payload.put("schedule", it) }
+            botId?.takeIf { it > 0L }?.let { payload.put("bot_id", it) }
+            runCatching { JSONObject(definitionJson.ifBlank { "{}" }) }.getOrNull()?.let { def ->
+                payload.put("definition", def)
+                if (def.has("steps")) payload.put("steps", def.opt("steps"))
+            }
+            val method = if (cleanId != null) {
+                payload.put("workflowId", cleanId)
+                "workflows.update"
+            } else {
+                "workflows.create"
+            }
+            val res = withContext(Dispatchers.IO) { hostRequestResult(method, payload) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val obj = resp.optJSONObject("workflow") ?: resp
+                val parsed = parseWorkflowObj(obj, fallbackName = cleanName)
+                _state.update { cur ->
+                    val nextList = if (parsed != null) {
+                        listOf(parsed) + cur.workflowsState.workflows.filterNot { it.id == parsed.id }
+                    } else cur.workflowsState.workflows
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            workflows = nextList,
+                            selectedWorkflowId = parsed?.id ?: cur.workflowsState.selectedWorkflowId,
+                            error = null,
+                        ),
+                        toastBanner = if (cleanId != null) "已更新工作流：$cleanName" else "已创建工作流：$cleanName",
+                    )
+                }
+            }.onFailure { err ->
+                if (isUnauthorizedError(err)) handleUnauthorizedSession(err.message ?: "HTTP 401", capturedGen)
+                else postBanner("保存工作流失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun validateWorkflow(definitionJson: String) {
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val body = runCatching { JSONObject(definitionJson.ifBlank { "{}" }) }.getOrElse { JSONObject() }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.validate", JSONObject().put("workflow", body)) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val valid = resp.optBoolean("valid", resp.optBoolean("ok", true))
+                val msg = resp.optNullableString("message") ?: if (valid) "工作流定义校验通过" else "工作流定义校验失败"
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            lastValidationValid = valid,
+                            lastValidationMessage = msg,
+                        ),
+                        toastBanner = msg,
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            lastValidationValid = false,
+                            lastValidationMessage = err.message ?: "校验失败",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteWorkflow(id: String) {
+        val cleanId = id.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.delete", JSONObject().put("workflowId", cleanId)) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            workflows = cur.workflowsState.workflows.filterNot { it.id == cleanId },
+                            runsByWorkflowId = cur.workflowsState.runsByWorkflowId - cleanId,
+                            selectedWorkflowId = cur.workflowsState.selectedWorkflowId?.takeUnless { it == cleanId },
+                        ),
+                        toastBanner = "已删除工作流",
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("删除工作流失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun runWorkflow(id: String, dryRun: Boolean = false) {
+        val cleanId = id.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("workflowId", cleanId).put("dryRun", dryRun)
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.run", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val run = parseWorkflowRunObj(resp.optJSONObject("run") ?: resp, cleanId)
+                _state.update { cur ->
+                    val existing = cur.workflowsState.runsByWorkflowId[cleanId].orEmpty()
+                    val nextRuns = if (run != null) listOf(run) + existing.filterNot { it.runId == run.runId } else existing
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            runsByWorkflowId = cur.workflowsState.runsByWorkflowId + (cleanId to nextRuns),
+                            selectedRunDetail = run ?: cur.workflowsState.selectedRunDetail,
+                        ),
+                        toastBanner = if (dryRun) "已发起工作流演练 (Dry-Run)" else "已触发工作流执行",
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("触发工作流失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun pauseOrResumeWorkflow(id: String, pause: Boolean) {
+        val cleanId = id.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val method = if (pause) "workflows.pause" else "workflows.resume"
+            val res = withContext(Dispatchers.IO) { hostRequestResult(method, JSONObject().put("workflowId", cleanId)) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            workflows = cur.workflowsState.workflows.map { w ->
+                                if (w.id == cleanId) w.copy(paused = pause, status = if (pause) "paused" else "active") else w
+                            },
+                        ),
+                        toastBanner = if (pause) "已暂停工作流" else "已恢复工作流",
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("更新工作流状态失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun loadWorkflowRuns(id: String, limit: Int = 20) {
+        val cleanId = id.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("workflows.listRuns", JSONObject().put("workflowId", cleanId).put("limit", limit))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("runs") ?: JSONArray()
+                val runs = buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { parseWorkflowRunObj(it, cleanId) }?.let(::add)
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            selectedWorkflowId = cleanId,
+                            runsByWorkflowId = cur.workflowsState.runsByWorkflowId + (cleanId to runs),
+                            selectedRunDetail = runs.firstOrNull() ?: cur.workflowsState.selectedRunDetail,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun resumeWorkflowRunCheckpoint(runId: String, approved: Boolean, note: String = "") {
+        val cleanRunId = runId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject()
+                .put("runId", cleanRunId)
+                .put("approved", approved)
+                .put("decision", if (approved) "approve" else "reject")
+            if (note.isNotBlank()) params.put("note", note.trim())
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.resumeRun", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val wfId = resp.optNullableString("workflow_id") ?: resp.optNullableString("workflowId") ?: ""
+                val updatedRun = parseWorkflowRunObj(resp.optJSONObject("run") ?: resp, wfId)
+                _state.update { cur ->
+                    val nextMap = cur.workflowsState.runsByWorkflowId.mapValues { (_, list) ->
+                        list.map { r ->
+                            if (r.runId == cleanRunId) {
+                                updatedRun ?: r.copy(status = if (approved) "completed" else "rejected")
+                            } else r
+                        }
+                    }
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            runsByWorkflowId = nextMap,
+                            selectedRunDetail = if (cur.workflowsState.selectedRunDetail?.runId == cleanRunId) {
+                                updatedRun ?: cur.workflowsState.selectedRunDetail.copy(status = if (approved) "completed" else "rejected")
+                            } else cur.workflowsState.selectedRunDetail,
+                        ),
+                        toastBanner = if (approved) "已批准工作流人工检查点" else "已拒绝工作流人工检查点",
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("恢复检查点失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun previewSchedule(schedule: String, timezone: String = "UTC", count: Int = 5) {
+        val cleanSched = schedule.trim().ifBlank { return }
+        val cleanTz = timezone.trim().ifBlank { "UTC" }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject()
+                .put("schedule", cleanSched)
+                .put("timezone", cleanTz)
+                .put("count", count.coerceIn(1, 20))
+            val res = withContext(Dispatchers.IO) { hostRequestResult("workflows.previewSchedule", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("runs")
+                    ?: resp.optJSONArray("next_runs")
+                    ?: resp.optJSONArray("occurrences")
+                    ?: JSONArray()
+                val runs = buildList {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optNonNullString(i).trim()
+                        if (s.isNotEmpty()) add(s)
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            schedulePreviewExpression = cleanSched,
+                            schedulePreviewTimezone = cleanTz,
+                            schedulePreviewRuns = runs,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("排程预览失败：${err.message ?: "表达式无效"}")
+            }
+        }
+    }
+
+    fun loadCronHistory(jobId: String, limit: Int = 20) {
+        val cleanId = jobId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("jobId", cleanId).put("limit", limit.coerceIn(1, 100))
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.hermesCronHistory", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("history")
+                    ?: resp.optJSONArray("runs")
+                    ?: resp.optJSONArray("executions")
+                    ?: resp.optJSONArray("items")
+                    ?: JSONArray()
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val hid = o.optNullableString("id") ?: o.optNullableString("run_id") ?: "hist-$cleanId-$i"
+                        add(
+                            CronExecutionHistoryItem(
+                                id = hid,
+                                jobId = cleanId,
+                                runId = o.optNullableString("run_id") ?: hid,
+                                status = o.optNonNullString("status", "completed"),
+                                startedAtMs = o.optLong("started_at_ms", o.optLong("created_at_ms", 0L)),
+                                finishedAtMs = o.optLong("finished_at_ms", 0L).takeIf { it > 0L },
+                                output = o.optNonNullString("output", o.optNonNullString("summary", "")),
+                                error = o.optNullableString("error"),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        workflowsState = cur.workflowsState.copy(
+                            cronHistoryByJobId = cur.workflowsState.cronHistoryByJobId + (cleanId to items),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseWorkflowList(resp: JSONObject): List<FabushiWorkflowItem> {
+        val arr = resp.optJSONArray("workflows") ?: resp.optJSONArray("items") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { parseWorkflowObj(it) }?.let(::add)
+            }
+        }
+    }
+
+    private fun parseWorkflowObj(o: JSONObject, fallbackName: String = ""): FabushiWorkflowItem? {
+        val id = o.optNullableString("id") ?: o.optNullableString("workflow_id") ?: return null
+        val stepsArr = o.optJSONArray("steps") ?: o.optJSONObject("definition")?.optJSONArray("steps")
+        val status = o.optNonNullString("status", if (o.optBoolean("paused", false)) "paused" else "active")
+        return FabushiWorkflowItem(
+            id = id,
+            name = o.optNonNullString("name", fallbackName.ifBlank { id }),
+            description = o.optNonNullString("description"),
+            schedule = o.optNullableString("schedule"),
+            timezone = o.optNonNullString("timezone", "UTC").ifBlank { "UTC" },
+            executionMode = o.optNonNullString("execution_mode", o.optNonNullString("executionMode", "workflow")),
+            enabled = o.optBoolean("enabled", true),
+            paused = o.optBoolean("paused", status.equals("paused", ignoreCase = true)),
+            status = status,
+            stepCount = o.optInt("step_count", stepsArr?.length() ?: 0).coerceAtLeast(0),
+            botId = o.optLong("bot_id", 0L).takeIf { it > 0L },
+            definitionJson = (o.optJSONObject("definition") ?: o).toString(),
+            lastRunStatus = o.optNonNullString("last_run_status"),
+            updatedAtMs = o.optLong("updated_at_ms", 0L),
+        )
+    }
+
+    private fun parseWorkflowRunObj(o: JSONObject, fallbackWfId: String): FabushiWorkflowRunItem? {
+        val runId = o.optNullableString("run_id") ?: o.optNullableString("runId") ?: o.optNullableString("id") ?: return null
+        val wfId = o.optNullableString("workflow_id") ?: o.optNullableString("workflowId") ?: fallbackWfId
+        val stepsArr = o.optJSONArray("steps") ?: JSONArray()
+        val steps = buildList {
+            for (i in 0 until stepsArr.length()) {
+                val s = stepsArr.optJSONObject(i) ?: continue
+                add(
+                    FabushiWorkflowStepTrace(
+                        stepId = s.optNonNullString("step_id", s.optNonNullString("id", "step-$i")),
+                        name = s.optNonNullString("name", s.optNonNullString("id", "Step ${i + 1}")),
+                        kind = s.optNonNullString("kind", "step"),
+                        status = s.optNonNullString("status", "pending"),
+                        output = s.optNonNullString("output"),
+                        error = s.optNullableString("error"),
+                        durationMs = s.optLong("duration_ms", 0L).takeIf { it > 0L },
+                    ),
+                )
+            }
+        }
+        return FabushiWorkflowRunItem(
+            runId = runId,
+            workflowId = wfId,
+            status = o.optNonNullString("status", "running"),
+            dryRun = o.optBoolean("dry_run", o.optBoolean("dryRun", false)),
+            checkpointPrompt = o.optNullableString("checkpoint_prompt") ?: o.optNullableString("checkpointPrompt"),
+            startedAtMs = o.optLong("started_at_ms", 0L),
+            finishedAtMs = o.optLong("finished_at_ms", 0L).takeIf { it > 0L },
+            output = o.optNonNullString("output"),
+            error = o.optNullableString("error"),
+            steps = steps,
+        )
+    }
+
+    // ========================================================================
+    // R7: Installable Offline `.fapp` MiniApp Catalog & Host
+    // ========================================================================
+
+    fun refreshFappCatalog(query: String? = null, category: String? = null) {
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(fappCatalogState = cur.fappCatalogState.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val qParams = JSONObject()
+            query?.trim()?.takeIf { it.isNotEmpty() }?.let { qParams.put("q", it) }
+            category?.trim()?.takeIf { it.isNotEmpty() && !it.equals("all", ignoreCase = true) }?.let { qParams.put("category", it) }
+            val (catRes, instRes) = withContext(Dispatchers.IO) {
+                val c = hostRequestResult("fapp.catalogList", qParams)
+                val i = if (_state.value.isAuthenticated) hostRequestResult("fapp.listInstalled") else Result.success(JSONObject())
+                c to i
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val installedList = instRes.getOrNull()?.let(::parseFappInstalledList) ?: _state.value.fappCatalogState.installedApps
+            val installedMap = installedList.associateBy { it.appId }
+            catRes.onSuccess { resp ->
+                val catalog = parseFappCatalogList(resp, installedMap)
+                _state.update { cur ->
+                    cur.copy(
+                        fappCatalogState = cur.fappCatalogState.copy(
+                            loading = false,
+                            error = null,
+                            catalogApps = catalog,
+                            installedApps = installedList,
+                            lastSyncedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { cur ->
+                    cur.copy(
+                        fappCatalogState = cur.fappCatalogState.copy(
+                            loading = false,
+                            error = err.message ?: "加载 .fapp 目录失败",
+                            installedApps = installedList,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun installFappPackage(appId: String, version: String) {
+        val cleanId = appId.trim()
+        val cleanVer = version.trim()
+        if (!FabushiFappHost.isValidAppId(cleanId) || !FabushiFappHost.isValidVersion(cleanVer)) {
+            postBanner("无效的 .fapp 应用 ID 或版本号")
+            return
+        }
+        val catalogEntry = _state.value.fappCatalogState.catalogApps.firstOrNull { it.appId == cleanId }
+            ?: FappCatalogEntry(appId = cleanId, name = cleanId, version = cleanVer)
+        val existingInstalled = _state.value.fappCatalogState.installedApps.firstOrNull { it.appId == cleanId }
+        val diff = FabushiFappPermissionDiffGate.computeDiff(
+            appId = cleanId,
+            appName = catalogEntry.name,
+            targetVersion = cleanVer,
+            previousPermissions = existingInstalled?.grantedPermissions.orEmpty(),
+            requestedPermissions = catalogEntry.permissions,
+        )
+        if (FabushiFappPermissionDiffGate.requiresUserApproval(diff, isFreshInstall = existingInstalled == null)) {
+            pendingFappInstallByAppId[cleanId] = catalogEntry to cleanVer
+            _state.update { cur ->
+                cur.copy(fappCatalogState = cur.fappCatalogState.copy(pendingPermissionDiff = diff))
+            }
+            return
+        }
+        executeFappInstall(catalogEntry, cleanVer, catalogEntry.permissions)
+    }
+
+    fun confirmFappPermissionDiff(appId: String, approved: Boolean) {
+        val pending = _state.value.fappCatalogState.pendingPermissionDiff
+        val staged = pendingFappInstallByAppId.remove(appId)
+        _state.update { cur ->
+            cur.copy(fappCatalogState = cur.fappCatalogState.copy(pendingPermissionDiff = null))
+        }
+        if (!approved) {
+            postBanner("已取消 .fapp 权限授权")
+            return
+        }
+        val entry = staged?.first ?: _state.value.fappCatalogState.catalogApps.firstOrNull { it.appId == appId } ?: return
+        val version = staged?.second ?: pending?.targetVersion ?: entry.version
+        val granted = pending?.requestedPermissions ?: entry.permissions
+        executeFappInstall(entry, version, granted)
+    }
+
+    private fun executeFappInstall(entry: FappCatalogEntry, version: String, grantedPermissions: List<String>) {
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(fappCatalogState = cur.fappCatalogState.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val dlParams = JSONObject()
+                .put("appId", entry.appId)
+                .put("version", version)
+            entry.sha256?.takeIf { it.isNotBlank() }?.let { dlParams.put("expectedSha256", it) }
+            val dlRes = withContext(Dispatchers.IO) { hostRequestResult("fapp.downloadPackage", dlParams) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val dl = dlRes.getOrNull()
+            if (dl == null) {
+                val msg = dlRes.exceptionOrNull()?.message ?: "下载 .fapp 失败"
+                _state.update { cur -> cur.copy(fappCatalogState = cur.fappCatalogState.copy(loading = false, error = msg)) }
+                postBanner("安装 .fapp 失败：$msg")
+                return@launch
+            }
+            val localPath = dl.optNullableString("localPath")
+            val sha256 = dl.optNullableString("sha256")
+            if (!localPath.isNullOrBlank()) {
+                val inspect = withContext(Dispatchers.IO) {
+                    FabushiFappHost.inspectFappArchive(localPath, expectedSha256 = sha256)
+                }
+                if (inspect.isFailure) {
+                    val msg = inspect.exceptionOrNull()?.message ?: "校验 .fapp 包失败"
+                    _state.update { cur -> cur.copy(fappCatalogState = cur.fappCatalogState.copy(loading = false, error = msg)) }
+                    postBanner("安全校验未通过：$msg")
+                    return@launch
+                }
+            }
+            if (_state.value.isAuthenticated) {
+                withContext(Dispatchers.IO) {
+                    hostRequestResult(
+                        "fapp.upsertInstalled",
+                        JSONObject()
+                            .put("app_id", entry.appId)
+                            .put("name", entry.name)
+                            .put("version", version)
+                            .put("granted_permissions", JSONArray(grantedPermissions)),
+                    )
+                }
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val record = FappInstalledRecord(
+                appId = entry.appId,
+                name = entry.name,
+                version = version,
+                grantedPermissions = grantedPermissions,
+                localPath = localPath,
+                sha256 = sha256,
+                installedAtMs = System.currentTimeMillis(),
+            )
+            _state.update { cur ->
+                cur.copy(
+                    fappCatalogState = cur.fappCatalogState.copy(
+                        loading = false,
+                        error = null,
+                        installedApps = listOf(record) + cur.fappCatalogState.installedApps.filterNot { it.appId == entry.appId },
+                        catalogApps = cur.fappCatalogState.catalogApps.map {
+                            if (it.appId == entry.appId) it.copy(installedVersion = version) else it
+                        },
+                    ),
+                    toastBanner = "已安装离线小程序：${entry.name} v$version",
+                )
+            }
+        }
+    }
+
+    fun uninstallFapp(appId: String) {
+        val cleanId = appId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("fapp.uninstall", JSONObject().put("appId", cleanId)) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        fappCatalogState = cur.fappCatalogState.copy(
+                            installedApps = cur.fappCatalogState.installedApps.filterNot { it.appId == cleanId },
+                            catalogApps = cur.fappCatalogState.catalogApps.map {
+                                if (it.appId == cleanId) it.copy(installedVersion = null) else it
+                            },
+                        ),
+                        toastBanner = "已卸载 .fapp 小程序 ($cleanId)",
+                    )
+                }
+            }.onFailure { err ->
+                postBanner("卸载 .fapp 失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun syncFappState(appId: String) {
+        val cleanId = appId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(fappCatalogState = cur.fappCatalogState.copy(syncingAppId = cleanId)) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val pushRes = hostRequestResult(
+                    "fapp.syncPush",
+                    JSONObject().put("appId", cleanId).put("deltas", JSONArray()),
+                )
+                if (pushRes.isSuccess) pushRes else hostRequestResult("fapp.syncPull", JSONObject().put("appId", cleanId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val cursor = resp.optNullableString("cursor")
+                _state.update { cur ->
+                    cur.copy(
+                        fappCatalogState = cur.fappCatalogState.copy(
+                            syncingAppId = null,
+                            lastSyncStatus = "已同步 ($cleanId)",
+                            installedApps = cur.fappCatalogState.installedApps.map {
+                                if (it.appId == cleanId) it.copy(lastSyncCursor = cursor ?: it.lastSyncCursor) else it
+                            },
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { cur ->
+                    cur.copy(
+                        fappCatalogState = cur.fappCatalogState.copy(
+                            syncingAppId = null,
+                            lastSyncStatus = "同步失败：${err.message}",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseFappCatalogList(
+        resp: JSONObject,
+        installedById: Map<String, FappInstalledRecord>,
+    ): List<FappCatalogEntry> {
+        val arr = resp.optJSONArray("apps") ?: resp.optJSONArray("catalog") ?: resp.optJSONArray("items") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val appId = o.optNullableString("app_id") ?: o.optNullableString("appId") ?: o.optNullableString("id") ?: continue
+                val perms = buildList {
+                    val pArr = o.optJSONArray("permissions")
+                    if (pArr != null) for (j in 0 until pArr.length()) {
+                        pArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+                add(
+                    FappCatalogEntry(
+                        appId = appId,
+                        name = o.optNonNullString("name", o.optNonNullString("display_name", appId)),
+                        version = o.optNonNullString("version", o.optNonNullString("latest_version", "1.0.0")),
+                        description = o.optNonNullString("description"),
+                        category = o.optNonNullString("category", "general"),
+                        publisher = o.optNonNullString("publisher", o.optNonNullString("author", "Fabushi")),
+                        sha256 = o.optNullableString("sha256"),
+                        permissions = perms,
+                        iconUrl = o.optNullableString("icon_url") ?: o.optNullableString("iconUrl"),
+                        verified = o.optBoolean("verified", false),
+                        installedVersion = installedById[appId]?.version,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseFappInstalledList(resp: JSONObject): List<FappInstalledRecord> {
+        val arr = resp.optJSONArray("apps") ?: resp.optJSONArray("installed") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val appId = o.optNullableString("app_id") ?: o.optNullableString("appId") ?: o.optNullableString("id") ?: continue
+                val perms = buildList {
+                    val pArr = o.optJSONArray("granted_permissions") ?: o.optJSONArray("permissions")
+                    if (pArr != null) for (j in 0 until pArr.length()) {
+                        pArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+                add(
+                    FappInstalledRecord(
+                        appId = appId,
+                        name = o.optNonNullString("name", appId),
+                        version = o.optNonNullString("version", "1.0.0"),
+                        grantedPermissions = perms,
+                        localPath = o.optNullableString("local_path") ?: o.optNullableString("localPath"),
+                        sha256 = o.optNullableString("sha256"),
+                        installedAtMs = o.optLong("installed_at_ms", 0L),
+                        lastSyncCursor = o.optNullableString("last_sync_cursor"),
+                    ),
+                )
+            }
+        }
+    }
+
+    // ========================================================================
+    // R11: Self-Hosted IM Parity Actions (Todos, Tags, Shared Media, Moderation, Inline Bots)
+    // ========================================================================
+
+    fun toggleTodoItem(chatId: String, messageId: String, itemId: String) {
+        val secretBlock = agentResilienceController.isSecretChatCleartextBlocked(chatId)
+        if (secretBlock != null) {
+            postBanner("$secretBlock: 加密聊天禁止明文清单操作")
+            return
+        }
+        val numChat = chatId.toLongOrNull() ?: return
+        val numMsg = messageId.toLongOrNull() ?: return
+        updateMessageInChat(chatId, messageId) { msg ->
+            msg.copy(todoItems = msg.todoItems.map { if (it.id == itemId) it.copy(completed = !it.completed) else it })
+        }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.todoToggle",
+                    JSONObject().put("chatId", numChat).put("messageId", numMsg).put("itemId", itemId),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onFailure { err -> postBanner(formatE2eeOrNetworkError("更新待办状态失败", err)) }
+        }
+    }
+
+    fun appendTodoItem(chatId: String, messageId: String, text: String) {
+        val clean = text.trim().ifBlank { return }
+        val secretBlock = agentResilienceController.isSecretChatCleartextBlocked(chatId)
+        if (secretBlock != null) {
+            postBanner("$secretBlock: 加密聊天禁止明文清单操作")
+            return
+        }
+        val numChat = chatId.toLongOrNull() ?: return
+        val numMsg = messageId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.todoAppend",
+                    JSONObject().put("chatId", numChat).put("messageId", numMsg).put("text", clean),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val newId = resp.optNullableString("item_id") ?: "todo-${System.currentTimeMillis()}"
+                updateMessageInChat(chatId, messageId) { msg ->
+                    msg.copy(todoItems = msg.todoItems + TelegramTodoItem(id = newId, text = clean, completed = false))
+                }
+            }.onFailure { err -> postBanner(formatE2eeOrNetworkError("添加待办项失败", err)) }
+        }
+    }
+
+    fun reportContent(targetType: String, targetId: String, reason: String, comment: String = "") {
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject()
+                .put("targetType", targetType.trim().ifBlank { "message" })
+                .put("targetId", targetId.trim())
+                .put("reason", reason.trim().ifBlank { "other" })
+                .put("comment", comment.trim())
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.reportContent", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { postBanner("举报已提交") }
+                .onFailure { err -> postBanner("提交举报失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun loadSavedTags() {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.listSavedTags") }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("tags") ?: JSONArray()
+                val tags = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val tag = o.optNullableString("tag") ?: o.optNullableString("emoji") ?: continue
+                        add(
+                            SavedMessageTagItem(
+                                tag = tag,
+                                title = o.optNonNullString("title", tag),
+                                count = o.optInt("count", 0).coerceAtLeast(0),
+                            ),
+                        )
+                    }
+                }
+                _state.update { it.copy(savedTags = tags) }
+            }
+        }
+    }
+
+    fun setSavedTagFilter(tag: String?) {
+        _state.update { it.copy(activeSavedTagFilter = tag?.trim()?.takeIf { t -> t.isNotEmpty() }) }
+    }
+
+    fun addSavedTag(chatId: String, messageId: String, tag: String, title: String = "") {
+        val cleanTag = tag.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject()
+                .put("tag", cleanTag)
+                .put("title", title.trim().ifBlank { cleanTag })
+            chatId.toLongOrNull()?.let { params.put("chatId", it) }
+            messageId.toLongOrNull()?.let { params.put("messageId", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.addSavedTag", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    val next = (cur.savedTags.filterNot { it.tag == cleanTag }) +
+                        SavedMessageTagItem(tag = cleanTag, title = title.trim().ifBlank { cleanTag }, count = 1)
+                    cur.copy(savedTags = next, toastBanner = "已添加收藏标签：$cleanTag")
+                }
+            }.onFailure { err -> postBanner("添加标签失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun deleteSavedTag(tag: String) {
+        val cleanTag = tag.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.deleteSavedTag", JSONObject().put("tag", cleanTag))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        savedTags = cur.savedTags.filterNot { it.tag == cleanTag },
+                        activeSavedTagFilter = cur.activeSavedTagFilter?.takeUnless { it == cleanTag },
+                        toastBanner = "已删除收藏标签：$cleanTag",
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadSharedMedia(chatId: String, mediaType: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val cleanType = mediaType.trim().lowercase(Locale.ROOT).ifBlank { "photo" }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("chatId", numChat).put("mediaType", cleanType)
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.listSharedMedia", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("items") ?: resp.optJSONArray("messages") ?: JSONArray()
+                val myUid = currentServerUserId
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { parseServerMessageJson(it, chatId, myUid, 0L) }?.let(::add)
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(sharedMediaByChatAndType = cur.sharedMediaByChatAndType + ("$chatId:$cleanType" to items))
+                }
+            }
+        }
+    }
+
+    fun loadPollVoters(pollId: String, optionId: Int? = null) {
+        val cleanPoll = pollId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("pollId", cleanPoll)
+            optionId?.let { params.put("optionId", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.listPollVoters", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("voters") ?: resp.optJSONArray("users") ?: JSONArray()
+                val voters = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optLong("user_id", 0L).takeIf { it > 0L }?.toString()
+                            ?: o.optNullableString("user_id")
+                            ?: o.optNullableString("id")
+                            ?: continue
+                        add(
+                            PollVoterItem(
+                                userId = uid,
+                                displayName = o.optNonNullString("display_name", o.optNonNullString("username", "User #$uid")),
+                                username = o.optNonNullString("username"),
+                                optionId = o.optInt("option_id", optionId ?: 0),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur -> cur.copy(pollVotersByPollId = cur.pollVotersByPollId + (cleanPoll to voters)) }
+            }
+        }
+    }
+
+    fun loadChannelComments(chatId: String, messageId: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val numMsg = messageId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.listChannelComments",
+                    JSONObject().put("chatId", numChat).put("messageId", numMsg),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("comments") ?: resp.optJSONArray("messages") ?: JSONArray()
+                val myUid = currentServerUserId
+                val comments = buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { parseServerMessageJson(it, chatId, myUid, 0L) }?.let(::add)
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(discussionCommentsByMessage = cur.discussionCommentsByMessage + (messageId to comments))
+                }
+            }
+        }
+    }
+
+    fun loadJoinRequests(chatId: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.listJoinRequests", JSONObject().put("chatId", numChat))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("requests") ?: JSONArray()
+                val reqs = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optLong("user_id", 0L).takeIf { it > 0L }?.toString()
+                            ?: o.optNullableString("user_id")
+                            ?: continue
+                        add(
+                            ChatJoinRequestItem(
+                                userId = uid,
+                                chatId = chatId,
+                                displayName = o.optNonNullString("display_name", o.optNonNullString("username", "User #$uid")),
+                                username = o.optNonNullString("username"),
+                                bio = o.optNonNullString("bio"),
+                                status = o.optNonNullString("status", "pending"),
+                                requestedAtMs = o.optLong("requested_at_ms", 0L),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        joinRequestsByChat = cur.joinRequestsByChat + (chatId to reqs),
+                        chats = cur.chats.map { c ->
+                            if (c.id == chatId) c.copy(pendingJoinRequestsCount = reqs.count { it.status == "pending" }) else c
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun decideJoinRequest(chatId: String, userId: String, approve: Boolean) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val numUser = userId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val method = if (approve) "telegram.server.approveJoinRequest" else "telegram.server.declineJoinRequest"
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(method, JSONObject().put("chatId", numChat).put("userId", numUser))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    val remaining = cur.joinRequestsByChat[chatId].orEmpty().filterNot { it.userId == userId }
+                    cur.copy(
+                        joinRequestsByChat = cur.joinRequestsByChat + (chatId to remaining),
+                        chats = cur.chats.map { c ->
+                            if (c.id == chatId) c.copy(pendingJoinRequestsCount = remaining.count { it.status == "pending" }) else c
+                        },
+                        toastBanner = if (approve) "已批准入群申请" else "已拒绝入群申请",
+                    )
+                }
+            }.onFailure { err -> postBanner("处理入群申请失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun updateChatPermissions(chatId: String, permissionsJson: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val perms = runCatching { JSONObject(permissionsJson.ifBlank { "{}" }) }.getOrElse { JSONObject() }
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.updateChatPermissions",
+                    JSONObject().put("chatId", numChat).put("permissions", perms),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { postBanner("已更新群组默认权限") }
+                .onFailure { err -> postBanner("更新权限失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun restrictChatMember(chatId: String, userId: String, bannedRightsJson: String, untilDateMs: Long? = null) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val numUser = userId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val rights = runCatching { JSONObject(bannedRightsJson.ifBlank { "{}" }) }.getOrElse { JSONObject() }
+            val params = JSONObject()
+                .put("chatId", numChat)
+                .put("userId", numUser)
+                .put("bannedRights", rights)
+            untilDateMs?.let { params.put("untilDateMs", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.restrictChatMember", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { postBanner("已更新成员限制权限") }
+                .onFailure { err -> postBanner("限制成员失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun transferChatOwnership(chatId: String, newOwnerId: String, password: String? = null) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val numOwner = newOwnerId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("chatId", numChat).put("newOwnerId", numOwner)
+            password?.takeIf { it.isNotBlank() }?.let { params.put("password", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.transferChatOwnership", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { postBanner("已转让群组/频道所有权") }
+                .onFailure { err -> postBanner("转让所有权失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun loadAdminLog(chatId: String, query: String? = null) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("chatId", numChat)
+            query?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("q", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.listAdminLog", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("entries") ?: resp.optJSONArray("events") ?: JSONArray()
+                val entries = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        add(
+                            ChatAdminLogEntry(
+                                id = o.optNonNullString("id", "al-$i"),
+                                chatId = chatId,
+                                actorName = o.optNonNullString("actor_name", o.optNonNullString("actorName", "Admin")),
+                                action = o.optNonNullString("action", "event"),
+                                detail = o.optNonNullString("detail", o.optNonNullString("summary", "")),
+                                createdAtMs = o.optLong("created_at_ms", 0L),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur -> cur.copy(adminLogByChat = cur.adminLogByChat + (chatId to entries)) }
+            }
+        }
+    }
+
+    fun loadChatBoosts(chatId: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.listBoosts", JSONObject().put("chatId", numChat))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val summary = ChatBoostSummary(
+                    chatId = chatId,
+                    boostCount = resp.optInt("boost_count", resp.optInt("boostCount", 0)).coerceAtLeast(0),
+                    level = resp.optInt("level", 0).coerceAtLeast(0),
+                    nextLevelBoosts = resp.optInt("next_level_boosts", resp.optInt("nextLevelBoosts", 1)).coerceAtLeast(1),
+                    myBoosts = resp.optInt("my_boosts", resp.optInt("myBoosts", 0)).coerceAtLeast(0),
+                )
+                _state.update { cur -> cur.copy(chatBoostsByChat = cur.chatBoostsByChat + (chatId to summary)) }
+            }
+        }
+    }
+
+    fun boostChat(chatId: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.createBoost", JSONObject().put("chatId", numChat))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val prev = _state.value.chatBoostsByChat[chatId] ?: ChatBoostSummary(chatId = chatId)
+                val summary = ChatBoostSummary(
+                    chatId = chatId,
+                    boostCount = resp.optInt("boost_count", prev.boostCount + 1).coerceAtLeast(0),
+                    level = resp.optInt("level", prev.level).coerceAtLeast(0),
+                    nextLevelBoosts = resp.optInt("next_level_boosts", prev.nextLevelBoosts).coerceAtLeast(1),
+                    myBoosts = resp.optInt("my_boosts", prev.myBoosts + 1).coerceAtLeast(0),
+                )
+                _state.update { cur ->
+                    cur.copy(
+                        chatBoostsByChat = cur.chatBoostsByChat + (chatId to summary),
+                        toastBanner = "已助力当前频道/群组 (Boost +1)",
+                    )
+                }
+            }.onFailure { err -> postBanner("助力失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun replyToStory(storyId: String, text: String) {
+        val cleanText = text.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.replyStory",
+                    JSONObject().put("storyId", storyId).put("text", cleanText),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { postBanner("已回复动态") }
+                .onFailure { err -> postBanner("回复动态失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun fetchWebpagePreview(url: String, onResult: (TelegramWebPagePreview?) -> Unit = {}) {
+        val cleanUrl = url.trim()
+        if (!isSafeInChatBrowserUrl(cleanUrl)) {
+            onResult(null)
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("telegram.server.fetchWebpagePreview", JSONObject().put("url", cleanUrl))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val parsed = res.getOrNull()?.let { resp ->
+                parseWebPagePreview(resp.optJSONObject("preview") ?: resp.optJSONObject("webpage") ?: resp)
+            }
+            onResult(parsed)
+        }
+    }
+
+    fun sendBotCallback(chatId: String, messageId: String, callbackData: String) {
+        val numChat = chatId.toLongOrNull() ?: return
+        val numMsg = messageId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "telegram.server.sendChatCallback",
+                    JSONObject()
+                        .put("chatId", numChat)
+                        .put("messageId", numMsg)
+                        .put("callbackData", callbackData),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val text = resp.optNullableString("text") ?: resp.optNullableString("toast")
+                val showAlert = resp.optBoolean("show_alert", false)
+                if (showAlert && !text.isNullOrBlank()) {
+                    _state.update { it.copy(activeCallbackAlert = "提示" to text) }
+                } else if (!text.isNullOrBlank()) {
+                    postBanner(text)
+                }
+            }.onFailure { err -> postBanner("Bot 回调失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun queryBotInline(botUsername: String, query: String, chatId: String) {
+        val cleanBot = botUsername.trim().trimStart('@').ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject()
+                .put("botUsername", cleanBot)
+                .put("query", query)
+            chatId.toLongOrNull()?.let { params.put("chatId", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("telegram.server.queryBotInline", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("results") ?: JSONArray()
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optNullableString("id") ?: "inl-$i"
+                        val title = o.optNonNullString("title", id)
+                        add(
+                            BotInlineResultItem(
+                                id = id,
+                                botUsername = cleanBot,
+                                title = title,
+                                description = o.optNonNullString("description"),
+                                sendText = o.optNonNullString("send_text", o.optNonNullString("sendText", title)),
+                                thumbUrl = o.optNullableString("thumb_url") ?: o.optNullableString("thumbUrl"),
+                                resultType = o.optNonNullString("type", "article"),
+                            ),
+                        )
+                    }
+                }
+                _state.update { it.copy(activeInlineBotResults = items) }
+            }
+        }
+    }
+
+    fun clearInlineBotResults() {
+        _state.update { it.copy(activeInlineBotResults = emptyList()) }
+    }
+
+    // ========================================================================
+    // R12 & R14: OpenCode Integrations, Credentials, Sessions & Chrome Extension PKCE Sign-In
+    // ========================================================================
+
+    fun refreshIntegrations() {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(integrationsState = cur.integrationsState.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val (intRes, credRes) = withContext(Dispatchers.IO) {
+                Pair(
+                    hostRequestResult("integrations.list"),
+                    hostRequestResult("integrations.listCredentials"),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val integrations = intRes.getOrNull()?.let(::parseIntegrationsList) ?: _state.value.integrationsState.integrations
+            val credentials = credRes.getOrNull()?.let(::parseCredentialsList) ?: _state.value.integrationsState.credentials
+            val err = intRes.exceptionOrNull()?.message ?: credRes.exceptionOrNull()?.message
+            _state.update { cur ->
+                cur.copy(
+                    integrationsState = cur.integrationsState.copy(
+                        loading = false,
+                        error = err,
+                        integrations = integrations,
+                        credentials = credentials,
+                        lastSyncedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun connectIntegrationApiKey(integrationId: String, apiKey: String, baseUrl: String? = null) {
+        val cleanId = integrationId.trim().ifBlank { return }
+        val cleanKey = apiKey.trim().ifBlank {
+            postBanner("请输入有效 API Key")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("integrationId", cleanId).put("apiKey", cleanKey)
+            baseUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("baseUrl", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("integrations.connectKey", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                postBanner("已连接集成：$cleanId")
+                refreshIntegrations()
+            }.onFailure { err -> postBanner("连接集成失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun activateCredential(credentialId: String) {
+        val cleanId = credentialId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("integrations.activateCredential", JSONObject().put("credentialId", cleanId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                postBanner("已切换激活凭据")
+                refreshIntegrations()
+            }.onFailure { err -> postBanner("激活凭据失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun deleteCredential(credentialId: String) {
+        val cleanId = credentialId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult("integrations.deleteCredential", JSONObject().put("credentialId", cleanId))
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        integrationsState = cur.integrationsState.copy(
+                            credentials = cur.integrationsState.credentials.filterNot { it.id == cleanId },
+                        ),
+                        toastBanner = "已删除凭据",
+                    )
+                }
+            }.onFailure { err -> postBanner("删除凭据失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun forkAgentSession(sessionId: String) = invokeAgentSessionControl("sessions.fork", sessionId, "已分叉智能体会话")
+    fun diffAgentSession(sessionId: String) = invokeAgentSessionControl("sessions.diff", sessionId, "已获取会话变更差异")
+    fun revertAgentSession(sessionId: String) = invokeAgentSessionControl("sessions.revert", sessionId, "已回滚会话变更")
+    fun unrevertAgentSession(sessionId: String) = invokeAgentSessionControl("sessions.unrevert", sessionId, "已撤销回滚")
+    fun shareAgentSession(sessionId: String) = invokeAgentSessionControl("sessions.share", sessionId, "已生成会话分享链接")
+
+    fun setAgentSessionMode(sessionId: String, mode: String) = invokeAgentSessionControl(
+        method = "sessions.setMode",
+        sessionId = sessionId,
+        successMsg = "已切换会话模式：$mode",
+        extra = JSONObject().put("mode", mode.trim()),
+    )
+
+    fun setAgentSessionGoal(sessionId: String, goal: String) = invokeAgentSessionControl(
+        method = "sessions.goal",
+        sessionId = sessionId,
+        successMsg = "已更新会话目标",
+        extra = JSONObject().put("goal", goal.trim()),
+    )
+
+    private fun invokeAgentSessionControl(
+        method: String,
+        sessionId: String,
+        successMsg: String,
+        extra: JSONObject = JSONObject(),
+    ) {
+        val cleanId = sessionId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject(extra.toString()).put("sessionId", cleanId)
+            val res = withContext(Dispatchers.IO) { hostRequestResult(method, params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val shareUrl = resp.optNullableString("url") ?: resp.optNullableString("share_url")
+                _state.update { cur ->
+                    cur.copy(
+                        integrationsState = cur.integrationsState.copy(
+                            lastSessionOpOutput = resp.toString().take(2000),
+                            lastSessionShareUrl = shareUrl ?: cur.integrationsState.lastSessionShareUrl,
+                        ),
+                        toastBanner = successMsg,
+                    )
+                }
+            }.onFailure { err -> postBanner("会话操作失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun refreshExtensionSignInRequests() {
+        if (!_state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        _state.update { cur -> cur.copy(extensionSignInState = cur.extensionSignInState.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("extSignIn.listRequests") }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val arr = resp.optJSONArray("requests") ?: JSONArray()
+                val reqs = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val rid = o.optNullableString("id") ?: o.optNullableString("request_id") ?: continue
+                        val choicesArr = o.optJSONArray("choices") ?: JSONArray()
+                        val choices = buildList {
+                            for (j in 0 until choicesArr.length()) {
+                                val n = choicesArr.optInt(j, -1)
+                                if (n in 0..99) add(n)
+                            }
+                        }
+                        add(
+                            ExtensionSignInRequestItem(
+                                requestId = rid,
+                                choices = choices,
+                                platform = o.optNonNullString("platform", "Chrome Extension"),
+                                browserLabel = o.optNonNullString("browser", o.optNonNullString("user_agent", "")),
+                                createdAt = o.optNonNullString("created_at"),
+                                expiresAt = o.optNonNullString("expires_at"),
+                            ),
+                        )
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        extensionSignInState = cur.extensionSignInState.copy(
+                            loading = false,
+                            error = null,
+                            requests = reqs,
+                            snoozedUntil = resp.optNullableString("snoozed_until"),
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { cur ->
+                    cur.copy(extensionSignInState = cur.extensionSignInState.copy(loading = false, error = err.message))
+                }
+            }
+        }
+    }
+
+    fun answerExtensionSignIn(requestId: String, chosenNumber: Int) {
+        val cleanId = requestId.trim().ifBlank { return }
+        if (chosenNumber !in 0..99) {
+            postBanner("请选择 0-99 之间的有效核验数字")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                hostRequestResult(
+                    "extSignIn.answer",
+                    JSONObject().put("requestId", cleanId).put("number", chosenNumber),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        extensionSignInState = cur.extensionSignInState.copy(
+                            requests = cur.extensionSignInState.requests.filterNot { it.requestId == cleanId },
+                            lastMessage = "已确认浏览器扩展登录 ($chosenNumber)",
+                        ),
+                        toastBanner = "已确认浏览器扩展登录",
+                    )
+                }
+            }.onFailure { err -> postBanner("确认扩展登录失败：${err.message ?: "数字不匹配或已过期"}") }
+        }
+    }
+
+    fun denyExtensionSignIn(requestId: String, snooze: String? = null) {
+        val cleanId = requestId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val params = JSONObject().put("requestId", cleanId)
+            snooze?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("snooze", it) }
+            val res = withContext(Dispatchers.IO) { hostRequestResult("extSignIn.deny", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        extensionSignInState = cur.extensionSignInState.copy(
+                            requests = cur.extensionSignInState.requests.filterNot { it.requestId == cleanId },
+                            lastMessage = if (!snooze.isNullOrBlank()) "已拒绝并静默提示 ($snooze)" else "已拒绝浏览器扩展登录请求",
+                        ),
+                        toastBanner = "已拒绝浏览器扩展登录请求",
+                    )
+                }
+            }.onFailure { err -> postBanner("拒绝扩展登录失败：${err.message ?: "网络异常"}") }
+        }
+    }
+
+    fun clearExtensionSignInSnooze() {
+        val capturedGen = generationFence.currentGeneration
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { hostRequestResult("extSignIn.clearSnooze") }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                _state.update { cur ->
+                    cur.copy(
+                        extensionSignInState = cur.extensionSignInState.copy(snoozedUntil = null, lastMessage = "已解除扩展登录静默"),
+                        toastBanner = "已解除浏览器扩展登录静默",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseIntegrationsList(resp: JSONObject): List<IntegrationProviderItem> {
+        val arr = resp.optJSONArray("integrations") ?: resp.optJSONArray("providers") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNullableString("id") ?: o.optNullableString("slug") ?: continue
+                val methods = buildList {
+                    val mArr = o.optJSONArray("auth_methods") ?: o.optJSONArray("authMethods")
+                    if (mArr != null) for (j in 0 until mArr.length()) {
+                        mArr.optNonNullString(j).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+                add(
+                    IntegrationProviderItem(
+                        id = id,
+                        name = o.optNonNullString("name", id),
+                        description = o.optNonNullString("description"),
+                        category = o.optNonNullString("category", "provider"),
+                        authMethods = methods,
+                        connected = o.optBoolean("connected", o.optNonNullString("status").equals("connected", ignoreCase = true)),
+                        status = o.optNonNullString("status", if (o.optBoolean("connected", false)) "connected" else "disconnected"),
+                        defaultBaseUrl = o.optNullableString("default_base_url") ?: o.optNullableString("base_url"),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseCredentialsList(resp: JSONObject): List<IntegrationCredentialItem> {
+        val arr = resp.optJSONArray("credentials") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optNullableString("id") ?: o.optNullableString("credential_id") ?: continue
+                add(
+                    IntegrationCredentialItem(
+                        id = id,
+                        integrationId = o.optNonNullString("integration_id", o.optNonNullString("provider_id", "")),
+                        label = o.optNonNullString("label", o.optNonNullString("name", id)),
+                        authMethod = o.optNonNullString("auth_method", "key"),
+                        active = o.optBoolean("active", false),
+                        maskedHint = o.optNonNullString("masked_hint", o.optNonNullString("hint", "")),
+                        createdAt = o.optNonNullString("created_at"),
+                    ),
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Parsers for Desktop v2.1.18 Live Server Payloads
     // ------------------------------------------------------------------------
 
@@ -12128,6 +14556,16 @@ class TelegramViewModel(application: Application) : AndroidViewModel(application
                         enabled = o.optBoolean("enabled", true),
                         lastRunStatus = o.optNonNullString("last_run_status"),
                         botId = o.optLong("bot_id", 0L).takeIf { it > 0L },
+                        timezone = o.optNonNullString("timezone", "UTC").ifBlank { "UTC" },
+                        executionMode = o.optNonNullString("execution_mode", o.optNonNullString("executionMode", "agent")),
+                        scriptProgram = o.optNullableString("script_program") ?: o.optNullableString("scriptProgram"),
+                        scriptArgsJson = o.optNullableString("script_args_json") ?: o.optJSONArray("script_args")?.toString(),
+                        scriptCwd = o.optNullableString("script_cwd") ?: o.optNullableString("scriptCwd"),
+                        inlineScript = o.optNullableString("inline_script") ?: o.optNullableString("inlineScript"),
+                        interpreter = o.optNullableString("interpreter"),
+                        workflowJson = o.optNullableString("workflow_json") ?: o.optJSONObject("workflow")?.toString(),
+                        lastRunMs = o.optLong("last_run_ms", 0L).takeIf { it > 0L },
+                        nextRunMs = o.optLong("next_run_ms", 0L).takeIf { it > 0L },
                     ),
                 )
             }

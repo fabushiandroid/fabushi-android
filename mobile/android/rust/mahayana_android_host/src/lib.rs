@@ -12,7 +12,9 @@ pub mod computer;
 pub mod content_hub;
 pub mod e2ee;
 pub mod fabushi_miniapp;
+pub mod fapp;
 pub mod hermes;
+pub mod integrations;
 pub mod local_cards;
 pub mod magpie;
 pub mod messaging;
@@ -22,6 +24,7 @@ pub mod theme;
 pub mod user_vault;
 pub mod wallet;
 pub mod waveform;
+pub mod workflows;
 
 use crate::waveform::VadBargeInDetector;
 use jni::objects::{JObject, JString};
@@ -170,9 +173,9 @@ impl MahayanaAndroidHost {
                 return Ok(json!({
                     "platform": "android",
                     "protocolVersion": "2",
-                    "runtimeVersion": if self.test_mode { "2.6.0-test" } else { "2.6.0" },
-                    "desktopParityVersion": "2.2.6",
-                    "desktopParityCommit": "25fd2165",
+                    "runtimeVersion": if self.test_mode { "2.7.0-test" } else { "2.7.0" },
+                    "desktopParityVersion": "2.7.1",
+                    "desktopParityCommit": "f4dbe5462d",
                     "engine": "mahayana-gpui-telegram-mika",
                     "sqliteWal": true
                 }));
@@ -223,6 +226,21 @@ impl MahayanaAndroidHost {
         if let Some(sub) = method.strip_prefix("marketplace.") {
             return telegram_ext::handle_marketplace_rpc(&self.db, sub, params);
         }
+        if let Some(sub) = method.strip_prefix("workflows.") {
+            return workflows::handle_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("fapp.") {
+            return fapp::handle_rpc(&self.db, &self.app_data_dir, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("integrations.") {
+            return integrations::handle_integrations_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("sessions.") {
+            return integrations::handle_sessions_rpc(&self.db, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("extSignIn.") {
+            return integrations::handle_ext_sign_in_rpc(&self.db, sub, params);
+        }
         if let Some(sub) = method.strip_prefix("wallet.") {
             return wallet::handle_rpc(&self.db, sub, params);
         }
@@ -240,6 +258,28 @@ impl MahayanaAndroidHost {
         }
         if let Some(sub) = method.strip_prefix("remote.") {
             return computer::handle_remote_rpc(&self.db, sub, params);
+        }
+        // Tier-1 server-backed Secret Chat aliases under `e2ee.*` / `telegram.e2ee.*`
+        if let Some(sub) = method
+            .strip_prefix("telegram.e2ee.")
+            .or_else(|| method.strip_prefix("e2ee."))
+        {
+            let mapped = match sub {
+                "secretChatInit" => Some("initSecretChat"),
+                "secretChatAccept" => Some("acceptSecretChat"),
+                "secretChatRekey" => Some("rekeySecretChat"),
+                "secretChatDestroy" => Some("destroySecretChat"),
+                "secretChatGet" => Some("getSecretChat"),
+                _ => None,
+            };
+            if let Some(server_sub) = mapped {
+                return telegram_ext::handle_server_rpc_with_data_dir(
+                    &self.db,
+                    &self.app_data_dir,
+                    server_sub,
+                    params,
+                );
+            }
         }
 
         match method {

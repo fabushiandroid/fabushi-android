@@ -920,6 +920,23 @@ pub fn handle_rpc(
             }))
         }
 
+        "portal" | "billingPortal" => {
+            let mut body = Map::new();
+            insert_opt_str(&mut body, "return_url", params, &["returnUrl", "return_url"]);
+            call_authed_json(
+                db,
+                params,
+                "POST",
+                "/api/v1/billing/portal",
+                Some(Value::Object(body)),
+                20,
+            )
+        }
+
+        "goUsage" | "inferenceGoUsage" => {
+            call_authed_json(db, params, "GET", "/api/v1/inference/go/v1/usage", None, 20)
+        }
+
         other => Err(format!("Unsupported billing method: {other}")),
     }
 }

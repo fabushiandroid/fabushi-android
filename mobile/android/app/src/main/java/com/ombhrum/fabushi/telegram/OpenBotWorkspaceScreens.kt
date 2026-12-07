@@ -1,12 +1,16 @@
 package com.ombhrum.fabushi.telegram
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Message
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -78,10 +82,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1604,14 +1607,46 @@ fun RoutinesAndTasksScreen(
     onWakeTask: (String) -> Unit,
     onStopTask: (String) -> Unit,
     onInspectTask: (BackgroundTaskItem) -> Unit = {},
+    onRefreshWorkflows: () -> Unit = {},
+    onCreateOrUpdateWorkflow: (
+        id: String?,
+        name: String,
+        description: String,
+        schedule: String?,
+        timezone: String,
+        executionMode: String,
+        definitionJson: String,
+        enabled: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onValidateWorkflow: (String) -> Unit = {},
+    onDeleteWorkflow: (String) -> Unit = {},
+    onRunWorkflow: (id: String, dryRun: Boolean) -> Unit = { _, _ -> },
+    onPauseOrResumeWorkflow: (id: String, pause: Boolean) -> Unit = { _, _ -> },
+    onLoadWorkflowRuns: (String) -> Unit = {},
+    onResumeWorkflowRunCheckpoint: (runId: String, approved: Boolean, note: String) -> Unit = { _, _, _ -> },
+    onPreviewSchedule: (schedule: String, timezone: String, count: Int) -> Unit = { _, _, _ -> },
+    onLoadCronHistory: (String) -> Unit = {},
 ) {
     val rt = state.routinesTasks
+    val wfState = state.workflowsState
     var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateWorkflowDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var newSchedule by remember { mutableStateOf("0 9 * * *") }
     var newPrompt by remember { mutableStateOf("") }
     var scheduleValidationError by remember { mutableStateOf<String?>(null) }
     var calendarMode by remember { mutableIntStateOf(0) } // 0 = Upcoming (6), 1 = 44-Day Strip
+    var expandedWorkflowId by remember { mutableStateOf<String?>(null) }
+    var expandedCronHistoryId by remember { mutableStateOf<String?>(null) }
+    var previewCronExpr by remember { mutableStateOf("0 9 * * 1-5") }
+    var previewTz by remember { mutableStateOf("Asia/Shanghai") }
+    var checkpointNoteDraft by remember { mutableStateOf("") }
+    var wfNameDraft by remember { mutableStateOf("") }
+    var wfDescDraft by remember { mutableStateOf("") }
+    var wfScheduleDraft by remember { mutableStateOf("0 9 * * *") }
+    var wfTzDraft by remember { mutableStateOf("UTC") }
+    var wfModeDraft by remember { mutableStateOf("workflow") }
+    var wfJsonDraft by remember { mutableStateOf("""{"steps":[{"id":"step1","kind":"agent","prompt":"Summarize daily updates"}]}""") }
     val calendarDays = remember(rt.routines) { buildRoutineCalendarDays(LocalDate.now(), rt.routines, ROUTINE_CALENDAR_DAYS) }
     val upcomingRuns = remember(rt.routines) { computeUpcomingRoutineRuns(rt.routines, limit = ROUTINE_UPCOMING_LIMIT) }
 
@@ -1620,7 +1655,8 @@ fun RoutinesAndTasksScreen(
             .fillMaxSize()
             .background(palette.sheetBg)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .testTag("workflows-routines-screen"),
     ) {
         Row(
             modifier = Modifier
@@ -1633,7 +1669,7 @@ fun RoutinesAndTasksScreen(
                 TelegramIcon(TelegramGlyph.BACK, tint = palette.primaryText, size = 22.dp)
             }
             Text(
-                text = if (isZh) "定时日历、工作流与后台任务" else "Routines Calendar & Tasks",
+                text = if (isZh) "工作流、纯脚本定时与任务" else "Workflows, Schedules & Tasks",
                 color = palette.primaryText,
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
@@ -1642,12 +1678,12 @@ fun RoutinesAndTasksScreen(
             IconButton(onClick = { scheduleValidationError = null; showCreateDialog = true }) {
                 TelegramIcon(TelegramGlyph.PLUS, tint = palette.primaryAccent, size = 20.dp)
             }
-            IconButton(onClick = onRefresh) {
+            IconButton(onClick = { onRefresh(); onRefreshWorkflows() }) {
                 TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.primaryAccent, size = 20.dp)
             }
         }
 
-        if (rt.loading) {
+        if (rt.loading || wfState.loading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primaryAccent)
         }
 
@@ -1845,33 +1881,469 @@ fun RoutinesAndTasksScreen(
                 }
             } else {
                 items(rt.routines, key = { "cron-${it.id}" }) { job ->
+                    val historyExpanded = expandedCronHistoryId == job.id
+                    val historyItems = wfState.cronHistoryByJobId[job.id].orEmpty()
+                    val isScriptMode = job.executionMode.equals("script", ignoreCase = true)
+                    val isWorkflowMode = job.executionMode.equals("workflow", ignoreCase = true)
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = palette.groupedRowBg,
                         border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        modifier = Modifier.testTag("cron-job-card-${job.id}"),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(text = job.name, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                    Text(text = job.schedule, color = palette.primaryAccent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(text = job.name, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                        // V55 Script / Workflow Execution Mode Badge (`R9`)
+                                        val badgeTint = when {
+                                            isScriptMode -> palette.statusGreenText
+                                            isWorkflowMode -> palette.primaryAccent
+                                            else -> palette.secondaryText
+                                        }
+                                        Surface(shape = RoundedCornerShape(6.dp), color = badgeTint.copy(alpha = 0.14f)) {
+                                            Text(
+                                                text = when {
+                                                    isScriptMode -> if (isZh) "纯脚本·0 Token" else "Script · 0-tok"
+                                                    isWorkflowMode -> if (isZh) "工作流" else "Workflow"
+                                                    else -> if (isZh) "智能体" else "Agent"
+                                                },
+                                                color = badgeTint,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "${job.schedule} · ${job.timezone.ifBlank { "UTC" }}",
+                                        color = palette.primaryAccent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
                                 }
                                 Switch(checked = job.enabled, onCheckedChange = { onToggleRoutine(job.id, it) })
                             }
-                            Text(text = job.prompt, color = palette.secondaryText, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (isScriptMode && (!job.scriptProgram.isNullOrBlank() || !job.interpreter.isNullOrBlank())) {
+                                Text(
+                                    text = listOfNotNull(job.interpreter, job.scriptProgram, job.scriptCwd).joinToString(" · "),
+                                    color = palette.statusGreenText,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else if (job.prompt.isNotBlank()) {
+                                Text(text = job.prompt, color = palette.secondaryText, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
                             if (job.lastRunStatus.isNotBlank()) {
                                 Text(text = job.lastRunStatus, color = palette.groupedSecondaryText, fontSize = 11.sp)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { onRunRoutine(job.id) }) {
-                                    TelegramIcon(TelegramGlyph.PLAY, tint = palette.primaryAccent, size = 16.dp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = { onRunRoutine(job.id) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    TelegramIcon(TelegramGlyph.PLAY, tint = palette.primaryAccent, size = 14.dp)
                                     Spacer(Modifier.width(4.dp))
-                                    Text(if (isZh) "立即运行" else "Run Now", fontSize = 12.sp)
+                                    Text(if (isZh) "立即运行" else "Run", fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (historyExpanded) {
+                                            expandedCronHistoryId = null
+                                        } else {
+                                            expandedCronHistoryId = job.id
+                                            onLoadCronHistory(job.id)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("cron-history-toggle-${job.id}"),
+                                ) {
+                                    Text(if (isZh) "执行历史" else "History", fontSize = 11.sp)
                                 }
                                 TextButton(onClick = { onDeleteRoutine(job.id) }) {
-                                    TelegramIcon(TelegramGlyph.TRASH, tint = palette.destructiveRed, size = 16.dp)
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(if (isZh) "删除" else "Delete", color = palette.destructiveRed, fontSize = 12.sp)
+                                    Text(if (isZh) "删除" else "Delete", color = palette.destructiveRed, fontSize = 11.sp)
+                                }
+                            }
+                            if (historyExpanded) {
+                                HorizontalDivider(color = palette.groupedBorder, thickness = 0.5.dp)
+                                if (historyItems.isEmpty()) {
+                                    Text(
+                                        text = if (isZh) "暂无历史执行记录" else "No execution history yet",
+                                        color = palette.groupedSecondaryText,
+                                        fontSize = 11.sp,
+                                    )
+                                } else {
+                                    historyItems.take(6).forEach { h ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(palette.inputBg)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = h.status.uppercase(Locale.ROOT),
+                                                    color = if (h.error.isNullOrBlank()) palette.statusGreenText else palette.destructiveRed,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                                if (h.runId.isNotBlank()) {
+                                                    Text(h.runId.take(10), color = palette.groupedSecondaryText, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                                }
+                                            }
+                                            if (h.output.isNotBlank()) {
+                                                Text(h.output, color = palette.primaryText, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (!h.error.isNullOrBlank()) {
+                                                Text(h.error, color = palette.destructiveRed, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // R9: Unified Internal Workflows Manager (List / Create / Validate / Run / Dry-Run / Pause / Resume / HumanCheckpoint)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isZh) "统一工作流 (${wfState.workflows.size})" else "Unified Workflows (${wfState.workflows.size})",
+                        color = palette.groupedSecondaryText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    TextButton(
+                        onClick = { showCreateWorkflowDialog = true },
+                        modifier = Modifier.testTag("workflows-new-button"),
+                    ) {
+                        Text(if (isZh) "+ 新建工作流" else "+ New Workflow", color = palette.primaryAccent, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (!wfState.error.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.destructiveRed.copy(alpha = 0.12f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(wfState.error, color = palette.destructiveRed, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+                    }
+                }
+            }
+            if (wfState.workflows.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.groupedRowBg,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (isZh) "暂无服务端工作流，点击“+ 新建工作流”创建带人工审批节点或多步骤脚本的自动化流程。" else "No workflows yet. Tap + New Workflow to build automated or checkpointed flows.",
+                            color = palette.groupedSecondaryText,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+            } else {
+                items(wfState.workflows, key = { "u-wf-${it.id}" }) { wf ->
+                    val runsExpanded = expandedWorkflowId == wf.id
+                    val runs = wfState.runsByWorkflowId[wf.id].orEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.groupedRowBg,
+                        border = BorderStroke(0.6.dp, palette.groupedBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("workflow-card-${wf.id}"),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(wf.name, color = palette.primaryText, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        Surface(shape = RoundedCornerShape(6.dp), color = palette.primaryAccent.copy(alpha = 0.14f)) {
+                                            Text(
+                                                text = wf.executionMode.uppercase(Locale.ROOT),
+                                                color = palette.primaryAccent,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                        if (wf.paused) {
+                                            Surface(shape = RoundedCornerShape(6.dp), color = palette.warningSoftBg) {
+                                                Text(
+                                                    text = if (isZh) "已暂停" else "Paused",
+                                                    color = palette.warningTextColor,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val meta = buildList {
+                                        if (!wf.schedule.isNullOrBlank()) add("${wf.schedule} (${wf.timezone})")
+                                        if (wf.stepCount > 0) add(if (isZh) "${wf.stepCount} 步骤" else "${wf.stepCount} steps")
+                                        if (wf.lastRunStatus.isNotBlank()) add(wf.lastRunStatus)
+                                    }.joinToString(" · ")
+                                    if (meta.isNotBlank()) {
+                                        Text(meta, color = palette.groupedSecondaryText, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                            if (wf.description.isNotBlank()) {
+                                Text(wf.description, color = palette.secondaryText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Button(
+                                    onClick = { onRunWorkflow(wf.id, false) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                                ) {
+                                    Text(if (isZh) "运行" else "Run", fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onRunWorkflow(wf.id, true) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(if (isZh) "演练" else "Dry-Run", fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onPauseOrResumeWorkflow(wf.id, !wf.paused) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(if (wf.paused) (if (isZh) "恢复" else "Resume") else (if (isZh) "暂停" else "Pause"), fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (runsExpanded) {
+                                            expandedWorkflowId = null
+                                        } else {
+                                            expandedWorkflowId = wf.id
+                                            onLoadWorkflowRuns(wf.id)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(if (isZh) "记录" else "Runs", fontSize = 11.sp)
+                                }
+                                TextButton(onClick = { onDeleteWorkflow(wf.id) }) {
+                                    Text(if (isZh) "删除" else "Delete", color = palette.destructiveRed, fontSize = 11.sp)
+                                }
+                            }
+
+                            if (runsExpanded) {
+                                HorizontalDivider(color = palette.groupedBorder, thickness = 0.5.dp)
+                                if (runs.isEmpty()) {
+                                    Text(
+                                        text = if (isZh) "暂无运行记录" else "No runs recorded yet",
+                                        color = palette.groupedSecondaryText,
+                                        fontSize = 11.sp,
+                                    )
+                                } else {
+                                    runs.take(5).forEach { run ->
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (run.isWaitingCheckpoint) palette.warningSoftBg else palette.inputBg,
+                                            border = BorderStroke(
+                                                0.6.dp,
+                                                if (run.isWaitingCheckpoint) palette.warningColor else palette.groupedBorder,
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("workflow-run-${run.runId}"),
+                                        ) {
+                                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                ) {
+                                                    Text(
+                                                        text = "${run.status.uppercase(Locale.ROOT)}" + if (run.dryRun) " (DRY)" else "",
+                                                        color = if (run.isWaitingCheckpoint) palette.warningTextColor else palette.primaryAccent,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 11.sp,
+                                                    )
+                                                    Text(run.runId.take(12), color = palette.groupedSecondaryText, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                                }
+                                                if (run.output.isNotBlank()) {
+                                                    Text(run.output, color = palette.primaryText, fontSize = 11.sp, maxLines = 3)
+                                                }
+                                                if (!run.error.isNullOrBlank()) {
+                                                    Text(run.error, color = palette.destructiveRed, fontSize = 11.sp)
+                                                }
+                                                run.steps.forEach { st ->
+                                                    Text(
+                                                        text = "• ${st.name} [${st.status}]" + (st.durationMs?.let { " (${it}ms)" } ?: ""),
+                                                        color = palette.secondaryText,
+                                                        fontSize = 11.sp,
+                                                    )
+                                                }
+                                                // R9: HumanCheckpoint Approval Resume Card
+                                                if (run.isWaitingCheckpoint) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        color = palette.surfaceColor,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .testTag("workflow-human-checkpoint-${run.runId}"),
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                            Text(
+                                                                text = run.checkpointPrompt?.takeIf { it.isNotBlank() }
+                                                                    ?: if (isZh) "工作流停在人工审批检查点，确认是否继续执行？" else "HumanCheckpoint awaiting your approval to resume",
+                                                                color = palette.warningTextColor,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                fontSize = 12.sp,
+                                                            )
+                                                            OutlinedTextField(
+                                                                value = checkpointNoteDraft,
+                                                                onValueChange = { checkpointNoteDraft = it },
+                                                                label = { Text(if (isZh) "审批备注（可选）" else "Note (optional)", fontSize = 11.sp) },
+                                                                singleLine = true,
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                            )
+                                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                                Button(
+                                                                    onClick = {
+                                                                        onResumeWorkflowRunCheckpoint(run.runId, true, checkpointNoteDraft.trim())
+                                                                        checkpointNoteDraft = ""
+                                                                    },
+                                                                    colors = ButtonDefaults.buttonColors(containerColor = palette.approveActionBg, contentColor = Color.White),
+                                                                    modifier = Modifier.weight(1f),
+                                                                ) {
+                                                                    Text(if (isZh) "批准继续" else "Approve & Resume", fontSize = 11.sp)
+                                                                }
+                                                                OutlinedButton(
+                                                                    onClick = {
+                                                                        onResumeWorkflowRunCheckpoint(run.runId, false, checkpointNoteDraft.trim())
+                                                                        checkpointNoteDraft = ""
+                                                                    },
+                                                                    modifier = Modifier.weight(1f),
+                                                                ) {
+                                                                    Text(if (isZh) "驳回" else "Reject", color = palette.destructiveRed, fontSize = 11.sp)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // R9: Cron Schedule Previewer with IANA Timezone
+            item {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.groupedRowBg,
+                    border = BorderStroke(0.6.dp, palette.groupedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("schedule-preview-card"),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (isZh) "Cron 排期预览 (IANA 时区)" else "Cron Schedule Preview (IANA TZ)",
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = previewCronExpr,
+                                onValueChange = { previewCronExpr = it },
+                                label = { Text("Cron / @monthly") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.2f),
+                            )
+                            OutlinedTextField(
+                                value = previewTz,
+                                onValueChange = { previewTz = it },
+                                label = { Text("IANA TZ") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                listOf("UTC", "Asia/Shanghai", "America/Los_Angeles").forEach { tz ->
+                                    val sel = previewTz == tz
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (sel) palette.primaryAccent else palette.inputBg,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable { previewTz = tz },
+                                    ) {
+                                        Text(
+                                            text = tz.substringAfterLast('/'),
+                                            color = if (sel) Color.White else palette.secondaryText,
+                                            fontSize = 10.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Button(
+                                enabled = previewCronExpr.isNotBlank(),
+                                onClick = { onPreviewSchedule(previewCronExpr.trim(), previewTz.trim().ifBlank { "UTC" }, 5) },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                            ) {
+                                Text(if (isZh) "预览触发时间" else "Preview", fontSize = 11.sp)
+                            }
+                        }
+                        if (wfState.schedulePreviewRuns.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                wfState.schedulePreviewRuns.forEachIndexed { idx, runTs ->
+                                    Text(
+                                        text = "${idx + 1}. $runTs",
+                                        color = palette.primaryAccent,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                    )
                                 }
                             }
                         }
@@ -2043,6 +2515,128 @@ fun RoutinesAndTasksScreen(
                             },
                         ) {
                             Text(if (isZh) "创建" else "Create")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateWorkflowDialog) {
+        TelegramModalOverlay(onDismiss = { showCreateWorkflowDialog = false }) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 24.dp),
+                shape = RoundedCornerShape(22.dp),
+                color = palette.sheetBg,
+                border = BorderStroke(0.75.dp, palette.groupedBorder),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (isZh) "创建 / 校验工作流" else "Create & Validate Workflow",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                    )
+                    OutlinedTextField(
+                        value = wfNameDraft,
+                        onValueChange = { wfNameDraft = it },
+                        label = { Text(if (isZh) "工作流名称" else "Workflow Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = wfDescDraft,
+                        onValueChange = { wfDescDraft = it },
+                        label = { Text(if (isZh) "说明（可选）" else "Description (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("workflow", "script", "agent").forEach { mode ->
+                            val sel = wfModeDraft == mode
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) palette.primaryAccent else palette.inputBg,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { wfModeDraft = mode },
+                            ) {
+                                Text(
+                                    text = mode.uppercase(Locale.ROOT),
+                                    color = if (sel) Color.White else palette.primaryText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = wfScheduleDraft,
+                            onValueChange = { wfScheduleDraft = it },
+                            label = { Text("Cron (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = wfTzDraft,
+                            onValueChange = { wfTzDraft = it },
+                            label = { Text("IANA TZ") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.9f),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = wfJsonDraft,
+                        onValueChange = { wfJsonDraft = it },
+                        label = { Text(if (isZh) "工作流定义 JSON" else "Workflow Definition JSON") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!wfState.lastValidationMessage.isNullOrBlank()) {
+                        Text(
+                            text = wfState.lastValidationMessage,
+                            color = if (wfState.lastValidationValid == true) palette.statusGreenText else palette.destructiveRed,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        TextButton(onClick = { showCreateWorkflowDialog = false }) {
+                            Text(if (isZh) "取消" else "Cancel")
+                        }
+                        OutlinedButton(onClick = { onValidateWorkflow(wfJsonDraft) }) {
+                            Text(if (isZh) "校验" else "Validate", fontSize = 12.sp)
+                        }
+                        Button(
+                            enabled = wfNameDraft.isNotBlank(),
+                            onClick = {
+                                onCreateOrUpdateWorkflow(
+                                    null,
+                                    wfNameDraft.trim(),
+                                    wfDescDraft.trim(),
+                                    wfScheduleDraft.trim().ifBlank { null },
+                                    wfTzDraft.trim().ifBlank { "UTC" },
+                                    wfModeDraft,
+                                    wfJsonDraft.trim().ifBlank { "{}" },
+                                    true,
+                                )
+                                wfNameDraft = ""
+                                wfDescDraft = ""
+                                showCreateWorkflowDialog = false
+                            },
+                        ) {
+                            Text(if (isZh) "保存" else "Save", fontSize = 12.sp)
                         }
                     }
                 }
@@ -2313,13 +2907,15 @@ fun InChatBrowserSheet(
     onResumeBotTakeover: () -> Unit = {},
     onOpenCustomTab: ((String) -> Unit)? = null,
     onShowToast: (String) -> Unit = {},
+    onReportNavigationFailed: (String) -> Unit = {},
+    onReloadBrowser: () -> Unit = {},
 ) {
     if (!browser.visible || !isSafeInChatBrowserUrl(browser.url)) return
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedUrl by remember { mutableStateOf(browser.url) }
+    var lastReloadNonce by remember { mutableIntStateOf(browser.reloadNonce) }
     var pendingExecutableDownload by remember { mutableStateOf<PendingBrowserDownload?>(null) }
     var downloadActiveName by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
@@ -2341,6 +2937,7 @@ fun InChatBrowserSheet(
     val latestOnUpdateState by rememberUpdatedState(onUpdateState)
     val latestOnShowToast by rememberUpdatedState(onShowToast)
     val latestOnOpenCustomTab by rememberUpdatedState(onOpenCustomTab)
+    val latestOnReportNavigationFailed by rememberUpdatedState(onReportNavigationFailed)
 
     val launchCustomTabSafe: (String) -> Unit = { targetUrl ->
         if (isSafeInChatBrowserUrl(targetUrl)) {
@@ -2408,7 +3005,7 @@ fun InChatBrowserSheet(
                                 RedirectedDownloadDecision.ALLOW -> Unit
                             }
 
-                            val body = resp.body ?: error("Empty download body")
+                            val body = resp.body
                             val contentLen = body.contentLength()
                             val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
                             val rawFileName = resolveBrowserDownloadFilename(finalUrl, respContentDisp, respContentType)
@@ -2520,7 +3117,11 @@ fun InChatBrowserSheet(
                     IconButton(onClick = { webViewRef?.reload() }) {
                         TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = palette.secondaryText, size = 18.dp)
                     }
-                    IconButton(onClick = { clipboard.setText(AnnotatedString(browser.url)) }) {
+                    IconButton(onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("url", browser.url))
+                        onShowToast(if (isZh) "已复制链接" else "Link copied")
+                    }) {
                         TelegramIcon(TelegramGlyph.COPY, tint = palette.secondaryText, size = 18.dp)
                     }
                     // OAuth Custom Tab Launch Action
@@ -2580,108 +3181,210 @@ fun InChatBrowserSheet(
                     }
                 }
 
-                AndroidView(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.setSupportMultipleWindows(true)
-                            settings.javaScriptCanOpenWindowsAutomatically = true
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    if (!title.isNullOrBlank()) latestOnUpdateState(null, title, null)
-                                }
+                ) {
+                    if (!browser.launchReady) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp)
+                                .testTag("miniapp-launch-preparing"),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator(color = palette.primaryAccent, modifier = Modifier.size(30.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = if (isZh) "正在签名小程序会话…" else "Preparing signed MiniApp session…",
+                                color = palette.secondaryText,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    } else {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.setSupportMultipleWindows(true)
+                                    settings.javaScriptCanOpenWindowsAutomatically = true
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                                            if (!title.isNullOrBlank()) latestOnUpdateState(null, title, null)
+                                        }
 
-                                override fun onCreateWindow(
-                                    view: WebView?,
-                                    isDialog: Boolean,
-                                    isUserGesture: Boolean,
-                                    resultMsg: Message?,
-                                ): Boolean {
-                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                    val popup = WebView(ctx).apply {
-                                        settings.allowFileAccess = false
-                                        settings.allowContentAccess = false
-                                        webViewClient = object : WebViewClient() {
-                                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
-                                                val target = req?.url?.toString().orEmpty()
-                                                if (isSafeInChatBrowserUrl(target)) {
-                                                    if (isOAuthBrowserUrl(target)) {
-                                                        latestLaunchCustomTabSafe(target)
-                                                    } else {
-                                                        lastLoadedUrl = target
-                                                        view?.loadUrl(target)
+                                        override fun onCreateWindow(
+                                            view: WebView?,
+                                            isDialog: Boolean,
+                                            isUserGesture: Boolean,
+                                            resultMsg: Message?,
+                                        ): Boolean {
+                                            val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                            val popup = WebView(ctx).apply {
+                                                settings.allowFileAccess = false
+                                                settings.allowContentAccess = false
+                                                webViewClient = object : WebViewClient() {
+                                                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                                        val target = req?.url?.toString().orEmpty()
+                                                        if (isSafeInChatBrowserUrl(target)) {
+                                                            if (isOAuthBrowserUrl(target)) {
+                                                                latestLaunchCustomTabSafe(target)
+                                                            } else {
+                                                                lastLoadedUrl = target
+                                                                view?.loadUrl(target)
+                                                            }
+                                                        } else {
+                                                            latestOnShowToast(if (latestIsZh) "已拦截不安全的弹窗链接" else "Blocked unsafe popup URL")
+                                                        }
+                                                        v?.stopLoading()
+                                                        v?.post { runCatching { v.destroy() } }
+                                                        return true
                                                     }
-                                                } else {
-                                                    latestOnShowToast(if (latestIsZh) "已拦截不安全的弹窗链接" else "Blocked unsafe popup URL")
                                                 }
-                                                v?.stopLoading()
-                                                v?.post { runCatching { v.destroy() } }
-                                                return true
+                                            }
+                                            transport.webView = popup
+                                            resultMsg.sendToTarget()
+                                            return true
+                                        }
+                                    }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                            val target = request?.url?.toString().orEmpty()
+                                            return !isSafeInChatBrowserUrl(target)
+                                        }
+
+                                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                            if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
+                                                lastLoadedUrl = url
+                                            }
+                                            latestOnUpdateState(url, null, true)
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
+                                                lastLoadedUrl = url
+                                            }
+                                            latestOnUpdateState(url, view?.title, false)
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?,
+                                        ) {
+                                            if (request?.isForMainFrame == true) {
+                                                val desc = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                                    ?: if (latestIsZh) "页面加载失败" else "Navigation failed"
+                                                latestOnReportNavigationFailed(desc)
                                             }
                                         }
                                     }
-                                    transport.webView = popup
-                                    resultMsg.sendToTarget()
-                                    return true
-                                }
-                            }
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                    val target = request?.url?.toString().orEmpty()
-                                    return !isSafeInChatBrowserUrl(target)
-                                }
-
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
-                                        lastLoadedUrl = url
+                                    setDownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
+                                        if (!isSafeInChatBrowserUrl(dlUrl)) {
+                                            latestOnShowToast(if (latestIsZh) "已拦截不安全的下载协议" else "Blocked unsafe download scheme")
+                                            return@setDownloadListener
+                                        }
+                                        val guessedName = resolveBrowserDownloadFilename(dlUrl, contentDisposition, mimeType)
+                                        val host = runCatching { URI(dlUrl).host.orEmpty() }.getOrDefault("")
+                                        val pending = PendingBrowserDownload(dlUrl, guessedName, mimeType, host, contentDisposition)
+                                        if (isDangerousExecutableDownload(guessedName, mimeType, contentDisposition) ||
+                                            isDangerousExecutableDownload(dlUrl, mimeType, contentDisposition)
+                                        ) {
+                                            pendingExecutableDownload = pending
+                                        } else {
+                                            latestStartDownload(pending, false)
+                                        }
                                     }
-                                    latestOnUpdateState(url, null, true)
+                                    webViewRef = this
+                                    lastLoadedUrl = browser.url
+                                    loadUrl(browser.url)
                                 }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank() && isSafeInChatBrowserUrl(url)) {
-                                        lastLoadedUrl = url
+                            },
+                            update = { wv ->
+                                webViewRef = wv
+                                if (browser.reloadNonce != lastReloadNonce) {
+                                    lastReloadNonce = browser.reloadNonce
+                                    if (isSafeInChatBrowserUrl(browser.url)) {
+                                        lastLoadedUrl = browser.url
+                                        wv.loadUrl(browser.url)
+                                    } else {
+                                        wv.reload()
                                     }
-                                    latestOnUpdateState(url, view?.title, false)
+                                } else if (browser.url != lastLoadedUrl && isSafeInChatBrowserUrl(browser.url)) {
+                                    lastLoadedUrl = browser.url
+                                    if (wv.url != browser.url) {
+                                        wv.loadUrl(browser.url)
+                                    }
                                 }
-                            }
-                            setDownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
-                                if (!isSafeInChatBrowserUrl(dlUrl)) {
-                                    latestOnShowToast(if (latestIsZh) "已拦截不安全的下载协议" else "Blocked unsafe download scheme")
-                                    return@setDownloadListener
-                                }
-                                val guessedName = resolveBrowserDownloadFilename(dlUrl, contentDisposition, mimeType)
-                                val host = runCatching { URI(dlUrl).host.orEmpty() }.getOrDefault("")
-                                val pending = PendingBrowserDownload(dlUrl, guessedName, mimeType, host, contentDisposition)
-                                if (isDangerousExecutableDownload(guessedName, mimeType, contentDisposition) ||
-                                    isDangerousExecutableDownload(dlUrl, mimeType, contentDisposition)
+                            },
+                        )
+                    }
+
+                    // R6: Visible NavigationFailed Error State + Explicit Reload CTA
+                    if (browser.navigationFailed) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(palette.sheetBg.copy(alpha = 0.96f))
+                                .padding(24.dp)
+                                .testTag("miniapp-navigation-failed-card"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = palette.groupedRowBg,
+                                border = BorderStroke(0.8.dp, palette.destructiveRed.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(18.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    pendingExecutableDownload = pending
-                                } else {
-                                    latestStartDownload(pending, false)
+                                    TelegramIcon(TelegramGlyph.INFO_CIRCLE, tint = palette.destructiveRed, size = 28.dp)
+                                    Text(
+                                        text = if (isZh) "页面加载失败 (NavigationFailed)" else "Page Failed to Load",
+                                        color = palette.primaryText,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                    )
+                                    Text(
+                                        text = browser.errorMessage?.takeIf { it.isNotBlank() }
+                                            ?: if (isZh) "无法连接到目标页面，请检查网络后重新加载。" else "Could not reach the page. Check your connection and reload.",
+                                        color = palette.secondaryText,
+                                        fontSize = 12.sp,
+                                    )
+                                    Button(
+                                        onClick = {
+                                            onReloadBrowser()
+                                            if (isSafeInChatBrowserUrl(browser.url)) {
+                                                webViewRef?.loadUrl(browser.url)
+                                            } else {
+                                                webViewRef?.reload()
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.primaryAccent,
+                                            contentColor = Color.White,
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.testTag("miniapp-navigation-reload-button"),
+                                    ) {
+                                        TelegramIcon(TelegramGlyph.RETRY_REFRESH, tint = Color.White, size = 16.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (isZh) "重新加载" else "Reload", fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
-                            webViewRef = this
-                            lastLoadedUrl = browser.url
-                            loadUrl(browser.url)
                         }
-                    },
-                    update = { wv ->
-                        webViewRef = wv
-                        if (browser.url != lastLoadedUrl && isSafeInChatBrowserUrl(browser.url)) {
-                            lastLoadedUrl = browser.url
-                            if (wv.url != browser.url) {
-                                wv.loadUrl(browser.url)
-                            }
-                        }
-                    },
-                )
+                    }
+                }
 
                 // Sticky Browser Takeover Resume Footer CTA (`F22`, `R19`, `E13`)
                 if (browser.takeoverMode) {
@@ -2771,7 +3474,7 @@ fun InChatBrowserSheet(
 }
 
 // ============================================================================
-// 6. Post-Update What's New Sheet (Desktop v2.0.14 parity -> v2.5.0)
+// 6. Post-Update What's New Sheet (Desktop v2.7.1 parity -> Android v2.7.0)
 // ============================================================================
 
 @Composable

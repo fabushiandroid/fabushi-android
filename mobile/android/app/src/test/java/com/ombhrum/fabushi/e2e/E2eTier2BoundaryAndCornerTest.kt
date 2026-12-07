@@ -822,7 +822,7 @@ class E2eTier2BoundaryAndCornerTest {
                     host.request("feature.persistence.set", JSONObject().put("key", "e2e_lockfree").put("value", "ok"))
                     val threadBElapsedMs = (System.nanoTime() - tB0) / 1_000_000L
 
-                    assertEquals("2.2.6", info.getString("desktopParityVersion"))
+                    assertEquals("2.7.1", info.getString("desktopParityVersion"))
                     assertTrue(sess.getBoolean("authenticated"))
                     assertTrue(
                         "Thread B MUST complete in < 300ms while Thread A is blocked on 1500ms HTTP (actual: ${threadBElapsedMs}ms)",
@@ -891,7 +891,7 @@ class E2eTier2BoundaryAndCornerTest {
                 assertTrue(badExec.isFailure)
 
                 // Host remains healthy after errors
-                assertEquals("2.2.6", host.request("feature.info").getString("desktopParityVersion"))
+                assertEquals("2.7.1", host.request("feature.info").getString("desktopParityVersion"))
             }
         } finally {
             app.cleanup()

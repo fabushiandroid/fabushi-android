@@ -45,6 +45,11 @@ internal class NativeVoiceRecorder(private val context: Context) {
         Recording(file, bytes)
     }
 
+    fun currentMaxAmplitude(): Int {
+        if (!isRecording) return 0
+        return runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+    }
+
     fun cancel() {
         runCatching { recorder?.stop() }
         runCatching { recorder?.release() }

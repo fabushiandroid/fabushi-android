@@ -398,8 +398,8 @@ class E2eV260Tier3PairwiseIntegrationTest {
     fun t3_PAIR_07_composer_paste_over_4000_routine_run_queue_and_real_server_compaction() {
         // 1. 4,200-char paste converts cleanly to pasted-text.txt
         val paste = processComposerInputChange("", "L".repeat(4_200), 0, isEnglish = true)
-        assertNotNull(paste.addedAttachment)
-        assertEquals("pasted-text.txt", paste.addedAttachment!!.fileName)
+        val pastedAttachment = requireNotNull(paste.addedAttachment)
+        assertEquals("pasted-text.txt", pastedAttachment.fileName)
 
         MockGpuiTelegramServer().use { server ->
             server.seedChat(MockGpuiTelegramServer.MockChat(630L, 1L, "RoutineBot630", kind = "bot", isBot = true, peerUserId = 630L))
@@ -420,7 +420,7 @@ class E2eV260Tier3PairwiseIntegrationTest {
                     wsUpdateFrame("BotActivityChanged", JSONObject().put("chat_id", 630L).put("bot_user_id", 630L).put("state", "routine_running").put("turn_kind", "routine-run")),
                 )
                 awaitState(fx.vm, description = "routine active") { it.chats.firstOrNull { c -> c.id == "630" }?.activeTurnKind == "routine-run" }
-                val pasteFileName = paste.addedAttachment!!.fileName
+                val pasteFileName = pastedAttachment.fileName
                 fx.vm.enqueueBotMessage("630", "Followup with $pasteFileName")
                 val qid = fx.vm.state.value.queuedMessagesByChat["630"]!!.first().id
                 fx.vm.steerQueuedMessage("630", qid)
@@ -517,7 +517,10 @@ class E2eV260Tier3PairwiseIntegrationTest {
                     fx2.vm.hydrateLocalCardsForChat(825L)
                     fx2.vm.diagnoseMarketplaceConnection("conn_slack_1", targetChatId = 825L)
                     awaitCondition(description = "post-restart diagnose hit server") {
-                        server.recordedRequests.count { it.path == "/api/v1/marketplace/connections/conn_slack_1/diagnose" } >= 2
+                        server.recordedRequests.count {
+                            it.path == "/api/v1/marketplace/connections/conn_slack_1/probe" ||
+                                it.path == "/api/v1/marketplace/connections/conn_slack_1/diagnose"
+                        } >= 2
                     }
                     Thread.sleep(150L)
                     assertEquals(1, fx2.vm.state.value.localCardsByChat[825L]?.size)
@@ -720,30 +723,30 @@ class E2eV260Tier3PairwiseIntegrationTest {
         val manifest = JSONObject()
             .put("schemaVersion", 1)
             .put("repository", AndroidUpdateValidator.CANONICAL_REPOSITORY)
-            .put("tag", "v2.6.0")
-            .put("version", "2.6.0")
-            .put("versionCode", 20600)
-            .put("apk", "Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk")
+            .put("tag", "v2.7.0")
+            .put("version", "2.7.0")
+            .put("versionCode", 20700)
+            .put("apk", "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
             .put("sha256", "a".repeat(64))
             .put("size", 12_345_678L)
         val assets = JSONArray().put(
             JSONObject()
-                .put("name", "Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk")
-                .put("browser_download_url", "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/Fabushi-Telegram-Mika-v2.6.0-githubRelease.apk")
+                .put("name", "Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
+                .put("browser_download_url", "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-Telegram-Mika-v2.7.0-githubRelease.apk")
                 .put("size", 12_345_678L),
         )
-        assertTrue(AndroidVersion.isNewer("2.6.0", 20600L, "2.5.0", 20500L))
+        assertTrue(AndroidVersion.isNewer("2.7.0", 20700L, "2.5.0", 20500L))
         val candidate = AndroidUpdateValidator.parseReleaseManifest(
             manifest = manifest,
-            expectedTag = "v2.6.0",
+            expectedTag = "v2.7.0",
             currentVersion = "2.5.0",
             currentVersionCode = 20500L,
             assets = assets,
-            notes = "v2.6.0 flagship release",
+            notes = "v2.7.0 flagship release",
             maxApkBytes = 512L * 1024L * 1024L,
         )
-        assertNotNull("Valid canonical v2.6.0 OTA manifest MUST produce update candidate", candidate)
-        assertEquals("2.6.0", candidate!!.version)
+        assertNotNull("Valid canonical v2.7.0 OTA manifest MUST produce update candidate", candidate)
+        assertEquals("2.7.0", candidate!!.version)
 
         // Post-upgrade boot from 2.5.0 auto-shows WhatsNewSheet once
         MockGpuiTelegramServer().use { server ->
@@ -754,7 +757,7 @@ class E2eV260Tier3PairwiseIntegrationTest {
                     fx.loginAndConnect(server)
                     awaitState(fx.vm, description = "WhatsNew auto-shown after upgrade") { it.whatsNewVisible }
                     fx.vm.setWhatsNewVisible(false)
-                    assertEquals("2.6.0", app.telegramPrefs().getString("whats_new_seen_version", null))
+                    assertEquals("2.7.0", app.telegramPrefs().getString("whats_new_seen_version", null))
                 }
             } finally {
                 app.cleanup()

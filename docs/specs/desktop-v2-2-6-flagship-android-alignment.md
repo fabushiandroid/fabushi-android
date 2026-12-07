@@ -1,9 +1,9 @@
 # Desktop v2.2.6+ Flagship Alignment, Zero-Simulation & Native Android Polish (v2.6.0) — Specification
 
-Status: active
+Status: superseded (by `docs/specs/desktop-v2-7-1-fabushi-android-parity.md` — `v2.7.0` / `20700` aligning with `bhrumom/gpui-fabushi@f4dbe5462d` `v2.7.1`)
 Owner: fabushiandroid/fabushi-android maintainers
-Last updated: 2026-12-04
-Related issue/task/PR: Supersedes `docs/specs/desktop-v1-6-6-apple-ios-refactor-and-real-backend.md`, `docs/specs/desktop-v1-6-9-auth-bots-mobile-uiux.md`, and `docs/specs/desktop-v2-1-18-openbot-mobile-parity.md`; aligns `fabushiandroid/fabushi-android` (`v2.5.0` / `20500` -> `v2.6.0` / `20600`) with canonical desktop `bhrumom/gpui-telegram` @ `25fd2165` (`v2.2.6` + `223c2a51` `opencode_core` + `25fd2165` V51 Paid Subscriptions & Metered AI Gateway); preserves active companion contract `docs/specs/global-dandelion-miniapp-contract.md`.
+Last updated: 2026-12-07
+Related issue/task/PR: Superseded by `docs/specs/desktop-v2-7-1-fabushi-android-parity.md`; originally superseded `docs/specs/desktop-v1-6-6-apple-ios-refactor-and-real-backend.md`, `docs/specs/desktop-v1-6-9-auth-bots-mobile-uiux.md`, and `docs/specs/desktop-v2-1-18-openbot-mobile-parity.md`; preserves active companion contract `docs/specs/global-dandelion-miniapp-contract.md`.
 
 ## 1. Context / problem
 

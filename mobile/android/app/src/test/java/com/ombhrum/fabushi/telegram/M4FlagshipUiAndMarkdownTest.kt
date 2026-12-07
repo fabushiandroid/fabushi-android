@@ -459,7 +459,7 @@ class M4FlagshipUiAndMarkdownTest {
     @Test
     fun `W1-02 W1-04 W1-12 end-to-end parseServerMessageJson preserves rawMarkdownText mixed AST long @file ext and mediaGroupId`() {
         val rawMd = """
-            # Release v2.6.0
+            # Release v2.7.0
             Check **bold**, [Safe](https://example.com), ||secret||, @src/Main.kt and @foo/bar.unknownext.
 
             | Name | Value |

@@ -57,7 +57,7 @@ pub fn verify_secret_argon2id(
     Ok(diff == 0)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2190,11 +2190,14 @@ fn handle_server_rpc_inner(
         "sendMessage" => {
             let chat_id = param_i64(params, &["chatId", "chat_id"])
                 .ok_or_else(|| "sendMessage requires numeric 'chatId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &chat_id.to_string(), true, params)?;
             let text_opt = params.get("text").and_then(Value::as_str);
+            let caption_opt = param_str(params, &["caption", "mediaCaption", "media_caption"]);
             let has_media_or_forward = param_val(params, &["content"]).is_some()
                 || param_str(params, &["mediaId", "media_id"]).is_some()
                 || param_i64(params, &["forwardFromMsgId", "forward_from_msg_id"]).is_some();
-            let text_non_empty = text_opt.map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let text_non_empty = text_opt.map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || caption_opt.is_some();
             if !text_non_empty && !has_media_or_forward {
                 return Err(
                     "sendMessage requires non-empty 'text' or 'content'/'mediaId'/'forwardFromMsgId'"
@@ -2206,8 +2209,36 @@ fn handle_server_rpc_inner(
             if let Some(t) = text_opt {
                 body.insert("text".into(), Value::String(t.to_string()));
             }
+            if let Some(cap) = caption_opt {
+                body.insert("caption".into(), Value::String(cap.to_string()));
+            }
             insert_opt_val(&mut body, "entities", params, &["entities"]);
-            insert_opt_val(&mut body, "content", params, &["content"]);
+            if let Some(mut content_val) = param_val(params, &["content"]).cloned() {
+                // Propagate explicit `caption` into MessageContent::{Document,Audio,Photo,Video} data if absent,
+                // never inventing a fake caption from `file_name` (gpui-fabushi v2.6.2 `6c7b35daa0`, Spec R5).
+                if let Some(cap) = caption_opt {
+                    if let Some(obj) = content_val.as_object_mut() {
+                        let is_captionable = obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .map(|t| {
+                                matches!(
+                                    t.to_ascii_lowercase().as_str(),
+                                    "document" | "audio" | "photo" | "video" | "animation" | "media"
+                                )
+                            })
+                            .unwrap_or(false);
+                        if is_captionable {
+                            if let Some(data_obj) = obj.get_mut("data").and_then(Value::as_object_mut) {
+                                data_obj
+                                    .entry("caption".to_string())
+                                    .or_insert_with(|| Value::String(cap.to_string()));
+                            }
+                        }
+                    }
+                }
+                body.insert("content".into(), content_val);
+            }
             insert_opt_str(&mut body, "media_id", params, &["mediaId", "media_id"]);
             if let Some(reply_to) = param_i64(
                 params,
@@ -2255,12 +2286,38 @@ fn handle_server_rpc_inner(
                 params,
                 &["inlineKeyboard", "inline_keyboard"],
             );
+            insert_opt_val(
+                &mut body,
+                "reply_markup",
+                params,
+                &["replyMarkup", "reply_markup"],
+            );
             insert_opt_i64(
                 &mut body,
                 "scheduled_at_ms",
                 params,
                 &["scheduledAtMs", "scheduled_at_ms"],
             );
+            insert_opt_i64(&mut body, "grouped_id", params, &["groupedId", "grouped_id"]);
+            insert_opt_bool(
+                &mut body,
+                "media_spoiler",
+                params,
+                &["mediaSpoiler", "media_spoiler"],
+            );
+            insert_opt_bool(
+                &mut body,
+                "invert_caption",
+                params,
+                &["invertCaption", "invert_caption"],
+            );
+            insert_opt_u64(
+                &mut body,
+                "ttl_seconds",
+                params,
+                &["ttlSeconds", "ttl_seconds"],
+            );
+            insert_opt_i64(&mut body, "effect_id", params, &["effectId", "effect_id"]);
             insert_opt_bool(
                 &mut body,
                 "skip_server_bot_reply",
@@ -2282,6 +2339,7 @@ fn handle_server_rpc_inner(
         "editMessage" => {
             let chat_id = param_i64(params, &["chatId", "chat_id"])
                 .ok_or_else(|| "editMessage requires numeric 'chatId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &chat_id.to_string(), false, params)?;
             let message_id = param_i64(params, &["messageId", "message_id"])
                 .ok_or_else(|| "editMessage requires numeric 'messageId'".to_string())?;
             let text = params
@@ -2443,6 +2501,7 @@ fn handle_server_rpc_inner(
         "setDraft" => {
             let chat_id = param_i64(params, &["chatId", "chat_id"])
                 .ok_or_else(|| "setDraft requires numeric 'chatId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &chat_id.to_string(), false, params)?;
             let text = params.get("text").and_then(Value::as_str).unwrap_or("");
             let topic_id = param_i64(params, &["topicId", "topic_id"]);
             let mut body = Map::new();
@@ -2797,6 +2856,7 @@ fn handle_server_rpc_inner(
                 params,
                 &["isVideoNote", "is_video_note"],
             );
+            insert_opt_str(&mut body, "caption", params, &["caption", "mediaCaption", "media_caption"]);
 
             let mut qs: Vec<String> = Vec::new();
             if let Some(cid) = param_i64(params, &["chatId", "chat_id"]) {
@@ -3891,10 +3951,34 @@ fn handle_server_rpc_inner(
         }
 
         "listMcpGrants" => {
-            let val = authed_http_json(db, params, "GET", "/api/v1/mcp/grants", None, None, 15)?;
-            let grants_arr: Vec<Value> = if let Some(arr) = val.as_array() {
+            let mut val = authed_http_json(db, params, "GET", "/api/v1/mcp/grants", None, None, 15)?;
+            let normalize_grant = |g: &mut Value| {
+                if let Some(obj) = g.as_object_mut() {
+                    if !obj.contains_key("allowed_connector_ids") {
+                        if let Some(camel) = obj.get("allowedConnectorIds").cloned() {
+                            obj.insert("allowed_connector_ids".into(), camel);
+                        } else {
+                            obj.insert("allowed_connector_ids".into(), json!([]));
+                        }
+                    }
+                    if !obj.contains_key("allowed_node_ids") {
+                        if let Some(camel) = obj.get("allowedNodeIds").cloned() {
+                            obj.insert("allowed_node_ids".into(), camel);
+                        } else {
+                            obj.insert("allowed_node_ids".into(), json!([]));
+                        }
+                    }
+                }
+            };
+            let grants_arr: Vec<Value> = if let Some(arr) = val.as_array_mut() {
+                for g in arr.iter_mut() {
+                    normalize_grant(g);
+                }
                 arr.clone()
-            } else if let Some(arr) = val.get("grants").and_then(Value::as_array) {
+            } else if let Some(arr) = val.get_mut("grants").and_then(Value::as_array_mut) {
+                for g in arr.iter_mut() {
+                    normalize_grant(g);
+                }
                 arr.clone()
             } else {
                 Vec::new()
@@ -4122,19 +4206,34 @@ fn handle_server_rpc_inner(
 
         "hermesUsage" => {
             let days = param_u64(params, &["days"]).unwrap_or(7).clamp(1, 365);
-            let mut path = format!("/api/v1/hermes/usage?days={days}");
+            let mut suffix = format!("?days={days}");
             if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
-                path.push_str(&format!("&bot_id={bot_id}"));
+                suffix.push_str(&format!("&bot_id={bot_id}"));
             }
-            authed_http_json(db, params, "GET", &path, None, None, 20)
+            let primary_path = format!("/api/v1/fabushi/usage{suffix}");
+            let primary = authed_http_status_no_wipe(db, params, "GET", &primary_path, None, &[], 20)?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/usage{suffix}");
+                authed_http_status_no_wipe(db, params, "GET", &fb_path, None, &[], 20)?.into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
         }
 
         "hermesCronList" => {
-            let mut path = "/api/v1/hermes/cron".to_string();
-            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
-                path.push_str(&format!("?bot_id={bot_id}"));
+            let suffix = if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
+                format!("?bot_id={bot_id}")
+            } else {
+                String::new()
+            };
+            let primary_path = format!("/api/v1/fabushi/cron{suffix}");
+            let primary = authed_http_status_no_wipe(db, params, "GET", &primary_path, None, &[], 15)?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/cron{suffix}");
+                authed_http_status_no_wipe(db, params, "GET", &fb_path, None, &[], 15)?.into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
             }
-            authed_http_json(db, params, "GET", &path, None, None, 15)
         }
 
         "hermesCronCreate" => {
@@ -4142,88 +4241,195 @@ fn handle_server_rpc_inner(
                 .ok_or_else(|| "hermesCronCreate requires 'name' or 'title'".to_string())?;
             let schedule = param_str(params, &["schedule", "scheduleExpr", "schedule_expr"])
                 .unwrap_or("0 9 * * *");
-            let prompt = param_str(params, &["prompt"])
-                .ok_or_else(|| "hermesCronCreate requires 'prompt'".to_string())?;
+            let prompt_opt = param_str(params, &["prompt"]);
+            let has_v55_exec = param_str(params, &["inlineScript", "inline_script"]).is_some()
+                || param_str(params, &["scriptProgram", "script_program"]).is_some()
+                || param_val(params, &["workflowJson", "workflow_json"]).is_some();
+            if prompt_opt.is_none() && !has_v55_exec {
+                return Err(
+                    "hermesCronCreate requires 'prompt' or V55 script/workflow payload".to_string(),
+                );
+            }
             let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let mut body = json!({
-                "name": name,
-                "title": name,
-                "schedule": schedule,
-                "prompt": prompt,
-                "enabled": enabled,
-            });
-            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
-                body["bot_id"] = json!(bot_id);
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name.to_string()));
+            body.insert("title".into(), Value::String(name.to_string()));
+            body.insert("schedule".into(), Value::String(schedule.to_string()));
+            if let Some(p) = prompt_opt {
+                body.insert("prompt".into(), Value::String(p.to_string()));
             }
-            if let Some(chat_id) = param_i64(params, &["chatId", "chat_id"]) {
-                body["chat_id"] = json!(chat_id);
+            body.insert("enabled".into(), Value::Bool(enabled));
+            insert_opt_u64(&mut body, "bot_id", params, &["botId", "bot_id"]);
+            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
+            insert_opt_str(&mut body, "timezone", params, &["timezone", "tz"]);
+            // Migration V55 workflow/pure-script cron fields
+            insert_opt_str(&mut body, "execution_mode", params, &["executionMode", "execution_mode"]);
+            insert_opt_str(&mut body, "script_program", params, &["scriptProgram", "script_program"]);
+            insert_opt_val(&mut body, "script_args_json", params, &["scriptArgsJson", "script_args_json"]);
+            insert_opt_str(&mut body, "script_cwd", params, &["scriptCwd", "script_cwd"]);
+            insert_opt_str(&mut body, "inline_script", params, &["inlineScript", "inline_script"]);
+            insert_opt_str(&mut body, "interpreter", params, &["interpreter"]);
+            insert_opt_val(&mut body, "workflow_json", params, &["workflowJson", "workflow_json"]);
+
+            let body_val = Value::Object(body);
+            let primary = authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/fabushi/cron",
+                Some(body_val.clone()),
+                &[],
+                15,
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    "/api/v1/hermes/cron",
+                    Some(body_val),
+                    &[],
+                    15,
+                )?
+                .into_result("/api/v1/hermes/cron")
+            } else {
+                primary.into_result("/api/v1/fabushi/cron")
             }
-            authed_http_json(db, params, "POST", "/api/v1/hermes/cron", Some(body), None, 15)
         }
 
-        "hermesCronPatch" => {
+        "hermesCronPatch" | "hermesCronUpdate" => {
             let id = param_str(params, &["id", "jobId", "job_id"])
                 .ok_or_else(|| "hermesCronPatch requires 'id'".to_string())?;
             let encoded = url_encode_path_segment(id);
             let mut body = serde_json::Map::new();
-            if let Some(v) = param_str(params, &["name", "title"]) {
-                body.insert("name".into(), json!(v));
-            }
-            if let Some(v) = param_str(params, &["schedule", "scheduleExpr", "schedule_expr"]) {
-                body.insert("schedule".into(), json!(v));
-            }
-            if let Some(v) = param_str(params, &["prompt"]) {
-                body.insert("prompt".into(), json!(v));
-            }
-            if let Some(v) = params.get("enabled").and_then(Value::as_bool) {
-                body.insert("enabled".into(), json!(v));
-            }
-            if let Some(bot_id) = param_u64(params, &["botId", "bot_id"]) {
-                body.insert("bot_id".into(), json!(bot_id));
-            }
-            authed_http_json(
+            insert_opt_str(&mut body, "name", params, &["name", "title"]);
+            insert_opt_str(&mut body, "schedule", params, &["schedule", "scheduleExpr", "schedule_expr"]);
+            insert_opt_str(&mut body, "prompt", params, &["prompt"]);
+            insert_opt_bool(&mut body, "enabled", params, &["enabled"]);
+            insert_opt_u64(&mut body, "bot_id", params, &["botId", "bot_id"]);
+            insert_opt_str(&mut body, "timezone", params, &["timezone", "tz"]);
+            insert_opt_str(&mut body, "execution_mode", params, &["executionMode", "execution_mode"]);
+            insert_opt_str(&mut body, "script_program", params, &["scriptProgram", "script_program"]);
+            insert_opt_val(&mut body, "script_args_json", params, &["scriptArgsJson", "script_args_json"]);
+            insert_opt_str(&mut body, "script_cwd", params, &["scriptCwd", "script_cwd"]);
+            insert_opt_str(&mut body, "inline_script", params, &["inlineScript", "inline_script"]);
+            insert_opt_str(&mut body, "interpreter", params, &["interpreter"]);
+            insert_opt_val(&mut body, "workflow_json", params, &["workflowJson", "workflow_json"]);
+
+            let body_val = Value::Object(body);
+            let primary_path = format!("/api/v1/fabushi/cron/{encoded}");
+            let primary = authed_http_status_no_wipe(
                 db,
                 params,
                 "PATCH",
-                &format!("/api/v1/hermes/cron/{encoded}"),
-                Some(Value::Object(body)),
-                None,
+                &primary_path,
+                Some(body_val.clone()),
+                &[],
                 15,
-            )
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/cron/{encoded}");
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "PATCH",
+                    &fb_path,
+                    Some(body_val),
+                    &[],
+                    15,
+                )?
+                .into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
         }
 
         "hermesCronDelete" => {
             let id = param_str(params, &["id", "jobId", "job_id"])
                 .ok_or_else(|| "hermesCronDelete requires 'id'".to_string())?;
             let encoded = url_encode_path_segment(id);
-            authed_http_json(
-                db,
-                params,
-                "DELETE",
-                &format!("/api/v1/hermes/cron/{encoded}"),
-                None,
-                None,
-                15,
-            )
+            let primary_path = format!("/api/v1/fabushi/cron/{encoded}");
+            let primary = authed_http_status_no_wipe(db, params, "DELETE", &primary_path, None, &[], 15)?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/cron/{encoded}");
+                authed_http_status_no_wipe(db, params, "DELETE", &fb_path, None, &[], 15)?
+                    .into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
         }
 
         "hermesCronRun" => {
             let id = param_str(params, &["id", "jobId", "job_id"])
                 .ok_or_else(|| "hermesCronRun requires 'id'".to_string())?;
             let encoded = url_encode_path_segment(id);
-            authed_http_json(
+            let primary_path = format!("/api/v1/fabushi/cron/{encoded}/run");
+            let primary = authed_http_status_no_wipe(
                 db,
                 params,
                 "POST",
-                &format!("/api/v1/hermes/cron/{encoded}/run"),
+                &primary_path,
                 Some(json!({})),
-                None,
+                &[],
                 25,
-            )
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/cron/{encoded}/run");
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    &fb_path,
+                    Some(json!({})),
+                    &[],
+                    25,
+                )?
+                .into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
+        }
+
+        "hermesCronHistory" => {
+            let id = param_str(params, &["id", "jobId", "job_id"])
+                .ok_or_else(|| "hermesCronHistory requires 'jobId' or 'id'".to_string())?;
+            let encoded = url_encode_path_segment(id);
+            let limit = param_u64(params, &["limit"]).unwrap_or(20).clamp(1, 200);
+            let primary_path = format!("/api/v1/fabushi/cron/{encoded}/history?limit={limit}");
+            let primary = authed_http_status_no_wipe(db, params, "GET", &primary_path, None, &[], 15)?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/cron/{encoded}/history?limit={limit}");
+                authed_http_status_no_wipe(db, params, "GET", &fb_path, None, &[], 15)?
+                    .into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
         }
 
         "hermesApprovalsList" => {
-            authed_http_json(db, params, "GET", "/api/v1/hermes/approvals", None, None, 15)
+            let primary = authed_http_status_no_wipe(
+                db,
+                params,
+                "GET",
+                "/api/v1/fabushi/approvals",
+                None,
+                &[],
+                15,
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "GET",
+                    "/api/v1/hermes/approvals",
+                    None,
+                    &[],
+                    15,
+                )?
+                .into_result("/api/v1/hermes/approvals")
+            } else {
+                primary.into_result("/api/v1/fabushi/approvals")
+            }
         }
 
         "hermesApprovalDecide" => {
@@ -4240,15 +4446,36 @@ fn handle_server_rpc_inner(
             let decision = param_str(params, &["decision"])
                 .unwrap_or(if approved { "approve" } else { "deny" });
             let encoded = url_encode_path_segment(id);
-            authed_http_json(
+            let mut body = Map::new();
+            body.insert("decision".into(), Value::String(decision.to_string()));
+            body.insert("approved".into(), Value::Bool(approved));
+            insert_opt_str(&mut body, "note", params, &["note", "reason"]);
+            let body_val = Value::Object(body);
+            let primary_path = format!("/api/v1/fabushi/approvals/{encoded}/decide");
+            let primary = authed_http_status_no_wipe(
                 db,
                 params,
                 "POST",
-                &format!("/api/v1/hermes/approvals/{encoded}/decide"),
-                Some(json!({ "decision": decision, "approved": approved })),
-                None,
+                &primary_path,
+                Some(body_val.clone()),
+                &[],
                 15,
-            )
+            )?;
+            if primary.is_not_found_or_not_allowed() {
+                let fb_path = format!("/api/v1/hermes/approvals/{encoded}/decide");
+                authed_http_status_no_wipe(
+                    db,
+                    params,
+                    "POST",
+                    &fb_path,
+                    Some(body_val),
+                    &[],
+                    15,
+                )?
+                .into_result(&fb_path)
+            } else {
+                primary.into_result(&primary_path)
+            }
         }
 
         "tasksList" => {
@@ -4413,8 +4640,10 @@ fn handle_server_rpc_inner(
             insert_opt_bool(&mut body, "silent", params, &["silent"]);
             insert_opt_i64(&mut body, "topic_id", params, &["topicId", "topic_id"]);
 
+            ensure_chat_not_secret_or_destroyed(db, &chat_id, false, params)?;
             let enc = url_encode_path_segment(&chat_id);
-            let primary_path = format!("/api/v1/chats/{enc}/scheduled");
+            // Canonical gpui-fabushi creates scheduled messages via POST /chats/{id}/messages with scheduled_at_ms.
+            let primary_path = format!("/api/v1/chats/{enc}/messages");
             let primary = authed_http_status_no_wipe(
                 db,
                 params,
@@ -4425,7 +4654,7 @@ fn handle_server_rpc_inner(
                 20,
             )?;
             if primary.is_not_found_or_not_allowed() {
-                let fb_path = format!("/api/v1/chats/{enc}/messages");
+                let fb_path = format!("/api/v1/chats/{enc}/scheduled");
                 let fb = authed_http_status_no_wipe(
                     db,
                     params,
@@ -4439,6 +4668,34 @@ fn handle_server_rpc_inner(
             } else {
                 primary.into_result(&primary_path)
             }
+        }
+
+        "updateScheduled" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "updateScheduled requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id", "scheduledId", "scheduled_id"])
+                .ok_or_else(|| "updateScheduled requires 'messageId'".to_string())?;
+            let mut body = Map::new();
+            insert_opt_str(&mut body, "text", params, &["text"]);
+            insert_opt_i64(&mut body, "scheduled_at_ms", params, &["scheduledAtMs", "scheduled_at_ms"]);
+            insert_opt_i64(&mut body, "schedule_date", params, &["scheduleDate", "schedule_date"]);
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            let path = format!("/api/v1/chats/{enc_chat}/scheduled/{enc_msg}");
+            authed_http_status_no_wipe(db, params, "PUT", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "deleteScheduled" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "deleteScheduled requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id", "scheduledId", "scheduled_id"])
+                .ok_or_else(|| "deleteScheduled requires 'messageId'".to_string())?;
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            let path = format!("/api/v1/chats/{enc_chat}/scheduled/{enc_msg}");
+            authed_http_status_no_wipe(db, params, "DELETE", &path, None, &[], 20)?
+                .into_result(&path)
         }
 
         "sendScheduledNow" => {
@@ -4500,9 +4757,403 @@ fn handle_server_rpc_inner(
             authed_http_json(db, params, "GET", "/api/v1/stories", None, None, 15)
         }
 
+        "replyStory" => {
+            let story_id = param_id_string(params, &["storyId", "story_id", "id"])
+                .ok_or_else(|| "replyStory requires 'storyId'".to_string())?;
+            let text = param_str(params, &["text"])
+                .ok_or_else(|| "replyStory requires non-empty 'text'".to_string())?;
+            let mut body = Map::new();
+            body.insert("text".into(), Value::String(text.to_string()));
+            insert_opt_val(&mut body, "entities", params, &["entities"]);
+            let enc = url_encode_path_segment(&story_id);
+            let path = format!("/api/v1/stories/{enc}/reply");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
         "e2eeStatus" => handle_server_e2ee_status(db, params),
         "publishPrekeys" => handle_server_publish_prekeys(db, params),
         "initSecretChat" => handle_server_init_secret_chat(db, params),
+        "acceptSecretChat" => handle_server_accept_secret_chat(db, params),
+        "rekeySecretChat" => handle_server_rekey_secret_chat(db, params),
+        "destroySecretChat" => handle_server_destroy_secret_chat(db, params),
+        "getSecretChat" => handle_server_get_secret_chat(db, params),
+
+        // ====================================================================
+        // Desktop v2.6.0–v2.7.1 IM Parity (`im_parity.rs`, `link_preview.rs`, `bots_miniapps.rs`)
+        // ====================================================================
+        "forwardMessagesBatch" => {
+            let from_cid = param_i64(params, &["fromChatId", "from_chat_id", "sourceChatId", "source_chat_id"])
+                .ok_or_else(|| "forwardMessagesBatch requires numeric 'fromChatId'".to_string())?;
+            let to_cid = param_i64(params, &["toChatId", "to_chat_id", "chatId", "chat_id"])
+                .ok_or_else(|| "forwardMessagesBatch requires numeric 'toChatId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &from_cid.to_string(), false, params)?;
+            ensure_chat_not_secret_or_destroyed(db, &to_cid.to_string(), false, params)?;
+            let mut body = Map::new();
+            body.insert("from_chat_id".into(), json!(from_cid));
+            body.insert("to_chat_id".into(), json!(to_cid));
+            insert_opt_val(&mut body, "message_ids", params, &["messageIds", "message_ids"]);
+            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/messages/forward",
+                Some(Value::Object(body)),
+                &[],
+                20,
+            )?
+            .into_result("/api/v1/messages/forward")
+        }
+
+        "todoToggle" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "todoToggle requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id"])
+                .ok_or_else(|| "todoToggle requires 'messageId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &chat_id, false, params)?;
+            let mut body = Map::new();
+            if let Some(item_id) = param_val(params, &["itemId", "item_id", "id"]) {
+                body.insert("item_id".into(), item_id.clone());
+            } else if let Some(idx) = param_u64(params, &["index"]) {
+                body.insert("index".into(), json!(idx));
+            } else {
+                return Err("todoToggle requires 'itemId' or 'index'".to_string());
+            }
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            let path = format!("/api/v1/chats/{enc_chat}/messages/{enc_msg}/todo/toggle");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "todoAppend" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "todoAppend requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id"])
+                .ok_or_else(|| "todoAppend requires 'messageId'".to_string())?;
+            ensure_chat_not_secret_or_destroyed(db, &chat_id, false, params)?;
+            let mut body = Map::new();
+            insert_opt_val(&mut body, "items", params, &["items"]);
+            insert_opt_str(&mut body, "text", params, &["text"]);
+            insert_opt_str(&mut body, "title", params, &["title"]);
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            let path = format!("/api/v1/chats/{enc_chat}/messages/{enc_msg}/todo/append");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "listPollVoters" => {
+            let poll_id = param_id_string(params, &["pollId", "poll_id", "id"])
+                .ok_or_else(|| "listPollVoters requires 'pollId'".to_string())?;
+            let enc = url_encode_path_segment(&poll_id);
+            let mut qs: Vec<String> = Vec::new();
+            if let Some(opt) = param_id_string(params, &["optionId", "option_id"]) {
+                qs.push(format!("option_id={}", url_encode_query(&opt)));
+            }
+            if let Some(limit) = param_u64(params, &["limit"]) {
+                qs.push(format!("limit={}", limit.clamp(1, 200)));
+            }
+            if let Some(offset) = param_u64(params, &["offset"]) {
+                qs.push(format!("offset={offset}"));
+            }
+            let path = if qs.is_empty() {
+                format!("/api/v1/polls/{enc}/voters")
+            } else {
+                format!("/api/v1/polls/{enc}/voters?{}", qs.join("&"))
+            };
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "listJoinRequests" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listJoinRequests requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            let path = if let Some(status) = param_str(params, &["status"]) {
+                format!(
+                    "/api/v1/chats/{enc}/join-requests?status={}",
+                    url_encode_query(status)
+                )
+            } else {
+                format!("/api/v1/chats/{enc}/join-requests")
+            };
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "approveJoinRequest" | "declineJoinRequest" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| format!("{submethod} requires 'chatId'"))?;
+            let user_id = param_id_string(params, &["userId", "user_id"])
+                .ok_or_else(|| format!("{submethod} requires 'userId'"))?;
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_user = url_encode_path_segment(&user_id);
+            let action = if submethod == "approveJoinRequest" {
+                "approve"
+            } else {
+                "decline"
+            };
+            let path = format!("/api/v1/chats/{enc_chat}/join-requests/{enc_user}/{action}");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(json!({})), &[], 20)?
+                .into_result(&path)
+        }
+
+        "updateChatPermissions" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "updateChatPermissions requires 'chatId'".to_string())?;
+            let mut body = Map::new();
+            insert_opt_val(&mut body, "permissions", params, &["permissions"]);
+            insert_opt_val(&mut body, "banned_rights", params, &["bannedRights", "banned_rights"]);
+            insert_opt_val(
+                &mut body,
+                "default_banned_rights",
+                params,
+                &["defaultBannedRights", "default_banned_rights"],
+            );
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/permissions");
+            authed_http_status_no_wipe(db, params, "PUT", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "restrictChatMember" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "restrictChatMember requires 'chatId'".to_string())?;
+            let user_id = param_id_string(params, &["userId", "user_id"])
+                .ok_or_else(|| "restrictChatMember requires 'userId'".to_string())?;
+            let mut body = Map::new();
+            insert_opt_val(&mut body, "permissions", params, &["permissions"]);
+            insert_opt_val(&mut body, "banned_rights", params, &["bannedRights", "banned_rights"]);
+            insert_opt_i64(&mut body, "until_date_ms", params, &["untilDateMs", "until_date_ms"]);
+            insert_opt_i64(&mut body, "until_date", params, &["untilDate", "until_date"]);
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_user = url_encode_path_segment(&user_id);
+            let path = format!("/api/v1/chats/{enc_chat}/members/{enc_user}/restrict");
+            authed_http_status_no_wipe(db, params, "PUT", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "transferChatOwnership" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "transferChatOwnership requires 'chatId'".to_string())?;
+            let new_owner = param_i64(params, &["newOwnerId", "new_owner_id", "userId", "user_id"])
+                .ok_or_else(|| "transferChatOwnership requires numeric 'newOwnerId'".to_string())?;
+            let mut body = Map::new();
+            body.insert("new_owner_id".into(), json!(new_owner));
+            insert_opt_str(&mut body, "password", params, &["password", "cloudPassword", "cloud_password"]);
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/transfer-ownership");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "listChannelComments" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listChannelComments requires 'chatId'".to_string())?;
+            let msg_id = param_id_string(params, &["messageId", "message_id", "msgId", "msg_id"])
+                .ok_or_else(|| "listChannelComments requires 'messageId'".to_string())?;
+            let enc_chat = url_encode_path_segment(&chat_id);
+            let enc_msg = url_encode_path_segment(&msg_id);
+            let path = format!("/api/v1/chats/{enc_chat}/messages/{enc_msg}/comments");
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "listAdminLog" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listAdminLog requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            let mut qs: Vec<String> = Vec::new();
+            if let Some(q) = param_str(params, &["q", "query"]) {
+                qs.push(format!("q={}", url_encode_query(q)));
+            }
+            if let Some(action) = param_str(params, &["action", "filter"]) {
+                qs.push(format!("action={}", url_encode_query(action)));
+            }
+            if let Some(limit) = param_u64(params, &["limit"]) {
+                qs.push(format!("limit={}", limit.clamp(1, 200)));
+            }
+            if let Some(before) = param_i64(params, &["beforeId", "before_id"]) {
+                qs.push(format!("before_id={before}"));
+            }
+            let path = if qs.is_empty() {
+                format!("/api/v1/chats/{enc}/admin-log")
+            } else {
+                format!("/api/v1/chats/{enc}/admin-log?{}", qs.join("&"))
+            };
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "listBoosts" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listBoosts requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/boosts");
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "createBoost" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "createBoost requires 'chatId'".to_string())?;
+            let mut body = Map::new();
+            insert_opt_u64(&mut body, "slot_id", params, &["slotId", "slot_id"]);
+            insert_opt_u64(&mut body, "duration_days", params, &["durationDays", "duration_days"]);
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/boosts");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "listSavedTags" => {
+            authed_http_status_no_wipe(db, params, "GET", "/api/v1/saved/tags", None, &[], 15)?
+                .into_result("/api/v1/saved/tags")
+        }
+
+        "addSavedTag" => {
+            let tag = param_str(params, &["tag", "emoji"])
+                .ok_or_else(|| "addSavedTag requires 'tag' or 'emoji'".to_string())?;
+            let mut body = Map::new();
+            body.insert("tag".into(), Value::String(tag.to_string()));
+            body.insert("emoji".into(), Value::String(tag.to_string()));
+            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
+            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            insert_opt_str(&mut body, "title", params, &["title"]);
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/saved/tags",
+                Some(Value::Object(body)),
+                &[],
+                15,
+            )?
+            .into_result("/api/v1/saved/tags")
+        }
+
+        "deleteSavedTag" => {
+            let tag = param_str(params, &["tag", "emoji"])
+                .ok_or_else(|| "deleteSavedTag requires 'tag'".to_string())?;
+            let enc = url_encode_path_segment(tag);
+            let path = format!("/api/v1/saved/tags/{enc}");
+            authed_http_status_no_wipe(db, params, "DELETE", &path, None, &[], 15)?
+                .into_result(&path)
+        }
+
+        "markChatUnread" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "markChatUnread requires 'chatId'".to_string())?;
+            let unread = param_bool(params, &["unread", "markedUnread", "marked_unread"]).unwrap_or(true);
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/mark-unread");
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                &path,
+                Some(json!({ "unread": unread, "marked_unread": unread })),
+                &[],
+                15,
+            )?
+            .into_result(&path)
+        }
+
+        "reportContent" => {
+            let reason = param_str(params, &["reason"])
+                .ok_or_else(|| "reportContent requires 'reason'".to_string())?;
+            let mut body = Map::new();
+            body.insert("reason".into(), Value::String(reason.to_string()));
+            insert_opt_str(&mut body, "target_type", params, &["targetType", "target_type"]);
+            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
+            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            insert_opt_i64(&mut body, "user_id", params, &["userId", "user_id"]);
+            insert_opt_str(&mut body, "comment", params, &["comment"]);
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/reports",
+                Some(Value::Object(body)),
+                &[],
+                15,
+            )?
+            .into_result("/api/v1/reports")
+        }
+
+        "listSharedMedia" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "listSharedMedia requires 'chatId'".to_string())?;
+            let enc = url_encode_path_segment(&chat_id);
+            let mut qs: Vec<String> = Vec::new();
+            if let Some(mt) = param_str(params, &["mediaType", "media_type", "type"]) {
+                qs.push(format!("type={}", url_encode_query(mt)));
+            }
+            if let Some(before) = param_i64(params, &["beforeId", "before_id", "offsetId", "offset_id"]) {
+                qs.push(format!("before_id={before}"));
+            }
+            if let Some(limit) = param_u64(params, &["limit"]) {
+                qs.push(format!("limit={}", limit.clamp(1, 200)));
+            }
+            let path = if qs.is_empty() {
+                format!("/api/v1/chats/{enc}/shared_media")
+            } else {
+                format!("/api/v1/chats/{enc}/shared_media?{}", qs.join("&"))
+            };
+            authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?.into_result(&path)
+        }
+
+        "fetchWebpagePreview" => {
+            let url = param_str(params, &["url"])
+                .ok_or_else(|| "fetchWebpagePreview requires 'url'".to_string())?;
+            validate_http_url_with_host(url)?;
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/media/webpage-preview",
+                Some(json!({ "url": url })),
+                &[],
+                20,
+            )?
+            .into_result("/api/v1/media/webpage-preview")
+        }
+
+        "sendChatCallback" => {
+            let chat_id = param_id_string(params, &["chatId", "chat_id"])
+                .ok_or_else(|| "sendChatCallback requires 'chatId'".to_string())?;
+            let callback_data = param_str(params, &["callbackData", "callback_data", "data"])
+                .ok_or_else(|| "sendChatCallback requires non-empty 'callbackData'".to_string())?;
+            let mut body = Map::new();
+            body.insert("callback_data".into(), Value::String(callback_data.to_string()));
+            insert_opt_i64(&mut body, "message_id", params, &["messageId", "message_id"]);
+            let enc = url_encode_path_segment(&chat_id);
+            let path = format!("/api/v1/chats/{enc}/callback");
+            authed_http_status_no_wipe(db, params, "POST", &path, Some(Value::Object(body)), &[], 20)?
+                .into_result(&path)
+        }
+
+        "queryBotInline" => {
+            let bot_username = param_str(params, &["botUsername", "bot_username", "bot"])
+                .ok_or_else(|| "queryBotInline requires 'botUsername'".to_string())?;
+            let query = params
+                .get("query")
+                .or_else(|| params.get("q"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut body = Map::new();
+            body.insert("bot_username".into(), Value::String(bot_username.to_string()));
+            body.insert("query".into(), Value::String(query.to_string()));
+            insert_opt_i64(&mut body, "chat_id", params, &["chatId", "chat_id"]);
+            insert_opt_str(&mut body, "offset", params, &["offset"]);
+            authed_http_status_no_wipe(
+                db,
+                params,
+                "POST",
+                "/api/v1/bots/inline-query",
+                Some(Value::Object(body)),
+                &[],
+                20,
+            )?
+            .into_result("/api/v1/bots/inline-query")
+        }
 
         other => Err(format!("Unsupported telegram.server method: {other}")),
     }
@@ -4695,12 +5346,13 @@ fn handle_marketplace_diagnose(db: &Mutex<Connection>, params: &Value) -> Result
     let conn_id = param_str(params, &["connectionId", "connection_id", "appId", "app_id", "id"])
         .ok_or_else(|| "marketplace.diagnoseConnection requires 'connectionId'".to_string())?;
     let enc = url_encode_path_segment(conn_id);
-    let diag_path = format!("/api/v1/marketplace/connections/{enc}/diagnose");
+    // Canonical gpui-fabushi route is `/probe`; fall back to legacy `/diagnose` only on 404/405.
+    let probe_path = format!("/api/v1/marketplace/connections/{enc}/probe");
     let primary =
-        authed_http_status_no_wipe(db, params, "POST", &diag_path, Some(json!({})), &[], 20)?;
+        authed_http_status_no_wipe(db, params, "POST", &probe_path, Some(json!({})), &[], 20)?;
     let outcome = if primary.is_not_found_or_not_allowed() {
-        let probe_path = format!("/api/v1/marketplace/connections/{enc}/probe");
-        authed_http_status_no_wipe(db, params, "POST", &probe_path, Some(json!({})), &[], 20)?
+        let diag_path = format!("/api/v1/marketplace/connections/{enc}/diagnose");
+        authed_http_status_no_wipe(db, params, "POST", &diag_path, Some(json!({})), &[], 20)?
     } else {
         primary
     };
@@ -4720,59 +5372,59 @@ fn handle_marketplace_reconnect(db: &Mutex<Connection>, params: &Value) -> Resul
     insert_opt_str(&mut body, "refresh_token", params, &["refreshToken", "refresh_token"]);
     insert_opt_str(&mut body, "endpoint", params, &["connectorEndpoint", "url"]);
 
-    let primary_path = format!("/api/v1/marketplace/connections/{enc}/reconnect");
-    let primary = authed_http_status_no_wipe(
-        db,
-        params,
-        "POST",
-        &primary_path,
-        Some(Value::Object(body.clone())),
-        &[],
-        25,
-    )?;
-    let outcome = if primary.is_not_found_or_not_allowed() {
-        let has_direct_cred = param_str(params, &["credential", "apiKey", "connectorEndpoint"]).is_some();
-        if has_direct_cred {
+    let has_direct_cred = param_str(params, &["credential", "apiKey", "connectorEndpoint"]).is_some();
+    let primary = if has_direct_cred {
+        authed_http_status_no_wipe(
+            db,
+            params,
+            "POST",
+            "/api/v1/marketplace/connections/connect",
+            Some(Value::Object(body.clone())),
+            &[],
+            25,
+        )?
+    } else {
+        let connector_raw = param_str(params, &["connector"]).unwrap_or(conn_id);
+        let clean = connector_raw
+            .trim()
+            .strip_prefix("connector:")
+            .unwrap_or(connector_raw.trim());
+        let enc_conn = url_encode_path_segment(clean);
+        let oauth_path = format!("/api/v1/marketplace/oauth/{enc_conn}/start");
+        let oauth_res = authed_http_status_no_wipe(
+            db,
+            params,
+            "POST",
+            &oauth_path,
+            Some(json!({})),
+            &[],
+            25,
+        )?;
+        if oauth_res.is_not_found_or_not_allowed() {
             authed_http_status_no_wipe(
                 db,
                 params,
                 "POST",
                 "/api/v1/marketplace/connections/connect",
-                Some(Value::Object(body)),
+                Some(Value::Object(body.clone())),
                 &[],
                 25,
             )?
         } else {
-            let connector_raw = param_str(params, &["connector"]).unwrap_or(conn_id);
-            let clean = connector_raw
-                .trim()
-                .strip_prefix("connector:")
-                .unwrap_or(connector_raw.trim());
-            let enc_conn = url_encode_path_segment(clean);
-            let oauth_path = format!("/api/v1/marketplace/oauth/{enc_conn}/start");
-            let oauth_res = authed_http_status_no_wipe(
-                db,
-                params,
-                "POST",
-                &oauth_path,
-                Some(json!({})),
-                &[],
-                25,
-            )?;
-            if oauth_res.is_not_found_or_not_allowed() {
-                authed_http_status_no_wipe(
-                    db,
-                    params,
-                    "POST",
-                    "/api/v1/marketplace/connections/connect",
-                    Some(Value::Object(body)),
-                    &[],
-                    25,
-                )?
-            } else {
-                oauth_res
-            }
+            oauth_res
         }
+    };
+    let outcome = if primary.is_not_found_or_not_allowed() {
+        let fb_path = format!("/api/v1/marketplace/connections/{enc}/reconnect");
+        authed_http_status_no_wipe(
+            db,
+            params,
+            "POST",
+            &fb_path,
+            Some(Value::Object(body)),
+            &[],
+            25,
+        )?
     } else {
         primary
     };
@@ -4960,14 +5612,14 @@ fn handle_server_e2ee_status(db: &Mutex<Connection>, params: &Value) -> Result<V
         Ok(crate::e2ee::has_local_device(conn, device_id))
     })?;
 
-    let primary =
-        authed_http_status_no_wipe(db, params, "GET", "/api/v1/e2ee/status", None, &[], 15)?;
+    // Canonical gpui-fabushi server route first (`/api/v1/e2ee/prekeys/count`), fallback to legacy `/api/v1/e2ee/status`.
+    let count_path = format!(
+        "/api/v1/e2ee/prekeys/count?device_id={}",
+        url_encode_query(device_id)
+    );
+    let primary = authed_http_status_no_wipe(db, params, "GET", &count_path, None, &[], 15)?;
     let outcome = if primary.is_not_found_or_not_allowed() {
-        let count_path = format!(
-            "/api/v1/e2ee/prekeys/count?device_id={}",
-            url_encode_query(device_id)
-        );
-        authed_http_status_no_wipe(db, params, "GET", &count_path, None, &[], 15)?
+        authed_http_status_no_wipe(db, params, "GET", "/api/v1/e2ee/status", None, &[], 15)?
     } else {
         primary
     };
@@ -4986,7 +5638,7 @@ fn handle_server_e2ee_status(db: &Mutex<Connection>, params: &Value) -> Result<V
         }));
     }
 
-    let mut val = outcome.into_result("/api/v1/e2ee/status")?;
+    let mut val = outcome.into_result("/api/v1/e2ee/prekeys/count")?;
     if let Some(obj) = val.as_object_mut() {
         obj.entry("supported".to_string()).or_insert(Value::Bool(true));
         obj.entry("available".to_string()).or_insert(Value::Bool(true));
@@ -5164,6 +5816,232 @@ fn handle_server_init_secret_chat(db: &Mutex<Connection>, params: &Value) -> Res
         obj.insert("localSimulation".into(), Value::Bool(false));
         obj.insert("serverBacked".into(), Value::Bool(true));
         obj.insert("responderSessionStored".into(), Value::Bool(false));
+    }
+    Ok(val)
+}
+
+fn ensure_chat_not_secret_or_destroyed(
+    db: &Mutex<Connection>,
+    chat_id_str: &str,
+    allow_encrypted_payload: bool,
+    params: &Value,
+) -> Result<(), String> {
+    let explicit_secret = param_bool(params, &["isSecretChat", "is_secret_chat"]).unwrap_or(false);
+    let (local_secret, local_destroyed) = crate::with_db(db, |conn| {
+        crate::e2ee::init_schema(conn)?;
+        Ok(crate::e2ee::is_secret_or_destroyed_chat(conn, chat_id_str))
+    })?;
+    if local_destroyed {
+        return Err(format!(
+            "E2EE_CHAT_DESTROYED: Secret chat '{chat_id_str}' has been destroyed and scrubbed"
+        ));
+    }
+    if local_secret || explicit_secret {
+        if allow_encrypted_payload {
+            let is_enc = params
+                .get("content")
+                .and_then(|c| c.get("type"))
+                .and_then(Value::as_str)
+                .map(|t| t.eq_ignore_ascii_case("encrypted"))
+                .unwrap_or(false);
+            if is_enc {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "E2EE_PLAINTEXT_FORBIDDEN: Cleartext operations are forbidden on secret chat '{chat_id_str}'"
+        ));
+    }
+    Ok(())
+}
+
+fn handle_server_accept_secret_chat(
+    db: &Mutex<Connection>,
+    params: &Value,
+) -> Result<Value, String> {
+    let chat_id = param_id_string(params, &["chatId", "chat_id"])
+        .ok_or_else(|| "acceptSecretChat requires 'chatId'".to_string())?;
+    let device_id = param_str(params, &["deviceId", "device_id"]).unwrap_or("local-android-device");
+
+    let local_mat = crate::with_db(db, |conn| {
+        crate::e2ee::init_schema(conn)?;
+        if crate::e2ee::is_chat_destroyed(conn, &chat_id) {
+            return Err(format!(
+                "E2EE_CHAT_DESTROYED: Cannot accept destroyed secret chat '{chat_id}'"
+            ));
+        }
+        crate::e2ee::load_or_create_device(conn, device_id)
+    })?;
+    let pub_key_b64 = param_str(params, &["publicKeyB64", "public_key_b64"])
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            base64::engine::general_purpose::STANDARD.encode(local_mat.identity_dh_pub)
+        });
+
+    let mut req_body = Map::new();
+    if let Ok(cid_num) = chat_id.parse::<i64>() {
+        req_body.insert("chat_id".into(), json!(cid_num));
+    } else {
+        req_body.insert("chat_id".into(), Value::String(chat_id));
+    }
+    req_body.insert("public_key_b64".into(), Value::String(pub_key_b64));
+    req_body.insert("device_id".into(), Value::String(device_id.to_string()));
+    insert_opt_str(
+        &mut req_body,
+        "key_fingerprint",
+        params,
+        &["keyFingerprint", "key_fingerprint"],
+    );
+
+    let outcome = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        "/api/v1/secret-chats/accept",
+        Some(Value::Object(req_body)),
+        &[],
+        20,
+    )?;
+    if outcome.status == 404 || outcome.status == 501 {
+        return Err(
+            "E2EE_UNSUPPORTED_BY_SERVER: Server does not support /api/v1/secret-chats/accept"
+                .into(),
+        );
+    }
+    let mut val = outcome.into_result("/api/v1/secret-chats/accept")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("localSimulation".into(), Value::Bool(false));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+    }
+    Ok(val)
+}
+
+fn handle_server_rekey_secret_chat(
+    db: &Mutex<Connection>,
+    params: &Value,
+) -> Result<Value, String> {
+    let chat_id = param_id_string(params, &["chatId", "chat_id"])
+        .ok_or_else(|| "rekeySecretChat requires 'chatId'".to_string())?;
+    let device_id = param_str(params, &["deviceId", "device_id"]).unwrap_or("local-android-device");
+
+    let local_mat = crate::with_db(db, |conn| {
+        crate::e2ee::init_schema(conn)?;
+        if crate::e2ee::is_chat_destroyed(conn, &chat_id) {
+            return Err(format!(
+                "E2EE_CHAT_DESTROYED: Cannot rekey destroyed secret chat '{chat_id}'"
+            ));
+        }
+        crate::e2ee::load_or_create_device(conn, device_id)
+    })?;
+    let pub_key_b64 = param_str(params, &["publicKeyB64", "public_key_b64"])
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            base64::engine::general_purpose::STANDARD.encode(local_mat.signed_prekey_pub)
+        });
+
+    let mut req_body = Map::new();
+    if let Ok(cid_num) = chat_id.parse::<i64>() {
+        req_body.insert("chat_id".into(), json!(cid_num));
+    } else {
+        req_body.insert("chat_id".into(), Value::String(chat_id));
+    }
+    req_body.insert("public_key_b64".into(), Value::String(pub_key_b64));
+    insert_opt_str(
+        &mut req_body,
+        "key_fingerprint",
+        params,
+        &["keyFingerprint", "key_fingerprint"],
+    );
+
+    let outcome = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        "/api/v1/secret-chats/rekey",
+        Some(Value::Object(req_body)),
+        &[],
+        20,
+    )?;
+    if outcome.status == 404 || outcome.status == 501 {
+        return Err(
+            "E2EE_UNSUPPORTED_BY_SERVER: Server does not support /api/v1/secret-chats/rekey".into(),
+        );
+    }
+    let mut val = outcome.into_result("/api/v1/secret-chats/rekey")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("localSimulation".into(), Value::Bool(false));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+    }
+    Ok(val)
+}
+
+fn handle_server_destroy_secret_chat(
+    db: &Mutex<Connection>,
+    params: &Value,
+) -> Result<Value, String> {
+    let chat_id = param_id_string(params, &["chatId", "chat_id"])
+        .ok_or_else(|| "destroySecretChat requires 'chatId'".to_string())?;
+    let mut req_body = Map::new();
+    if let Ok(cid_num) = chat_id.parse::<i64>() {
+        req_body.insert("chat_id".into(), json!(cid_num));
+    } else {
+        req_body.insert("chat_id".into(), Value::String(chat_id.clone()));
+    }
+
+    let outcome = authed_http_status_no_wipe(
+        db,
+        params,
+        "POST",
+        "/api/v1/secret-chats/destroy",
+        Some(Value::Object(req_body)),
+        &[],
+        20,
+    )?;
+    // Always persist destroyed tombstone & scrub local keys/plaintext on 2xx or 404 already-gone.
+    let should_scrub = (200..300).contains(&outcome.status) || outcome.status == 404;
+    if should_scrub {
+        crate::with_db(db, |conn| {
+            crate::e2ee::mark_chat_destroyed_and_scrub(conn, &chat_id, Some("user_destroyed"))
+        })?;
+    }
+    if outcome.status == 404 || outcome.status == 501 {
+        return Ok(json!({
+            "destroyed": true,
+            "chat_id": chat_id,
+            "localScrubbed": true,
+            "serverBacked": false,
+            "httpStatus": outcome.status,
+        }));
+    }
+    let mut val = outcome.into_result("/api/v1/secret-chats/destroy")?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("destroyed".to_string()).or_insert(Value::Bool(true));
+        obj.insert("localScrubbed".into(), Value::Bool(true));
+        obj.insert("serverBacked".into(), Value::Bool(true));
+    }
+    Ok(val)
+}
+
+fn handle_server_get_secret_chat(db: &Mutex<Connection>, params: &Value) -> Result<Value, String> {
+    let chat_id = param_id_string(params, &["chatId", "chat_id"])
+        .ok_or_else(|| "getSecretChat requires 'chatId'".to_string())?;
+    let enc = url_encode_path_segment(&chat_id);
+    let path = format!("/api/v1/secret-chats/{enc}");
+    let outcome = authed_http_status_no_wipe(db, params, "GET", &path, None, &[], 15)?;
+    let mut val = outcome.into_result(&path)?;
+    let state_destroyed = val
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| s.eq_ignore_ascii_case("destroyed"))
+        .unwrap_or(false);
+    if state_destroyed {
+        let _ = crate::with_db(db, |conn| {
+            crate::e2ee::mark_chat_destroyed_and_scrub(conn, &chat_id, Some("server_destroyed"))
+        });
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("serverBacked".into(), Value::Bool(true));
+        obj.insert("localSimulation".into(), Value::Bool(false));
     }
     Ok(val)
 }
@@ -6110,6 +6988,26 @@ fn desktop_http_bytes_status_capped(
             })
         }
         Err(ureq::Error::Transport(tr)) => Err(format!("SERVER_UNREACHABLE: {tr}")),
+    }
+}
+
+pub(crate) fn download_bytes_optional_auth(
+    db: &Mutex<Connection>,
+    params: &Value,
+    path: &str,
+    max_bytes: u64,
+    read_timeout_secs: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let (ep, tok) = crate::with_db(db, |conn| {
+        init_schema(conn)?;
+        Ok(optional_server_auth(conn, params))
+    })?;
+    let url = format!("{}{}", ep.trim_end_matches('/'), path);
+    match desktop_http_bytes_status_capped(&url, tok.as_deref(), max_bytes, read_timeout_secs)? {
+        MediaBytesOutcome::Ok { bytes, mime_type } => Ok((bytes, mime_type)),
+        MediaBytesOutcome::HttpError { status, detail } => {
+            Err(format!("HTTP {status}: {}", detail.trim()))
+        }
     }
 }
 

@@ -175,7 +175,7 @@ fun TelegramIcon(
             TelegramGlyph.MOON -> {
                 val p = Path().apply {
                     arcTo(Rect(w * 0.18f, h * 0.18f, w * 0.82f, h * 0.82f), 35f, 260f, false)
-                    quadraticBezierTo(w * 0.42f, h * 0.52f, w * 0.76f, h * 0.68f)
+                    quadraticTo(w * 0.42f, h * 0.52f, w * 0.76f, h * 0.68f)
                     close()
                 }
                 drawPath(p, tint)
@@ -212,8 +212,8 @@ fun TelegramIcon(
                     moveTo(w * 0.50f, h * 0.14f)
                     lineTo(w * 0.80f, h * 0.27f)
                     lineTo(w * 0.80f, h * 0.52f)
-                    quadraticBezierTo(w * 0.80f, h * 0.76f, w * 0.50f, h * 0.88f)
-                    quadraticBezierTo(w * 0.20f, h * 0.76f, w * 0.20f, h * 0.52f)
+                    quadraticTo(w * 0.80f, h * 0.76f, w * 0.50f, h * 0.88f)
+                    quadraticTo(w * 0.20f, h * 0.76f, w * 0.20f, h * 0.52f)
                     lineTo(w * 0.20f, h * 0.27f)
                     close()
                 }
@@ -383,11 +383,11 @@ fun TelegramIcon(
                     lineTo(w * 0.38f, h * 0.20f)
                     lineTo(w * 0.44f, h * 0.38f)
                     lineTo(w * 0.35f, h * 0.47f)
-                    quadraticBezierTo(w * 0.44f, h * 0.60f, w * 0.56f, h * 0.67f)
+                    quadraticTo(w * 0.44f, h * 0.60f, w * 0.56f, h * 0.67f)
                     lineTo(w * 0.65f, h * 0.58f)
                     lineTo(w * 0.82f, h * 0.64f)
                     lineTo(w * 0.82f, h * 0.78f)
-                    quadraticBezierTo(w * 0.42f, h * 0.84f, w * 0.20f, h * 0.26f)
+                    quadraticTo(w * 0.42f, h * 0.84f, w * 0.20f, h * 0.26f)
                     close()
                 }
                 drawPath(p, tint, style = stroke)
@@ -469,10 +469,10 @@ fun TelegramIcon(
             TelegramGlyph.HERMES_SPARK -> {
                 val star = Path().apply {
                     moveTo(w * 0.50f, h * 0.12f)
-                    quadraticBezierTo(w * 0.52f, h * 0.48f, w * 0.88f, h * 0.50f)
-                    quadraticBezierTo(w * 0.52f, h * 0.52f, w * 0.50f, h * 0.88f)
-                    quadraticBezierTo(w * 0.48f, h * 0.52f, w * 0.12f, h * 0.50f)
-                    quadraticBezierTo(w * 0.48f, h * 0.48f, w * 0.50f, h * 0.12f)
+                    quadraticTo(w * 0.52f, h * 0.48f, w * 0.88f, h * 0.50f)
+                    quadraticTo(w * 0.52f, h * 0.52f, w * 0.50f, h * 0.88f)
+                    quadraticTo(w * 0.48f, h * 0.52f, w * 0.12f, h * 0.50f)
+                    quadraticTo(w * 0.48f, h * 0.48f, w * 0.50f, h * 0.12f)
                     close()
                 }
                 drawPath(star, tint, style = stroke)
@@ -519,7 +519,7 @@ fun TelegramIcon(
                 drawPath(p, tint, style = stroke)
                 val curve = Path().apply {
                     moveTo(w * 0.20f, h * 0.46f)
-                    quadraticBezierTo(w * 0.78f, h * 0.46f, w * 0.82f, h * 0.78f)
+                    quadraticTo(w * 0.78f, h * 0.46f, w * 0.82f, h * 0.78f)
                 }
                 drawPath(curve, tint, style = stroke)
             }
@@ -533,7 +533,7 @@ fun TelegramIcon(
                 drawPath(p, tint, style = stroke)
                 val curve = Path().apply {
                     moveTo(w * 0.80f, h * 0.46f)
-                    quadraticBezierTo(w * 0.22f, h * 0.46f, w * 0.18f, h * 0.78f)
+                    quadraticTo(w * 0.22f, h * 0.46f, w * 0.18f, h * 0.78f)
                 }
                 drawPath(curve, tint, style = stroke)
             }
@@ -1272,7 +1272,7 @@ fun ClothGhostAvatarAndroid(
                     val xRight = left + segment * index
                     val xLeft = xRight - segment
                     val local = phase + index * 0.9f
-                    quadraticBezierTo(
+                    quadraticTo(
                         (xLeft + xRight) / 2f,
                         hem + h * 0.12f + sin(local) * wave,
                         xLeft,

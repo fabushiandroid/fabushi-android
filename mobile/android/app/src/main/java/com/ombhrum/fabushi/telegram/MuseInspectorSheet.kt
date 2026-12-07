@@ -102,6 +102,14 @@ internal fun MuseInspectorSheet(
     onOpenContextUsage: () -> Unit = {},
     onStartNewChat: () -> Unit = {},
     onOpenUsageReport: () -> Unit = {},
+    integrationsState: IntegrationsUiState = IntegrationsUiState(),
+    onForkSession: (String) -> Unit = {},
+    onDiffSession: (String) -> Unit = {},
+    onRevertSession: (String) -> Unit = {},
+    onUnrevertSession: (String) -> Unit = {},
+    onShareSession: (String) -> Unit = {},
+    onSetSessionMode: (String, String) -> Unit = { _, _ -> },
+    onSetSessionGoal: (String, String) -> Unit = { _, _ -> },
 ) {
     if (!visible) return
     val palette = LocalTelegramPalette.current
@@ -217,7 +225,7 @@ internal fun MuseInspectorSheet(
                     isBot = isBotChat,
                     botActivityActive = liveBotStatus != null && !editingAvatar,
                     plushState = if (editingAvatar) PlushState.IDLE else PlushState.fromBotExecutionState(chat.botExecutionState),
-                    ringKind = SidebarPlushRingKind.RAISED,
+                    ringKind = null,
                 )
                 if (fabushiBot != null && botIdKey.isNotBlank()) {
                     Box(
@@ -284,7 +292,7 @@ internal fun MuseInspectorSheet(
                 )
             }
 
-            // OpenBot Mobile + Desktop v2.1.17 quick action bar for Bot chats
+            // OpenBot Mobile + Desktop v2.1.17 quick action bar + R12 Session Controls for Bot chats
             if (isBotChat) {
                 Spacer(Modifier.height(10.dp))
                 Row(
@@ -324,6 +332,147 @@ internal fun MuseInspectorSheet(
                                     fontWeight = FontWeight.Medium,
                                 )
                             }
+                        }
+                    }
+                }
+
+                // R12: Session Controls (Fork / Diff / Revert / Unrevert / Share / Mode / Goal)
+                var goalDraft by remember(chat.id) { mutableStateOf("") }
+                var selectedSessionMode by remember(chat.id) { mutableStateOf("code") }
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.cardBg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("muse-session-controls-card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "Session Controls" else "会话工作流控制",
+                            color = palette.secondaryText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                (if (strings.isEnglish) "Fork" else "分支") to { onForkSession(chat.id) },
+                                (if (strings.isEnglish) "Diff" else "差异") to { onDiffSession(chat.id) },
+                                (if (strings.isEnglish) "Revert" else "回退") to { onRevertSession(chat.id) },
+                                (if (strings.isEnglish) "Share" else "分享") to { onShareSession(chat.id) },
+                            ).forEach { (label, action) ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = palette.inputBg,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = action),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(label, color = palette.primaryAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf("code", "plan", "ask").forEach { mode ->
+                                val active = selectedSessionMode == mode
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (active) palette.primaryAccent else palette.inputBg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            selectedSessionMode = mode
+                                            onSetSessionMode(chat.id, mode)
+                                        },
+                                ) {
+                                    Text(
+                                        text = mode.uppercase(Locale.ROOT),
+                                        color = if (active) Color.White else palette.secondaryText,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = if (strings.isEnglish) "Unrevert" else "取消回退",
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onUnrevertSession(chat.id) }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = goalDraft,
+                                onValueChange = { goalDraft = it },
+                                placeholder = { Text(if (strings.isEnglish) "Set session goal…" else "设置会话目标…", fontSize = 12.sp) },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = palette.primaryText,
+                                    unfocusedTextColor = palette.primaryText,
+                                    cursorColor = palette.searchCursorColor,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                enabled = goalDraft.isNotBlank(),
+                                onClick = {
+                                    onSetSessionGoal(chat.id, goalDraft.trim())
+                                    goalDraft = ""
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                            ) {
+                                Text(if (strings.isEnglish) "Goal" else "设定", fontSize = 11.sp)
+                            }
+                        }
+                        if (!integrationsState.lastSessionShareUrl.isNullOrBlank()) {
+                            val shareUrl = integrationsState.lastSessionShareUrl
+                            Text(
+                                text = (if (strings.isEnglish) "Share link: " else "分享链接：") + shareUrl,
+                                color = palette.primaryAccent,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clickable {
+                                    copyToClipboard(context, shareUrl)
+                                    onToast(if (strings.isEnglish) "Copied share link" else "已复制分享链接")
+                                },
+                            )
+                        }
+                        if (!integrationsState.lastSessionOpOutput.isNullOrBlank()) {
+                            Text(
+                                text = integrationsState.lastSessionOpOutput,
+                                color = palette.secondaryText,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

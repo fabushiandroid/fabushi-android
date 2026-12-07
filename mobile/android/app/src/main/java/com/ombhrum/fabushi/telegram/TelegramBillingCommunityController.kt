@@ -77,6 +77,7 @@ internal class TelegramBillingCommunityController(
     private var catalogMusicPlayer: MediaPlayer? = null
     private var catalogMusicPrepared: Boolean = false
     private var catalogMusicTickerJob: Job? = null
+    private var communityLiveRefreshJob: Job? = null
     private val catalogMusicPlaybackEpoch = AtomicLong(0L)
 
     fun onAccountReset() {
@@ -84,6 +85,8 @@ internal class TelegramBillingCommunityController(
         communityEpoch.incrementAndGet()
         contentHubEpoch.incrementAndGet()
         themesEpoch.incrementAndGet()
+        communityLiveRefreshJob?.cancel()
+        communityLiveRefreshJob = null
         stopCatalogMusicPlayback(clearState = true)
     }
 
@@ -282,8 +285,46 @@ internal class TelegramBillingCommunityController(
                     }
                     Result.failure(IllegalStateException(reason))
                 } else {
+                    val subObj = payload.optJSONObject("subscription")
+                    val verifiedPlanId = payload.optStrictString("planId")
+                        ?: payload.optStrictString("plan_id")
+                        ?: payload.optStrictString("activePlanId")
+                        ?: payload.optStrictString("active_plan_id")
+                        ?: subObj?.optStrictString("planId")
+                        ?: subObj?.optStrictString("plan_id")
+                    val verifiedStatus = payload.optStrictString("subscriptionStatus")
+                        ?: payload.optStrictString("subscription_status")
+                        ?: subObj?.optStrictString("status")
+                        ?: if (!verifiedPlanId.isNullOrBlank()) "active" else null
+                    val verifiedSeats = payload.optInt("seats", subObj?.optInt("seats", 0) ?: 0).takeIf { it > 0 }
+                    val updatedCreditBalance = parseOptionalCentsOrMicros(
+                        payload,
+                        centKeys = listOf("creditBalanceCents", "credit_balance_cents", "balanceCents", "balance_cents"),
+                        microKeys = listOf("creditBalanceMicros", "credit_balance_micros"),
+                    )
+                    val creditsDelta = parseOptionalCentsOrMicros(
+                        payload,
+                        centKeys = listOf("creditsAddedCents", "credits_added_cents", "creditDeltaCents", "credit_delta_cents"),
+                        microKeys = listOf("creditsAddedMicros", "credits_added_micros"),
+                    )
                     state.update { cur ->
-                        cur.copy(billingState = cur.billingState.copy(error = null, lastMessage = "Google Play 订单校验成功"))
+                        val prevBilling = cur.billingState
+                        val nextBalance = when {
+                            updatedCreditBalance != null -> updatedCreditBalance
+                            creditsDelta != null && creditsDelta > 0L -> prevBilling.creditBalanceCents + creditsDelta
+                            else -> prevBilling.creditBalanceCents
+                        }
+                        cur.copy(
+                            billingState = prevBilling.copy(
+                                activePlanId = verifiedPlanId ?: prevBilling.activePlanId,
+                                subscriptionStatus = verifiedStatus ?: prevBilling.subscriptionStatus,
+                                seats = verifiedSeats ?: prevBilling.seats,
+                                creditBalanceCents = nextBalance,
+                                error = null,
+                                lastMessage = "Google Play 订单校验成功",
+                                lastSyncedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
                     }
                     refreshBillingOverview()
                     Result.success(payload)
@@ -725,12 +766,239 @@ internal class TelegramBillingCommunityController(
         }
     }
 
+    fun openBillingPortal() {
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { rpc("billing.portal", JSONObject()) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val url = resp.optStrictString("url")
+                    ?: resp.optStrictString("portalUrl")
+                    ?: resp.optStrictString("portal_url")
+                if (url != null) {
+                    state.update { cur ->
+                        cur.copy(
+                            billingState = cur.billingState.copy(
+                                billingPortalUrl = url,
+                                lastCheckoutUrl = url,
+                                error = null,
+                                lastMessage = "已创建 Stripe 计费管理门户会话",
+                            ),
+                        )
+                    }
+                } else {
+                    onBanner("计费门户未返回有效链接")
+                }
+            }.onFailure { err ->
+                state.update { cur ->
+                    cur.copy(billingState = cur.billingState.copy(error = err.message ?: "计费门户暂不可用"))
+                }
+                onBanner("打开计费门户失败：${err.message ?: "503 stripe_not_configured"}")
+            }
+        }
+    }
+
+    fun refreshGoUsage() {
+        val capturedGen = generationFence.currentGeneration
+        state.update { cur ->
+            cur.copy(billingState = cur.billingState.copy(goUsageLoading = true, goUsageError = null))
+        }
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { rpc("billing.goUsage", JSONObject()) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val usageObj = resp.optJSONObject("usage") ?: resp
+                val windows = parseAllowanceWindows(usageObj)
+                val summary = usageObj.optStrictString("summary")
+                    ?: if (windows.isNotEmpty()) {
+                        windows.joinToString(" · ") { w ->
+                            "${w.windowName}: ${(w.fraction * 100f).toInt()}%"
+                        }
+                    } else {
+                        "Go 用量已同步"
+                    }
+                state.update { cur ->
+                    cur.copy(
+                        billingState = cur.billingState.copy(
+                            goUsageLoading = false,
+                            goUsageError = null,
+                            goUsageWindows = windows,
+                            goUsageSummary = summary,
+                            allowanceWindows = if (windows.isNotEmpty()) windows else cur.billingState.allowanceWindows,
+                            lastSyncedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                state.update { cur ->
+                    cur.copy(
+                        billingState = cur.billingState.copy(
+                            goUsageLoading = false,
+                            goUsageError = err.message ?: "Go 用量拉取失败",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     // ========================================================================
-    // 2. Bluesky / AT Protocol Fused Community (16 `community.*` RPCs)
+    // 2. Bluesky / AT Protocol Fused Community (19 `community.*` RPCs, R13)
     // ========================================================================
 
     fun setCommunityTheme(mode: CommunityThemeMode) {
         state.update { it.copy(communityState = it.communityState.copy(themeMode = mode)) }
+    }
+
+    fun selectCommunityTab(tab: String) {
+        val clean = tab.trim().lowercase().ifBlank { "discover" }
+        state.update { cur -> cur.copy(communityState = cur.communityState.copy(activeTab = clean)) }
+        when (clean) {
+            "communities" -> loadCommunityFeed(tab = "communities")
+            "following" -> loadCommunityFeed(tab = "following")
+            "trending" -> {
+                refreshCommunityTrendingAndAlgoPrefs()
+                loadCommunityFeed(tab = "discover", sort = "trending")
+            }
+            else -> loadCommunityFeed(tab = clean)
+        }
+    }
+
+    fun refreshCommunityTrendingAndAlgoPrefs() {
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val (prefsRes, trendingRes) = withContext(Dispatchers.IO) {
+                Pair(
+                    rpc("community.getAlgoPrefs", JSONObject()),
+                    rpc("community.getTrending", JSONObject().put("limit", 20)),
+                )
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val parsedPrefs = prefsRes.getOrNull()?.let(::parseCommunityAlgoPrefs)
+            val parsedTrending = trendingRes.getOrNull()?.let(::parseCommunityTrending)
+            state.update { cur ->
+                cur.copy(
+                    communityAlgoPrefs = parsedPrefs ?: cur.communityAlgoPrefs,
+                    communityTrending = parsedTrending ?: cur.communityTrending,
+                )
+            }
+        }
+    }
+
+    fun updateCommunityAlgoPrefs(prefs: CommunityAlgoPrefsUi) {
+        val capturedGen = generationFence.currentGeneration
+        state.update { cur -> cur.copy(communityAlgoPrefs = prefs) }
+        scope.launch {
+            val payload = JSONObject()
+                .put("recency_weight", prefs.recencyWeight.toDouble())
+                .put("engagement_weight", prefs.engagementWeight.toDouble())
+                .put("following_boost", prefs.followingBoost.toDouble())
+                .put("hide_bots", prefs.hideBots)
+                .put("hide_reposts", prefs.hideReposts)
+                .put("preferred_topics", JSONArray(prefs.preferredTopics))
+                .put("muted_keywords", JSONArray(prefs.mutedKeywords))
+            val res = withContext(Dispatchers.IO) { rpc("community.putAlgoPrefs", payload) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                val updated = parseCommunityAlgoPrefs(resp)
+                state.update { cur ->
+                    cur.copy(
+                        communityAlgoPrefs = updated,
+                        toastBanner = "已保存社区推荐算法偏好",
+                    )
+                }
+            }.onFailure { err ->
+                onBanner("更新社区算法偏好失败：${err.message ?: "网络异常"}")
+            }
+        }
+    }
+
+    fun onCommunityLiveEvent(
+        eventKind: String,
+        communityId: String? = null,
+        postId: String? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val capturedGen = generationFence.currentGeneration
+        state.update { cur ->
+            cur.copy(
+                communityState = cur.communityState.copy(
+                    liveEventCount = cur.communityState.liveEventCount + 1,
+                    lastLiveEventAtMs = timestampMs,
+                ),
+            )
+        }
+        // Debounced live refresh of active community feed / thread
+        communityLiveRefreshJob?.cancel()
+        communityLiveRefreshJob = scope.launch {
+            delay(400L)
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            val snap = state.value
+            val activeTab = snap.communityState.activeTab
+            val feedUri = communityId?.takeIf { it.isNotBlank() } ?: snap.communityState.activeFeedUri
+            if (snap.subScreen == TelegramSubScreen.COMMUNITY || snap.communityState.posts.isNotEmpty()) {
+                loadCommunityFeed(
+                    feedUri = feedUri,
+                    tab = if (activeTab == "communities") "communities" else null,
+                )
+            }
+            val activeThreadRoot = snap.communityState.activeThreadPosts.firstOrNull()?.uri
+            if (!activeThreadRoot.isNullOrBlank() && (postId == null || activeThreadRoot.contains(postId) || eventKind.contains("comment", ignoreCase = true))) {
+                loadPostThread(activeThreadRoot)
+            }
+        }
+    }
+
+    private fun parseCommunityAlgoPrefs(resp: JSONObject): CommunityAlgoPrefsUi {
+        val o = resp.optJSONObject("prefs") ?: resp.optJSONObject("algo_prefs") ?: resp
+        val topics = buildList {
+            val arr = o.optJSONArray("preferred_topics") ?: o.optJSONArray("preferredTopics")
+            if (arr != null) for (i in 0 until arr.length()) arr.optNonNullString(i).takeIf { it.isNotBlank() }?.let(::add)
+        }
+        val muted = buildList {
+            val arr = o.optJSONArray("muted_keywords") ?: o.optJSONArray("mutedKeywords")
+            if (arr != null) for (i in 0 until arr.length()) arr.optNonNullString(i).takeIf { it.isNotBlank() }?.let(::add)
+        }
+        return CommunityAlgoPrefsUi(
+            recencyWeight = o.optDouble("recency_weight", o.optDouble("recencyWeight", 0.5)).toFloat().coerceIn(0f, 1f),
+            engagementWeight = o.optDouble("engagement_weight", o.optDouble("engagementWeight", 0.5)).toFloat().coerceIn(0f, 1f),
+            followingBoost = o.optDouble("following_boost", o.optDouble("followingBoost", 0.5)).toFloat().coerceIn(0f, 1f),
+            hideBots = o.optBoolean("hide_bots", o.optBoolean("hideBots", false)),
+            hideReposts = o.optBoolean("hide_reposts", o.optBoolean("hideReposts", false)),
+            preferredTopics = topics,
+            mutedKeywords = muted,
+        )
+    }
+
+    private fun parseCommunityTrending(resp: JSONObject): List<CommunityTrendingItem> {
+        val arr = resp.optJSONArray("topics")
+            ?: resp.optJSONArray("trending")
+            ?: resp.optJSONArray("items")
+            ?: resp.optJSONArray("posts")
+            ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val topic = o.optStrictString("topic")
+                    ?: o.optStrictString("tag")
+                    ?: o.optStrictString("title")
+                    ?: o.optStrictString("name")
+                    ?: o.optStrictString("text")?.take(48)
+                    ?: continue
+                val id = o.optStrictString("id") ?: o.optStrictString("uri") ?: "trend-$i"
+                add(
+                    CommunityTrendingItem(
+                        id = id,
+                        topic = topic,
+                        displayName = o.optStrictString("display_name") ?: o.optStrictString("displayName") ?: topic,
+                        postCount = o.optInt("post_count", o.optInt("postCount", o.optInt("count", 0))).coerceAtLeast(0),
+                        summary = o.optStrictString("summary") ?: o.optStrictString("description") ?: "",
+                        category = o.optStrictString("category") ?: "",
+                        postUri = o.optStrictString("uri") ?: o.optStrictString("post_uri"),
+                    ),
+                )
+            }
+        }
     }
 
     fun refreshCommunityFeeds() {
@@ -1981,6 +2249,14 @@ internal class TelegramBillingCommunityController(
     }
 
     fun sendScheduledMessage(chatId: String, text: String, scheduledAtMs: Long, sendWhenOnline: Boolean = false) {
+        val chat = state.value.chats.firstOrNull { it.id == chatId }
+        if (chat?.isSecretChat == true) {
+            onBanner(
+                if (chat.secretChatState == "destroyed") "Secret chat destroyed — messages scrubbed"
+                else "E2EE_PLAINTEXT_FORBIDDEN: 加密聊天不支持明文定时发送",
+            )
+            return
+        }
         val numericId = chatId.toLongOrNull() ?: return
         val capturedGen = generationFence.currentGeneration
         scope.launch {
@@ -1995,6 +2271,51 @@ internal class TelegramBillingCommunityController(
                 onBanner("已排期定时发送消息")
                 refreshScheduledMessages(chatId)
             }.onFailure { err -> onBanner("创建定时消息失败：${err.message}") }
+        }
+    }
+
+    fun updateScheduledMessage(chatId: String, msgId: String, text: String?, scheduleAtMs: Long?) {
+        val chat = state.value.chats.firstOrNull { it.id == chatId }
+        if (chat?.isSecretChat == true) {
+            onBanner("E2EE_PLAINTEXT_FORBIDDEN: 加密聊天不支持修改明文定时消息")
+            return
+        }
+        val numericId = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject()
+                .put("chatId", numericId)
+                .put("messageId", msgId.toLongOrNull() ?: msgId)
+            text?.let { params.put("text", it) }
+            scheduleAtMs?.let {
+                params.put("scheduled_at_ms", it)
+                params.put("scheduledAtMs", it)
+            }
+            val res = withContext(Dispatchers.IO) { rpc("telegram.server.updateScheduled", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                onBanner("已更新定时消息")
+                refreshScheduledMessages(chatId)
+            }.onFailure { err -> onBanner("更新定时消息失败：${err.message}") }
+        }
+    }
+
+    fun deleteScheduledMessage(chatId: String, msgId: String) {
+        val numericId = chatId.toLongOrNull() ?: return
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject()
+                .put("chatId", numericId)
+                .put("messageId", msgId.toLongOrNull() ?: msgId)
+            val res = withContext(Dispatchers.IO) { rpc("telegram.server.deleteScheduled", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                state.update { cur ->
+                    val remaining = cur.scheduledMessagesByChat[chatId].orEmpty().filterNot { it.id == msgId }
+                    cur.copy(scheduledMessagesByChat = cur.scheduledMessagesByChat + (chatId to remaining))
+                }
+                onBanner("已取消定时消息")
+            }.onFailure { err -> onBanner("取消定时消息失败：${err.message}") }
         }
     }
 
@@ -2493,6 +2814,30 @@ internal class TelegramBillingCommunityController(
         val allowEmbed = postObj.optBoolean("allowEmbed", !pwiHidden)
         val allowTranslate = postObj.optBoolean("allowTranslate", !pwiHidden)
 
+        val authorDid = author?.optNullableString("did") ?: postObj.optNullableString("authorDid") ?: ""
+        val rawAuthorId = author?.optNullableString("id")
+            ?: postObj.optNullableString("author_id")
+            ?: postObj.optNullableString("authorId")
+            ?: postObj.optNullableString("attribution")
+            ?: ""
+        val explicitBotId = author?.optLong("bot_user_id", 0L)?.takeIf { it > 0L }
+            ?: postObj.optLong("bot_user_id", 0L).takeIf { it > 0L }
+            ?: postObj.optLong("botUserId", 0L).takeIf { it > 0L }
+        val prefixedBotMatch = listOf(rawAuthorId, authorDid, postObj.optNullableString("actor_id").orEmpty())
+            .firstNotNullOfOrNull { candidate ->
+                val clean = candidate.trim()
+                if (clean.startsWith("b:") && clean.length > 2) {
+                    clean.removePrefix("b:").toLongOrNull()
+                } else null
+            }
+        val resolvedBotUserId = explicitBotId ?: prefixedBotMatch
+        val resolvedBotAttrTag = resolvedBotUserId?.let { "b:$it" }
+            ?: rawAuthorId.trim().takeIf { it.startsWith("b:") && it.length > 2 }
+        val isBotAuthor = author?.optBoolean("isBot", author.optBoolean("is_bot", false)) == true ||
+            hasBotLabel ||
+            resolvedBotUserId != null ||
+            resolvedBotAttrTag != null
+
         return CommunityPostItem(
             id = id,
             uri = uri,
@@ -2523,8 +2868,10 @@ internal class TelegramBillingCommunityController(
             allowCopy = allowCopy,
             allowEmbed = allowEmbed,
             allowTranslate = allowTranslate,
-            authorDid = author?.optNullableString("did") ?: postObj.optNullableString("authorDid") ?: "",
-            authorIsBot = author?.optBoolean("isBot", author.optBoolean("is_bot", false)) == true || hasBotLabel,
+            authorDid = authorDid,
+            authorIsBot = isBotAuthor,
+            botUserId = resolvedBotUserId,
+            botAttributionTag = resolvedBotAttrTag,
         )
     }
 }

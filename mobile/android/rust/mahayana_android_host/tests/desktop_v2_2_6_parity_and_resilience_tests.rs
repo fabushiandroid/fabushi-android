@@ -360,17 +360,17 @@ fn test_m2_feature_info_prod_vs_test() {
     let p_info = dispatch_ok(&prod, "feature.info", json!({}));
     assert_eq!(p_info["platform"], "android");
     assert_eq!(p_info["protocolVersion"], "2");
-    assert_eq!(p_info["runtimeVersion"], "2.6.0");
-    assert_eq!(p_info["desktopParityVersion"], "2.2.6");
-    assert_eq!(p_info["desktopParityCommit"], "25fd2165");
+    assert_eq!(p_info["runtimeVersion"], "2.7.0");
+    assert_eq!(p_info["desktopParityVersion"], "2.7.1");
+    assert_eq!(p_info["desktopParityCommit"], "f4dbe5462d");
     assert_eq!(p_info["engine"], "mahayana-gpui-telegram-mika");
     assert_eq!(p_info["sqliteWal"], true);
 
     let test = dir.test_host();
     let t_info = dispatch_ok(&test, "feature.info", json!({}));
-    assert_eq!(t_info["runtimeVersion"], "2.6.0-test");
-    assert_eq!(t_info["desktopParityVersion"], "2.2.6");
-    assert_eq!(t_info["desktopParityCommit"], "25fd2165");
+    assert_eq!(t_info["runtimeVersion"], "2.7.0-test");
+    assert_eq!(t_info["desktopParityVersion"], "2.7.1");
+    assert_eq!(t_info["desktopParityCommit"], "f4dbe5462d");
 }
 
 // ============================================================================
@@ -2686,7 +2686,11 @@ fn test_m2_iter2_community_pwi_ozone_quoted_selflabels_depth2_and_reply_root() {
 fn test_m2_iter2_connector_422_code_and_instant_view_empty_host_guard() {
     // Fix #13 & #14
     let srv = LoopbackServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/api/v1/marketplace/connections/conn_422_code/diagnose") => MockResp::json(
+        (
+            "POST",
+            "/api/v1/marketplace/connections/conn_422_code/probe"
+            | "/api/v1/marketplace/connections/conn_422_code/diagnose",
+        ) => MockResp::json(
             422,
             json!({ "error": "connector_rejected", "code": "http_401_bad_credentials" }),
         ),

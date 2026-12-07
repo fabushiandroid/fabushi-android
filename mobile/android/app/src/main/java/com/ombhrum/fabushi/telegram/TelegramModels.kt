@@ -1,5 +1,6 @@
 package com.ombhrum.fabushi.telegram
 
+import androidx.compose.runtime.Immutable
 import com.ombhrum.fabushi.ChatMessage
 import com.ombhrum.fabushi.ChatPollOption
 import com.ombhrum.fabushi.ChatReaction
@@ -456,6 +457,18 @@ object TelegramWaveformCodec {
         return (((db + 54.0) / 54.0) * MAX_BAR_VALUE).roundToInt().coerceIn(1, MAX_BAR_VALUE)
     }
 
+    /**
+     * Maps Android `MediaRecorder.getMaxAmplitude()` (`0..32767`) onto perceptual `0..31` VU bars.
+     * Returns `0` for silence (`<= 40`) so short/silent guard can detect unvoiced recordings.
+     */
+    fun computeAmplitudeBar31(maxAmplitude: Int): Int {
+        val clamped = maxAmplitude.coerceIn(0, 32767)
+        if (clamped <= 40) return 0
+        val normalized = clamped.toDouble() / 32767.0
+        val db = (20.0 * ln(normalized) / ln(10.0)).coerceIn(-54.0, 0.0)
+        return (((db + 54.0) / 54.0) * MAX_BAR_VALUE).roundToInt().coerceIn(1, MAX_BAR_VALUE)
+    }
+
     fun syntheticSpeechBars(seed: String): List<Int> {
         val hash = abs(seed.hashCode())
         return List(BAR_COUNT) { idx ->
@@ -757,6 +770,91 @@ data class TelegramPollModel(
     val hasVoted: Boolean get() = options.any { it.chosen } || closed
 }
 
+@Immutable
+data class TelegramTodoItem(
+    val id: String,
+    val text: String,
+    val completed: Boolean = false,
+    val completedBy: String? = null,
+    val completedAtMs: Long? = null,
+)
+
+@Immutable
+data class TelegramWebPagePreview(
+    val url: String,
+    val displayUrl: String = "",
+    val siteName: String = "",
+    val title: String = "",
+    val description: String = "",
+    val imageUrl: String? = null,
+)
+
+@Immutable
+data class SavedMessageTagItem(
+    val tag: String,
+    val title: String = tag,
+    val count: Int = 0,
+)
+
+@Immutable
+data class BotInlineResultItem(
+    val id: String,
+    val botUsername: String = "",
+    val title: String,
+    val description: String = "",
+    val sendText: String = title,
+    val thumbUrl: String? = null,
+    val resultType: String = "article",
+)
+
+@Immutable
+data class PollVoterItem(
+    val userId: String,
+    val displayName: String,
+    val username: String = "",
+    val optionId: Int = 0,
+)
+
+@Immutable
+data class ChatJoinRequestItem(
+    val userId: String,
+    val chatId: String,
+    val displayName: String,
+    val username: String = "",
+    val bio: String = "",
+    val status: String = "pending",
+    val requestedAtMs: Long = 0L,
+)
+
+@Immutable
+data class ChatAdminLogEntry(
+    val id: String,
+    val chatId: String,
+    val actorName: String,
+    val action: String,
+    val detail: String = "",
+    val createdAtMs: Long = 0L,
+)
+
+@Immutable
+data class ChatBoostSummary(
+    val chatId: String,
+    val boostCount: Int = 0,
+    val level: Int = 0,
+    val nextLevelBoosts: Int = 1,
+    val myBoosts: Int = 0,
+)
+
+@Immutable
+data class StreamingSessionHudState(
+    val chatId: String,
+    val active: Boolean = false,
+    val tokensPerSecond: Double = 0.0,
+    val outputTokens: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val phase: String = "",
+)
+
 data class TelegramChatItem(
     val id: String,
     val title: String,
@@ -804,6 +902,11 @@ data class TelegramChatItem(
     val miniAppPluginId: String? = null,
     val rawSummary: ConversationSummary? = null,
     val avatarExpression: String? = null,
+    val secretChatState: String? = null, // "pending" | "active" | "rekeyed" | "destroyed"
+    val secretChatFingerprint: String? = null,
+    val noForwards: Boolean = false,
+    val activeGroupCallParticipants: Int = 0,
+    val pendingJoinRequestsCount: Int = 0,
 ) {
     fun toConversationSummary(): ConversationSummary =
         rawSummary ?: ConversationSummary(
@@ -881,6 +984,18 @@ data class TelegramMessageItem(
     val reasoning: String? = null,
     val mediaGroupId: String? = null,
     val rawMarkdownText: String? = null,
+    // Desktop v2.7.1 IM parity & media caption fields (Spec §8.4)
+    val mediaCaption: String? = null,
+    val todoItems: List<TelegramTodoItem> = emptyList(),
+    val todoTitle: String? = null,
+    val htmlWidgetUrl: String? = null,
+    val htmlWidgetTitle: String? = null,
+    val htmlWidgetHeightPx: Int? = null,
+    val webPagePreview: TelegramWebPagePreview? = null,
+    val mediaSpoiler: Boolean = false,
+    val invertCaption: Boolean = false,
+    val expiresAtMs: Long? = null,
+    val effectId: Long? = null,
 ) {
     fun toLegacyChatMessage(): ChatMessage = ChatMessage(
         id = id,
@@ -973,7 +1088,14 @@ data class ActiveRecordingState(
     val dragOffsetX: Float = 0f,
     val dragOffsetY: Float = 0f,
     val liveBars: List<Int> = emptyList(),
-)
+    val peakAmplitude: Int = 0,
+    val currentVuLevel: Int = 0,
+    val warning: String? = null,
+    val recordingChatId: String? = null,
+) {
+    val handsFree: Boolean get() = lockedHandsFree
+    val vuBars: List<Int> get() = liveBars
+}
 
 enum class CallPhase {
     IDLE,
@@ -1535,6 +1657,10 @@ data class RemoteMcpGrantItem(
     val clientName: String,
     val scopes: List<String>,
     val allowedNodeIds: List<String>,
+    val allowedConnectorIds: List<String> = emptyList(),
+    val createdAtMs: Long = 0L,
+    val lastUsedMs: Long = 0L,
+    val expiresAtMs: Long = 0L,
 )
 
 data class UserVaultUiState(
@@ -1557,6 +1683,13 @@ data class MiniAppPipSessionUi(
     val controlMode: String = "idle",
     val statusText: String = "",
     val activeTool: String? = null,
+    val navigationFailed: Boolean = false,
+    val errorMessage: String? = null,
+    val reloadNonce: Int = 0,
+    val launchUrl: String? = null,
+    val signedInitData: String? = null,
+    val lastWebMcpCommandId: String? = null,
+    val lastWebMcpCommandSummary: String? = null,
 )
 
 object TelegramLocalTimeFormatter {

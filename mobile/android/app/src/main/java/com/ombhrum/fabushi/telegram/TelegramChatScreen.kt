@@ -58,13 +58,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -242,6 +245,39 @@ fun TelegramChatScreen(
     onSendScheduledMessage: (text: String, scheduledAtMs: Long, sendWhenOnline: Boolean) -> Unit = { _, _, _ -> },
     onSendScheduledNow: (messageId: String) -> Unit = {},
     onRefreshScheduledMessages: () -> Unit = {},
+    onStartHandsFreeRecording: () -> Unit = onStartRecording,
+    onLockRecording: () -> Unit = { onDragRecording(0f, -240f) },
+    onRunQueuedMessageNow: (String) -> Unit = onSteerQueuedMessage,
+    onMoveQueuedMessageUp: (String) -> Unit = { onMoveQueuedMessage(it, true) },
+    onClearQueuedMessages: () -> Unit = {},
+    onToggleTodoItem: (messageId: String, itemId: String) -> Unit = { _, _ -> },
+    onAppendTodoItem: (messageId: String, text: String) -> Unit = { _, _ -> },
+    onLoadPollVoters: (pollId: String) -> Unit = {},
+    onUpdateScheduledMessage: (messageId: String, newText: String, newScheduledAtMs: Long) -> Unit = { _, _, _ -> },
+    onDeleteScheduledMessage: (messageId: String) -> Unit = {},
+    onLoadJoinRequests: () -> Unit = {},
+    onDecideJoinRequest: (userId: String, approve: Boolean) -> Unit = { _, _ -> },
+    onLoadAdminLog: () -> Unit = {},
+    onLoadChatBoosts: () -> Unit = {},
+    onBoostChat: () -> Unit = {},
+    onLoadSharedMedia: (mediaType: String) -> Unit = {},
+    onAddSavedTag: (messageId: String, tag: String) -> Unit = { _, _ -> },
+    onReportMessage: (messageId: String, reason: String) -> Unit = { _, _ -> },
+    onQueryInlineBot: (botUsername: String, query: String) -> Unit = { _, _ -> },
+    onSelectInlineResult: (BotInlineResultItem) -> Unit = {},
+    onClearInlineResults: () -> Unit = {},
+    onDismissCallbackAlert: () -> Unit = {},
+    onDismissMiniAppControlBanner: () -> Unit = {},
+    onUpdateChatPermissions: (permissionsJson: String) -> Unit = {},
+    onRestrictChatMember: (userId: String, bannedRightsJson: String) -> Unit = { _, _ -> },
+    onTransferChatOwnership: (newOwnerId: String, password: String?) -> Unit = { _, _ -> },
+    onForkSession: (String) -> Unit = {},
+    onDiffSession: (String) -> Unit = {},
+    onRevertSession: (String) -> Unit = {},
+    onUnrevertSession: (String) -> Unit = {},
+    onShareSession: (String) -> Unit = {},
+    onSetSessionMode: (String, String) -> Unit = { _, _ -> },
+    onSetSessionGoal: (String, String) -> Unit = { _, _ -> },
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -257,6 +293,15 @@ fun TelegramChatScreen(
     var showScheduledSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
+    var showJoinRequestsSheet by remember { mutableStateOf(false) }
+    var showAdminLogSheet by remember { mutableStateOf(false) }
+    var showBoostsSheet by remember { mutableStateOf(false) }
+    var showSharedMediaSheet by remember { mutableStateOf(false) }
+    var sharedMediaTab by remember { mutableStateOf("photo") }
+    var showModerationSheet by remember { mutableStateOf(false) }
+    var activePollVotersId by remember { mutableStateOf<String?>(null) }
+    var saveTagTarget by remember { mutableStateOf<TelegramMessageItem?>(null) }
+    var reportTargetMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var contextMenuMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
     var reactionPickerExpanded by remember { mutableStateOf(false) }
     var selectTextMessage by remember { mutableStateOf<TelegramMessageItem?>(null) }
@@ -540,7 +585,7 @@ fun TelegramChatScreen(
                                 isBot = chat.isBot || matchingFabushiBot != null,
                                 botActivityActive = liveBotStatus != null,
                                 plushState = headerPlushState,
-                                ringKind = SidebarPlushRingKind.RAISED,
+                                ringKind = null,
                                 reducedMotion = reducedMotion,
                             )
                         }
@@ -646,6 +691,14 @@ fun TelegramChatScreen(
                                 },
                             )
                             DropdownMenuItem(
+                                text = { Text(if (strings.isEnglish) "Shared Media" else "共享媒体与文件") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onLoadSharedMedia(sharedMediaTab)
+                                    showSharedMediaSheet = true
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(if (strings.isEnglish) "Export JSON & Share" else "导出聊天记录 (JSON)") },
                                 onClick = {
                                     showOverflowMenu = false
@@ -659,7 +712,7 @@ fun TelegramChatScreen(
                             )
                             if (chat.isSecretChat) {
                                 DropdownMenuItem(
-                                    text = { Text("验证加密指纹") },
+                                    text = { Text(if (strings.isEnglish) "Secret Chat Security & Keys" else "秘密聊天密钥与生命周期") },
                                     onClick = {
                                         showOverflowMenu = false
                                         onOpenSecretVerify()
@@ -668,10 +721,48 @@ fun TelegramChatScreen(
                             }
                             if (chat.kind == ConversationKind.CHANNEL) {
                                 DropdownMenuItem(
-                                    text = { Text("频道统计") },
+                                    text = { Text(if (strings.isEnglish) "Channel Statistics" else "频道统计") },
                                     onClick = {
                                         showOverflowMenu = false
                                         onOpenChannelStats()
+                                    },
+                                )
+                            }
+                            if (chat.kind == ConversationKind.GROUP || chat.kind == ConversationKind.CHANNEL) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (strings.isEnglish) "Join Requests" + if (chat.pendingJoinRequestsCount > 0) " (${chat.pendingJoinRequestsCount})" else ""
+                                            else "入群申请" + if (chat.pendingJoinRequestsCount > 0) " (${chat.pendingJoinRequestsCount})" else "",
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onLoadJoinRequests()
+                                        showJoinRequestsSheet = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (strings.isEnglish) "Admin Log" else "管理员操作日志") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onLoadAdminLog()
+                                        showAdminLogSheet = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (strings.isEnglish) "Chat Boosts" else "频道 / 群组助力 (Boosts)") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onLoadChatBoosts()
+                                        showBoostsSheet = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (strings.isEnglish) "Permissions & Moderation" else "权限与群组管理") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showModerationSheet = true
                                     },
                                 )
                             }
@@ -682,23 +773,25 @@ fun TelegramChatScreen(
                                     showSideChatSwitcher = true
                                 },
                             )
-                            val schedCount = state.scheduledMessagesByChat[chat.id].orEmpty().size
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (strings.isEnglish) {
-                                            "Scheduled Messages" + if (schedCount > 0) " ($schedCount)" else ""
-                                        } else {
-                                            "定时发送消息" + if (schedCount > 0) " ($schedCount)" else ""
-                                        },
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onRefreshScheduledMessages()
-                                    showScheduledSheet = true
-                                },
-                            )
+                            if (!chat.isSecretChat) {
+                                val schedCount = state.scheduledMessagesByChat[chat.id].orEmpty().size
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (strings.isEnglish) {
+                                                "Scheduled Messages" + if (schedCount > 0) " ($schedCount)" else ""
+                                            } else {
+                                                "定时发送消息" + if (schedCount > 0) " ($schedCount)" else ""
+                                            },
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onRefreshScheduledMessages()
+                                        showScheduledSheet = true
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (strings.isEnglish) "Clear History" else "清空聊天记录", color = palette.destructiveRed) },
                                 onClick = {
@@ -711,6 +804,144 @@ fun TelegramChatScreen(
                 }
             }
             TelegramHairlineDivider()
+
+            // R3: Destroyed Secret Chat Tombstone Banner
+            if (chat.isSecretChat && chat.secretChatState.equals("destroyed", ignoreCase = true)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.destructiveRed.copy(alpha = 0.12f))
+                        .clickable(onClick = onOpenSecretVerify)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("secret-chat-destroyed-banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = palette.destructiveRed, size = 16.dp)
+                    Text(
+                        text = if (strings.isEnglish) {
+                            "Secret chat destroyed — local ratchet keys and messages scrubbed"
+                        } else {
+                            "秘密聊天已销毁 — 本地双棘轮密钥与历史明文已安全擦除"
+                        },
+                        color = palette.destructiveRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                TelegramHairlineDivider()
+            } else if (chat.isSecretChat && chat.secretChatState.equals("pending", ignoreCase = true)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.warningSoftBg)
+                        .clickable(onClick = onOpenSecretVerify)
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                        .testTag("secret-chat-pending-banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TelegramIcon(TelegramGlyph.SECRET_SHIELD, tint = palette.warningTextColor, size = 15.dp)
+                    Text(
+                        text = if (strings.isEnglish) "Secret chat handshake pending — tap to accept or verify keys" else "秘密聊天握手待接受 — 点击查看指纹并接受",
+                        color = palette.warningTextColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                TelegramHairlineDivider()
+            }
+
+            // R6: Remote MiniApp Control Status Banner
+            if (!state.miniAppControlBanner.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.primaryAccent.copy(alpha = 0.12f))
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .testTag("miniapp-control-status-banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TelegramIcon(TelegramGlyph.MINI_APP_GRID, tint = palette.primaryAccent, size = 15.dp)
+                    Text(
+                        text = state.miniAppControlBanner,
+                        color = palette.primaryText,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onDismissMiniAppControlBanner) {
+                        Text(if (strings.isEnglish) "Dismiss" else "关闭", color = palette.primaryAccent, fontSize = 11.sp)
+                    }
+                }
+                TelegramHairlineDivider()
+            }
+
+            // R11: Active Group Call Read-Only Presence Banner (honest, zero fake call UI!)
+            if (chat.activeGroupCallParticipants > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.secretGreen.copy(alpha = 0.12f))
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                        .testTag("active-group-call-banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TelegramIcon(TelegramGlyph.TALK_WAVE, tint = palette.statusGreenText, size = 15.dp)
+                    Text(
+                        text = if (strings.isEnglish) {
+                            "Active group call · ${chat.activeGroupCallParticipants} participant(s) (join on desktop)"
+                        } else {
+                            "群组语音通话进行中 · ${chat.activeGroupCallParticipants} 人在线（请在桌面端加入）"
+                        },
+                        color = palette.statusGreenText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                TelegramHairlineDivider()
+            }
+
+            // R11: Pending Join Requests Banner (Groups & Channels)
+            if (chat.pendingJoinRequestsCount > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.warningSoftBg)
+                        .clickable {
+                            onLoadJoinRequests()
+                            showJoinRequestsSheet = true
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                        .testTag("pending-join-requests-banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) {
+                            "${chat.pendingJoinRequestsCount} pending join request(s)"
+                        } else {
+                            "${chat.pendingJoinRequestsCount} 条待审批入群申请"
+                        },
+                        color = palette.warningTextColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (strings.isEnglish) "Review" else "去审批",
+                        color = palette.primaryAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                TelegramHairlineDivider()
+            }
 
             // Non-Destructive In-Chat Search Bar with ▲/▼ match counter
             if (state.inChatSearchActive) {
@@ -1239,8 +1470,16 @@ fun TelegramChatScreen(
                                                     onToast(strings.copied)
                                                 },
                                                 onOpenUrl = onOpenUrl,
+                                                onToggleTodoItem = { itemId -> onToggleTodoItem(msg.id, itemId) },
+                                                onAppendTodoItem = { text -> onAppendTodoItem(msg.id, text) },
+                                                onViewPollVoters = { pollId ->
+                                                    onLoadPollVoters(pollId)
+                                                    activePollVotersId = pollId
+                                                },
                                             )
-                                            if (state.themeSettings.chatDetails.showThinkingSteps && resolvedTrace != null) {
+                                            // R8: Never render duplicate thinking capsule while trailing Working3BallsChatPill is active on a streaming placeholder
+                                            val isStreamingPlaceholder = isGenerating && msg.deliveryState == "streaming"
+                                            if (state.themeSettings.chatDetails.showThinkingSteps && resolvedTrace != null && !isStreamingPlaceholder) {
                                                 ChatTurnStepsRow(
                                                     trace = resolvedTrace,
                                                     palette = palette,
@@ -1358,7 +1597,26 @@ fun TelegramChatScreen(
                 }
             }
 
+            // R15 (5ad6f712e4): Compact Streaming Session HUD Pill (TPS / output tokens / elapsed)
+            state.streamingHudByChat[chat.id]?.let { hud ->
+                if (hud.active || hud.outputTokens > 0L) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.Start,
+                    ) {
+                        StreamingSessionHudPill(
+                            hud = hud,
+                            palette = palette,
+                            isZh = !strings.isEnglish,
+                        )
+                    }
+                }
+            }
+
             // Antigravity-Style Background Tasks Bar & Steerable FIFO Queue & Compaction Progress Banner
+            val botIsIdleForQueue = !isGenerating
             BackgroundTasksComposerBar(
                 tasks = state.backgroundTasks,
                 palette = palette,
@@ -1378,13 +1636,24 @@ fun TelegramChatScreen(
                 onDelete = onDeleteQueuedMessage,
                 paused = chat.id in state.pausedQueueChats,
                 onTogglePause = onToggleQueuePaused,
+                onRunNow = onRunQueuedMessageNow,
+                onMoveUp = onMoveQueuedMessageUp,
+                onClearAll = onClearQueuedMessages,
+                isBotIdle = botIsIdleForQueue,
+                onCopyText = { txt ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("queued_message", txt))
+                    onToast(strings.copied)
+                },
             )
             contextUsage?.let { usage ->
-                ComposerCompactionNotice(
-                    usage = usage,
-                    palette = palette,
-                    isZh = !strings.isEnglish,
-                )
+                if (usage.compacting && usage.manualError.isNullOrBlank()) {
+                    ComposerCompactionNotice(
+                        usage = usage,
+                        palette = palette,
+                        isZh = !strings.isEnglish,
+                    )
+                }
             }
 
             // 4. Desktop v1.6.9 Pre-Start Bot Bar OR Floating Apple Capsule Composer
@@ -1437,7 +1706,7 @@ fun TelegramChatScreen(
                         }
                     }.distinctBy { it.first.lowercase() }
                 }
-                val isGenerating = chat.isBot && chat.botExecutionState.trim().lowercase()
+                val isComposerBotGenerating = chat.isBot && chat.botExecutionState.trim().lowercase()
                     .let { it.isNotEmpty() && it !in setOf("idle", "sleeping", "active_sleep", "waiting", "watching") }
 
                 TelegramComposer(
@@ -1469,13 +1738,19 @@ fun TelegramChatScreen(
                     onOpenContextUsage = onOpenContextUsage,
                     currentModel = matchingFabushiBot?.preferredModel?.ifBlank { "default" },
                     onOpenModelPicker = { showModelPicker = true },
-                    isBotGenerating = isGenerating,
+                    isBotGenerating = isComposerBotGenerating,
                     onStopGeneration = onStopBotGeneration,
                     mentionCandidates = mentionCandidates,
                     skillSuggestions = skillSuggestions,
                     onSendMedia = onSendMedia,
                     onToast = onToast,
                     hapticsEnabled = hapticsEnabled,
+                    onStartHandsFreeRecording = onStartHandsFreeRecording,
+                    onLockRecording = onLockRecording,
+                    activeInlineBotResults = state.activeInlineBotResults,
+                    onQueryInlineBot = onQueryInlineBot,
+                    onSelectInlineResult = onSelectInlineResult,
+                    onClearInlineResults = onClearInlineResults,
                 )
             }
         }
@@ -1509,7 +1784,7 @@ fun TelegramChatScreen(
             },
             onRequestQuickVoice = {
                 val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                if (granted) onStartRecording() else voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                if (granted) onStartHandsFreeRecording() else voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             },
         )
 
@@ -1537,6 +1812,14 @@ fun TelegramChatScreen(
             onOpenContextUsage = onOpenContextUsage,
             onStartNewChat = onStartNewChat,
             onOpenUsageReport = onOpenUsageReport,
+            integrationsState = state.integrationsState,
+            onForkSession = onForkSession,
+            onDiffSession = onDiffSession,
+            onRevertSession = onRevertSession,
+            onUnrevertSession = onUnrevertSession,
+            onShareSession = onShareSession,
+            onSetSessionMode = onSetSessionMode,
+            onSetSessionGoal = onSetSessionGoal,
         )
 
         // 2b. Model Picker Sheet for Bot chats (live models + reasoning effort)
@@ -1689,7 +1972,7 @@ fun TelegramChatScreen(
                             contextMenuMessage = null
                         }
                     }
-                    if (msg.outgoing && msg.text.isNotBlank()) {
+                    if (msg.outgoing && msg.text.isNotBlank() && !chat.isSecretChat) {
                         ContextMenuRow(TelegramGlyph.PENCIL, if (strings.isEnglish) "Edit" else "编辑") {
                             onSetEditTarget(msg)
                             contextMenuMessage = null
@@ -1705,8 +1988,27 @@ fun TelegramChatScreen(
                             contextMenuMessage = null
                         }
                     }
-                    ContextMenuRow(TelegramGlyph.FORWARD_ARROW, if (strings.isEnglish) "Forward" else "转发") {
-                        forwardMessageTarget = msg
+                    if (!chat.isSecretChat && !chat.noForwards) {
+                        ContextMenuRow(TelegramGlyph.FORWARD_ARROW, if (strings.isEnglish) "Forward" else "转发") {
+                            forwardMessageTarget = msg
+                            contextMenuMessage = null
+                        }
+                    } else {
+                        ContextMenuRow(
+                            glyph = TelegramGlyph.LOCK_CLOSED,
+                            label = if (strings.isEnglish) "Forwarding Disabled (Protected)" else "已禁止转发（隐私保护）",
+                            tint = palette.secondaryText,
+                        ) {
+                            onToast(if (strings.isEnglish) "Forwarding is disabled in this protected chat." else "当前会话受隐私保护，禁止转发消息")
+                            contextMenuMessage = null
+                        }
+                    }
+                    ContextMenuRow(TelegramGlyph.BOOKMARK_SAVED, if (strings.isEnglish) "Save with Tag" else "收藏并打标签") {
+                        saveTagTarget = msg
+                        contextMenuMessage = null
+                    }
+                    ContextMenuRow(TelegramGlyph.INFO_CIRCLE, if (strings.isEnglish) "Report Message" else "举报消息") {
+                        reportTargetMessage = msg
                         contextMenuMessage = null
                     }
                     ContextMenuRow(
@@ -1812,7 +2114,7 @@ fun TelegramChatScreen(
             )
         }
 
-        // 3e. Scheduled Messages Sheet (`F22`)
+        // 3e. Scheduled Messages Sheet (`F22`, `R11` Edit & Delete)
         if (showScheduledSheet) {
             ScheduledMessagesSheet(
                 scheduled = state.scheduledMessagesByChat[chat.id].orEmpty(),
@@ -1822,6 +2124,8 @@ fun TelegramChatScreen(
                     onSendScheduledMessage(txt, whenMs, online)
                 },
                 onSendNow = onSendScheduledNow,
+                onUpdateScheduled = onUpdateScheduledMessage,
+                onDeleteScheduled = onDeleteScheduledMessage,
                 onDismiss = { showScheduledSheet = false },
             )
         }
@@ -1966,6 +2270,476 @@ fun TelegramChatScreen(
                 onSendContact = onSendContact,
             )
         }
+
+        // 8. R11: Callback Query Alert Dialog
+        state.activeCallbackAlert?.let { (title, body) ->
+            AlertDialog(
+                onDismissRequest = onDismissCallbackAlert,
+                containerColor = palette.modalBg,
+                titleContentColor = palette.primaryText,
+                textContentColor = palette.primaryText,
+                modifier = Modifier.testTag("bot-callback-alert-dialog"),
+                title = { Text(title.ifBlank { if (strings.isEnglish) "Bot Notice" else "机器人提示" }, fontWeight = FontWeight.Bold) },
+                text = { Text(body, fontSize = 14.sp) },
+                confirmButton = {
+                    Button(
+                        onClick = onDismissCallbackAlert,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                    ) {
+                        Text(if (strings.isEnglish) "OK" else "知道了")
+                    }
+                },
+            )
+        }
+
+        // 9. R11: Poll Voters Sheet
+        activePollVotersId?.let { pid ->
+            val voters = state.pollVotersByPollId[pid].orEmpty()
+            TelegramBottomSheet(visible = true, onDismiss = { activePollVotersId = null }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("poll-voters-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Poll Voters (${voters.size})" else "投票参与者 (${voters.size})",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                    if (voters.isEmpty()) {
+                        Text(
+                            text = if (strings.isEnglish) "No public voters returned." else "暂无公开投票人记录",
+                            color = palette.secondaryText,
+                            fontSize = 13.sp,
+                        )
+                    } else {
+                        voters.forEach { voter ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.groupedRowBg)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(voter.displayName.ifBlank { voter.userId }, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    if (voter.username.isNotBlank()) {
+                                        Text("@${voter.username.trimStart('@')}", color = palette.secondaryText, fontSize = 11.sp)
+                                    }
+                                }
+                                Text("#${voter.optionId + 1}", color = palette.primaryAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. R11: Join Requests Moderation Sheet
+        if (showJoinRequestsSheet) {
+            val requests = state.joinRequestsByChat[chat.id].orEmpty()
+            TelegramBottomSheet(visible = true, onDismiss = { showJoinRequestsSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("join-requests-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (strings.isEnglish) "Join Requests (${requests.size})" else "待审批入群申请 (${requests.size})",
+                            color = palette.primaryText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                        TextButton(onClick = onLoadJoinRequests) {
+                            Text(if (strings.isEnglish) "Refresh" else "刷新", color = palette.primaryAccent, fontSize = 12.sp)
+                        }
+                    }
+                    if (requests.isEmpty()) {
+                        Text(
+                            text = if (strings.isEnglish) "No pending join requests." else "暂无待审批的入群申请",
+                            color = palette.secondaryText,
+                            fontSize = 13.sp,
+                        )
+                    } else {
+                        requests.forEach { req ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.groupedRowBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(req.displayName.ifBlank { req.userId }, color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    if (req.bio.isNotBlank()) {
+                                        Text(req.bio, color = palette.secondaryText, fontSize = 12.sp)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { onDecideJoinRequest(req.userId, true) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.approveActionBg, contentColor = Color.White),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(if (strings.isEnglish) "Approve" else "批准", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onDecideJoinRequest(req.userId, false) },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(if (strings.isEnglish) "Decline" else "拒绝", color = palette.destructiveRed, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 11. R11: Admin Log Sheet
+        if (showAdminLogSheet) {
+            val entries = state.adminLogByChat[chat.id].orEmpty()
+            TelegramBottomSheet(visible = true, onDismiss = { showAdminLogSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("admin-log-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Admin Log (${entries.size})" else "管理员操作日志 (${entries.size})",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                    if (entries.isEmpty()) {
+                        Text(if (strings.isEnglish) "No recent admin events." else "暂无近期管理操作记录", color = palette.secondaryText, fontSize = 13.sp)
+                    } else {
+                        entries.forEach { entry ->
+                            Surface(shape = RoundedCornerShape(10.dp), color = palette.groupedRowBg, modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("${entry.actorName} · ${entry.action}", color = palette.primaryText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    if (entry.detail.isNotBlank()) {
+                                        Text(entry.detail, color = palette.secondaryText, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 12. R11: Chat Boosts Sheet
+        if (showBoostsSheet) {
+            val boost = state.chatBoostsByChat[chat.id] ?: ChatBoostSummary(chatId = chat.id)
+            TelegramBottomSheet(visible = true, onDismiss = { showBoostsSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("chat-boosts-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Chat Boosts · Level ${boost.level}" else "助力等级 · Lv.${boost.level}",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                    Text(
+                        text = if (strings.isEnglish) {
+                            "${boost.boostCount} boosts · ${boost.nextLevelBoosts} needed for next level · My boosts: ${boost.myBoosts}"
+                        } else {
+                            "当前 ${boost.boostCount} 次助力 · 距下一级还需 ${boost.nextLevelBoosts} 次 · 我的助力：${boost.myBoosts}"
+                        },
+                        color = palette.secondaryText,
+                        fontSize = 13.sp,
+                    )
+                    Button(
+                        onClick = onBoostChat,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (strings.isEnglish) "Boost This Chat" else "助力此频道 / 群组", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // 13. R11: Shared Media Tabs Sheet
+        if (showSharedMediaSheet) {
+            val mediaItems = state.sharedMediaByChatAndType["${chat.id}:$sharedMediaTab"].orEmpty()
+            TelegramBottomSheet(visible = true, onDismiss = { showSharedMediaSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 500.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("shared-media-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Shared Media" else "共享媒体与文件",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "photo" to (if (strings.isEnglish) "Photos" else "图片"),
+                            "video" to (if (strings.isEnglish) "Videos" else "视频"),
+                            "document" to (if (strings.isEnglish) "Files" else "文件"),
+                            "audio" to (if (strings.isEnglish) "Audio" else "音频"),
+                            "link" to (if (strings.isEnglish) "Links" else "链接"),
+                        ).forEach { (typeKey, label) ->
+                            val sel = sharedMediaTab == typeKey
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) palette.primaryAccent else palette.inputBg,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        sharedMediaTab = typeKey
+                                        onLoadSharedMedia(typeKey)
+                                    },
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (sel) Color.White else palette.primaryText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (mediaItems.isEmpty()) {
+                        Text(if (strings.isEnglish) "No items in this category." else "该分类下暂无共享媒体", color = palette.secondaryText, fontSize = 13.sp)
+                    } else {
+                        mediaItems.forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.groupedRowBg,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        showSharedMediaSheet = false
+                                        onOpenMediaViewer(item)
+                                    },
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = item.mediaCaption?.takeIf { it.isNotBlank() }
+                                            ?: item.mediaFileName?.takeIf { it.isNotBlank() }
+                                            ?: item.text.ifBlank { item.contentType },
+                                        color = palette.primaryText,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text("${item.senderName} · ${item.time}", color = palette.secondaryText, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 14. R11: Permissions, Restrict Member & Transfer Ownership Sheet
+        if (showModerationSheet) {
+            var allowSendMessages by remember { mutableStateOf(true) }
+            var allowSendMedia by remember { mutableStateOf(true) }
+            var restrictUserId by remember { mutableStateOf("") }
+            var transferUserId by remember { mutableStateOf("") }
+            TelegramBottomSheet(visible = true, onDismiss = { showModerationSheet = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("chat-moderation-sheet"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (strings.isEnglish) "Group Permissions & Ownership" else "群组权限、限制成员与转让所有权",
+                        color = palette.primaryText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (strings.isEnglish) "Allow Send Messages" else "允许发送消息", color = palette.primaryText, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Switch(checked = allowSendMessages, onCheckedChange = { allowSendMessages = it })
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (strings.isEnglish) "Allow Send Media" else "允许发送媒体", color = palette.primaryText, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Switch(checked = allowSendMedia, onCheckedChange = { allowSendMedia = it })
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateChatPermissions("""{"can_send_messages":$allowSendMessages,"can_send_media":$allowSendMedia}""")
+                            showModerationSheet = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (strings.isEnglish) "Save Permissions" else "保存默认权限")
+                    }
+                    HorizontalDivider(color = palette.groupedBorder, thickness = 0.6.dp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = restrictUserId,
+                            onValueChange = { restrictUserId = it },
+                            label = { Text(if (strings.isEnglish) "Member User ID" else "限制成员 User ID", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            enabled = restrictUserId.isNotBlank(),
+                            onClick = {
+                                onRestrictChatMember(restrictUserId.trim(), """{"can_send_messages":false}""")
+                                restrictUserId = ""
+                            },
+                        ) {
+                            Text(if (strings.isEnglish) "Mute" else "禁言", color = palette.destructiveRed, fontSize = 12.sp)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = transferUserId,
+                            onValueChange = { transferUserId = it },
+                            label = { Text(if (strings.isEnglish) "New Owner User ID" else "新群主 User ID", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            enabled = transferUserId.isNotBlank(),
+                            onClick = {
+                                onTransferChatOwnership(transferUserId.trim(), null)
+                                transferUserId = ""
+                            },
+                        ) {
+                            Text(if (strings.isEnglish) "Transfer" else "转让", color = palette.destructiveRed, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 15. R11: Save Message with Tag Dialog
+        saveTagTarget?.let { target ->
+            var tagDraft by remember(target.id) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { saveTagTarget = null },
+                containerColor = palette.modalBg,
+                titleContentColor = palette.primaryText,
+                textContentColor = palette.primaryText,
+                title = { Text(if (strings.isEnglish) "Add Saved Tag" else "收藏并添加标签", fontWeight = FontWeight.Bold) },
+                text = {
+                    OutlinedTextField(
+                        value = tagDraft,
+                        onValueChange = { tagDraft = it },
+                        label = { Text(if (strings.isEnglish) "Tag (e.g. work, idea)" else "标签名（如：工作、灵感）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = tagDraft.isNotBlank(),
+                        onClick = {
+                            onAddSavedTag(target.id, tagDraft.trim().trimStart('#'))
+                            saveTagTarget = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                    ) {
+                        Text(if (strings.isEnglish) "Save" else "保存")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { saveTagTarget = null }) { Text(strings.cancel) }
+                },
+            )
+        }
+
+        // 16. R11: Report Message Dialog
+        reportTargetMessage?.let { target ->
+            var reasonDraft by remember(target.id) { mutableStateOf("spam") }
+            AlertDialog(
+                onDismissRequest = { reportTargetMessage = null },
+                containerColor = palette.modalBg,
+                titleContentColor = palette.primaryText,
+                textContentColor = palette.primaryText,
+                title = { Text(if (strings.isEnglish) "Report Content" else "举报不良内容", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("spam", "abuse", "illegal").forEach { preset ->
+                                val sel = reasonDraft == preset
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (sel) palette.destructiveRed else palette.inputBg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { reasonDraft = preset },
+                                ) {
+                                    Text(
+                                        text = preset,
+                                        color = if (sel) Color.White else palette.primaryText,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = reasonDraft,
+                            onValueChange = { reasonDraft = it },
+                            label = { Text(if (strings.isEnglish) "Reason" else "举报原因") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = reasonDraft.isNotBlank(),
+                        onClick = {
+                            onReportMessage(target.id, reasonDraft.trim())
+                            reportTargetMessage = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.destructiveRed, contentColor = Color.White),
+                    ) {
+                        Text(if (strings.isEnglish) "Submit Report" else "提交举报")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { reportTargetMessage = null }) { Text(strings.cancel) }
+                },
+            )
+        }
     }
 }
 
@@ -1999,6 +2773,9 @@ private fun AppleMessageRow(
     onOpenDiscussion: () -> Unit,
     onCopyCode: (String) -> Unit,
     onOpenUrl: ((String) -> Unit)? = null,
+    onToggleTodoItem: (String) -> Unit = {},
+    onAppendTodoItem: (String) -> Unit = {},
+    onViewPollVoters: (String) -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -2257,16 +3034,52 @@ private fun AppleMessageRow(
                             }
                         }
 
-                        // Specialized Content Bodies
+                        // R5: Caption Parity & InvertCaption (`mediaCaption` separated cleanly from file metadata; never fake-caption photos/videos with raw filename)
+                        val (rawMarkdownText, hasRawMarkdownSource) = resolveMessageMarkdownSource(message)
+                        val explicitMediaCaption = message.mediaCaption?.takeIf { it.isNotBlank() }
+                        val isPhotoOrVideo = message.contentType in setOf("photo", "video")
+                        val isFakeFilenameText = isPhotoOrVideo &&
+                            explicitMediaCaption == null &&
+                            !message.mediaFileName.isNullOrBlank() &&
+                            rawMarkdownText.trim() == message.mediaFileName.trim()
+                        val effectiveBodyText = when {
+                            explicitMediaCaption != null -> explicitMediaCaption
+                            isFakeFilenameText -> ""
+                            else -> rawMarkdownText
+                        }
+
+                        if (message.invertCaption && effectiveBodyText.isNotBlank()) {
+                            Text(
+                                text = effectiveBodyText,
+                                color = textColor,
+                                fontSize = palette.settings.boundedFontSp,
+                                lineHeight = (palette.settings.messageFontSizeSp.coerceIn(12, 22) + 5).sp,
+                                modifier = Modifier.testTag("message-inverted-caption-${message.id}"),
+                            )
+                        }
+
+                        // Specialized Content Bodies + R11 Media Spoiler Veil
+                        var mediaSpoilerRevealed by remember(message.id) { mutableStateOf(!message.mediaSpoiler) }
                         when {
                             !albumMessages.isNullOrEmpty() && albumMessages.size >= 2 -> {
-                                AppleAlbumCard(
-                                    messages = albumMessages,
-                                    outgoing = outgoing,
-                                    mediaCacheMap = mediaCacheMap,
-                                    onEnsureMediaCached = onEnsureMediaCached,
-                                    onOpenItem = onOpenAlbumItem,
-                                )
+                                Box {
+                                    AppleAlbumCard(
+                                        messages = albumMessages,
+                                        outgoing = outgoing,
+                                        mediaCacheMap = mediaCacheMap,
+                                        onEnsureMediaCached = onEnsureMediaCached,
+                                        onOpenItem = onOpenAlbumItem,
+                                    )
+                                    if (message.mediaSpoiler && !mediaSpoilerRevealed) {
+                                        MediaSpoilerVeilOverlay(
+                                            isZh = !strings.isEnglish,
+                                            onReveal = { mediaSpoilerRevealed = true },
+                                            modifier = Modifier
+                                                .matchParentSize()
+                                                .testTag("media-spoiler-veil-${message.id}"),
+                                        )
+                                    }
+                                }
                             }
 
                             message.contentType == "sticker" && !message.stickerEmoji.isNullOrBlank() -> {
@@ -2280,6 +3093,9 @@ private fun AppleMessageRow(
                                     textColor = textColor,
                                     metaColor = metaColor,
                                     onVote = onVotePoll,
+                                    onViewVoters = if (!message.poll.isAnonymous) {
+                                        { onViewPollVoters(message.id) }
+                                    } else null,
                                 )
                             }
 
@@ -2325,16 +3141,27 @@ private fun AppleMessageRow(
                                 }
                             }
 
-                            message.contentType in setOf("photo", "video", "file", "document") || message.mediaBlobId != null || !message.mediaThumbnailDataUrl.isNullOrBlank() -> {
-                                AppleMediaCard(
-                                    message = message,
-                                    outgoing = outgoing,
-                                    textColor = textColor,
-                                    metaColor = metaColor,
-                                    cachedMedia = cachedMedia,
-                                    onEnsureMediaCached = onEnsureMediaCached,
-                                    onOpen = onOpenMedia,
-                                )
+                            message.contentType in setOf("photo", "video", "file", "document", "audio") || message.mediaBlobId != null || !message.mediaThumbnailDataUrl.isNullOrBlank() -> {
+                                Box {
+                                    AppleMediaCard(
+                                        message = message,
+                                        outgoing = outgoing,
+                                        textColor = textColor,
+                                        metaColor = metaColor,
+                                        cachedMedia = cachedMedia,
+                                        onEnsureMediaCached = onEnsureMediaCached,
+                                        onOpen = onOpenMedia,
+                                    )
+                                    if (message.mediaSpoiler && !mediaSpoilerRevealed) {
+                                        MediaSpoilerVeilOverlay(
+                                            isZh = !strings.isEnglish,
+                                            onReveal = { mediaSpoilerRevealed = true },
+                                            modifier = Modifier
+                                                .matchParentSize()
+                                                .testTag("media-spoiler-veil-${message.id}"),
+                                        )
+                                    }
+                                }
                             }
 
                             message.contentType == "location" -> {
@@ -2380,8 +3207,120 @@ private fun AppleMessageRow(
                             }
                         }
 
+                        // R11: Interactive Todo Checklist Card (mutation locked on Secret Chats per R3)
+                        if (message.todoItems.isNotEmpty()) {
+                            AppleTodoChecklistCard(
+                                title = message.todoTitle,
+                                items = message.todoItems,
+                                outgoing = outgoing,
+                                lockedForSecret = chat.isSecretChat,
+                                textColor = textColor,
+                                metaColor = metaColor,
+                                accentColor = if (outgoing) linkColor else palette.primaryAccent,
+                                isZh = !strings.isEnglish,
+                                onToggleItem = onToggleTodoItem,
+                                onAppendItem = onAppendTodoItem,
+                                modifier = Modifier.testTag("todo-checklist-card-${message.id}"),
+                            )
+                        }
+
+                        // R11: WebPage Link Preview Card
+                        message.webPagePreview?.let { preview ->
+                            if (isSafeHttpUrl(preview.url)) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (outgoing) palette.outgoingSubCardBg else palette.inputBg,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenUrl?.invoke(preview.url) }
+                                        .testTag("webpage-preview-card-${message.id}"),
+                                ) {
+                                    Row(modifier = Modifier.padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(3.dp)
+                                                .height(44.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(if (outgoing) linkColor else palette.primaryAccent),
+                                        )
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            if (preview.siteName.isNotBlank()) {
+                                                Text(
+                                                    text = preview.siteName,
+                                                    color = if (outgoing) linkColor else palette.primaryAccent,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (preview.title.isNotBlank()) {
+                                                Text(
+                                                    text = preview.title,
+                                                    color = textColor,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (preview.description.isNotBlank()) {
+                                                Text(
+                                                    text = preview.description,
+                                                    color = metaColor,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // R11: Sandboxed HtmlWidget Safe Card (opens strictly validated http(s) URL in InChatBrowserSheet)
+                        message.htmlWidgetUrl?.takeIf(::isSafeHttpUrl)?.let { widgetUrl ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (outgoing) palette.outgoingSubCardBg else palette.inputBg,
+                                border = BorderStroke(0.6.dp, (if (outgoing) linkColor else palette.primaryAccent).copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onOpenUrl?.invoke(widgetUrl) }
+                                    .testTag("html-widget-card-${message.id}"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TelegramIcon(TelegramGlyph.MINI_APP_GRID, tint = if (outgoing) linkColor else palette.primaryAccent, size = 18.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = message.htmlWidgetTitle?.takeIf { it.isNotBlank() }
+                                                ?: if (strings.isEnglish) "Interactive Widget" else "交互式小组件",
+                                            color = textColor,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (strings.isEnglish) "Sandboxed HTML · Tap to open safely" else "安全沙盒 HTML 组件 · 点击打开",
+                                            color = metaColor,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                    TelegramIcon(TelegramGlyph.CHEVRON_RIGHT, tint = metaColor, size = 14.dp)
+                                }
+                            }
+                        }
+
                         // Rich CommonMark+GFM Content + E04 Long-Message Auto-Collapse + In-Chat Search Highlight
-                        val (renderSourceText, hasRawMarkdownSource) = resolveMessageMarkdownSource(message)
+                        val renderSourceText = if (message.invertCaption) "" else effectiveBodyText
                         if (renderSourceText.isNotBlank()) {
                             val collapsePreview = remember(message.id, renderSourceText) {
                                 computeCollapsedMessagePreview(renderSourceText)
@@ -2510,12 +3449,21 @@ private fun AppleMessageRow(
                             }
                         }
 
-                        // Footer: Edited, Timestamp, Delivery Checkmark
+                        // Footer: Self-Destruct TTL, Edited, Timestamp, Delivery Checkmark
                         Row(
                             modifier = Modifier.align(Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            message.expiresAtMs?.let { expMs ->
+                                val remSec = ((expMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                                Text(
+                                    text = if (remSec > 0L) "⏱ ${remSec}s" else "⏱ TTL",
+                                    color = metaColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                             if (message.edited) {
                                 Text(if (strings.isEnglish) "edited" else "已编辑", color = metaColor, fontSize = 10.sp)
                             }
@@ -2784,6 +3732,7 @@ private fun AppleMediaCard(
                 val glyph = when (message.contentType) {
                     "photo" -> TelegramGlyph.MEDIA_PHOTO
                     "video" -> TelegramGlyph.PLAY
+                    "audio" -> TelegramGlyph.MUSIC_NOTE
                     else -> TelegramGlyph.DOCUMENT_FILE
                 }
                 TelegramIcon(
@@ -2794,21 +3743,25 @@ private fun AppleMediaCard(
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
+                val strings = LocalAppleUiStrings.current
+                val cardTitle = when (message.contentType) {
+                    "photo" -> if (strings.isEnglish) "Photo" else "图片"
+                    "video" -> if (strings.isEnglish) "Video" else "视频"
+                    "audio" -> message.mediaFileName?.takeIf { it.isNotBlank() } ?: if (strings.isEnglish) "Audio" else "音频"
+                    else -> message.mediaFileName?.takeIf { it.isNotBlank() } ?: if (strings.isEnglish) "File" else "文件"
+                }
                 Text(
-                    text = message.mediaFileName ?: when (message.contentType) {
-                        "photo" -> "图片"
-                        "video" -> "视频"
-                        else -> "文件"
-                    },
+                    text = cardTitle,
                     color = textColor,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val cachedError = cachedMedia?.error
                 val statusSub = when {
-                    cachedMedia?.loading == true -> "正在缓存媒体…"
-                    !cachedMedia?.error.isNullOrBlank() -> "加载失败：${cachedMedia?.error}"
+                    cachedMedia?.loading == true -> if (strings.isEnglish) "Caching media…" else "正在缓存媒体…"
+                    !cachedError.isNullOrBlank() -> (if (strings.isEnglish) "Failed: " else "加载失败：") + cachedError
                     message.mediaSizeBytes > 0 -> "${message.mediaSizeBytes / 1024} KB"
                     else -> ""
                 }
@@ -3139,14 +4092,18 @@ private fun ScheduledMessagesSheet(
     isZh: Boolean,
     onSchedule: (text: String, scheduledAtMs: Long, sendWhenOnline: Boolean) -> Unit,
     onSendNow: (messageId: String) -> Unit,
+    onUpdateScheduled: (messageId: String, newText: String, newScheduledAtMs: Long) -> Unit = { _, _, _ -> },
+    onDeleteScheduled: (messageId: String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     var draftText by remember { mutableStateOf("") }
+    var editingItem by remember { mutableStateOf<ScheduledMessageItem?>(null) }
+    var editBuffer by remember { mutableStateOf("") }
     TelegramBottomSheet(visible = true, onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 520.dp)
+                .heightIn(max = 540.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .testTag("scheduled-messages-sheet"),
@@ -3206,12 +4163,35 @@ private fun ScheduledMessagesSheet(
                         border = BorderStroke(0.6.dp, palette.groupedBorder),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            if (editingItem?.id == item.id) {
+                                OutlinedTextField(
+                                    value = editBuffer,
+                                    onValueChange = { editBuffer = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                                ) {
+                                    TextButton(onClick = { editingItem = null }) {
+                                        Text(if (isZh) "取消" else "Cancel", fontSize = 12.sp)
+                                    }
+                                    Button(
+                                        enabled = editBuffer.isNotBlank(),
+                                        onClick = {
+                                            onUpdateScheduled(item.id, editBuffer.trim(), item.scheduledAtMs)
+                                            editingItem = null
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                                    ) {
+                                        Text(if (isZh) "保存" else "Save", fontSize = 12.sp)
+                                    }
+                                }
+                            } else {
                                 Text(item.text, color = palette.primaryText, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 Text(
                                     text = if (item.sendWhenOnline) {
@@ -3220,9 +4200,20 @@ private fun ScheduledMessagesSheet(
                                     color = palette.secondaryText,
                                     fontSize = 11.sp,
                                 )
-                            }
-                            TextButton(onClick = { onSendNow(item.id) }) {
-                                Text(if (isZh) "立即发送" else "Send Now", color = palette.primaryAccent, fontSize = 12.sp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                                ) {
+                                    TextButton(onClick = { editingItem = item; editBuffer = item.text }) {
+                                        Text(if (isZh) "编辑" else "Edit", color = palette.secondaryText, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { onDeleteScheduled(item.id) }) {
+                                        Text(if (isZh) "删除" else "Delete", color = palette.destructiveRed, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { onSendNow(item.id) }) {
+                                        Text(if (isZh) "立即发送" else "Send Now", color = palette.primaryAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                             }
                         }
                     }
@@ -3239,8 +4230,10 @@ private fun ApplePollBody(
     textColor: Color,
     metaColor: Color,
     onVote: (String) -> Unit,
+    onViewVoters: (() -> Unit)? = null,
 ) {
     val palette = LocalTelegramPalette.current
+    val strings = LocalAppleUiStrings.current
     val accent = if (outgoing) textColor else palette.primaryAccent
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.widthIn(min = 210.dp)) {
         Text(poll.question, color = textColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -3270,7 +4263,179 @@ private fun ApplePollBody(
                 }
             }
         }
-        Text("${poll.totalVotes} 票", color = metaColor, fontSize = 11.sp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (strings.isEnglish) "${poll.totalVotes} vote(s)" else "${poll.totalVotes} 票",
+                color = metaColor,
+                fontSize = 11.sp,
+            )
+            if (onViewVoters != null) {
+                Text(
+                    text = if (strings.isEnglish) "View Voters" else "查看投票人",
+                    color = accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onViewVoters)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaSpoilerVeilOverlay(
+    isZh: Boolean,
+    onReveal: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xE014171D))
+            .clickable(onClick = onReveal),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color.White.copy(alpha = 0.16f),
+            border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.35f)),
+        ) {
+            Text(
+                text = if (isZh) "轻触查看剧透内容" else "Tap to reveal spoiler",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppleTodoChecklistCard(
+    title: String?,
+    items: List<TelegramTodoItem>,
+    outgoing: Boolean,
+    lockedForSecret: Boolean,
+    textColor: Color,
+    metaColor: Color,
+    accentColor: Color,
+    isZh: Boolean,
+    onToggleItem: (String) -> Unit,
+    onAppendItem: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalTelegramPalette.current
+    var newTaskDraft by remember { mutableStateOf("") }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (outgoing) palette.outgoingSubCardBg else palette.inputBg,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title?.takeIf { it.isNotBlank() } ?: if (isZh) "协作清单" else "Checklist",
+                    color = textColor,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                )
+                val doneCount = items.count { it.completed }
+                Text(
+                    text = "$doneCount/${items.size}",
+                    color = accentColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            items.forEach { item ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !lockedForSecret) { onToggleItem(item.id) }
+                        .padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (item.completed) accentColor else Color.Transparent)
+                            .border(1.2.dp, if (item.completed) accentColor else metaColor, RoundedCornerShape(5.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (item.completed) {
+                            TelegramIcon(TelegramGlyph.CHECK_SINGLE, tint = Color.White, size = 12.dp)
+                        }
+                    }
+                    Text(
+                        text = item.text,
+                        color = if (item.completed) metaColor else textColor,
+                        fontSize = 13.sp,
+                        textDecoration = if (item.completed) TextDecoration.LineThrough else TextDecoration.None,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (!lockedForSecret) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BasicTextField(
+                        value = newTaskDraft,
+                        onValueChange = { newTaskDraft = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = textColor, fontSize = 12.sp),
+                        cursorBrush = SolidColor(accentColor),
+                        decorationBox = { inner ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(palette.surfaceColor.copy(alpha = 0.25f))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                if (newTaskDraft.isEmpty()) {
+                                    Text(if (isZh) "+ 添加待办项…" else "+ Add item…", color = metaColor, fontSize = 12.sp)
+                                }
+                                inner()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (newTaskDraft.isNotBlank()) {
+                        Text(
+                            text = if (isZh) "添加" else "Add",
+                            color = accentColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    onAppendItem(newTaskDraft.trim())
+                                    newTaskDraft = ""
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

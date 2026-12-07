@@ -788,9 +788,70 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             sender_id TEXT NOT NULL,
             state_json TEXT NOT NULL,
             PRIMARY KEY (group_id, sender_id)
+        );
+        CREATE TABLE IF NOT EXISTS e2ee_destroyed_chats (
+            chat_id TEXT PRIMARY KEY,
+            destroyed_at_ms INTEGER NOT NULL,
+            reason TEXT
         );",
     )
     .map_err(|e| format!("Failed to initialize E2EE schema: {e}"))
+}
+
+pub(crate) fn is_chat_destroyed(conn: &Connection, chat_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM e2ee_destroyed_chats WHERE chat_id = ?1",
+        params![chat_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+pub(crate) fn is_secret_or_destroyed_chat(conn: &Connection, chat_id: &str) -> (bool, bool) {
+    let destroyed = is_chat_destroyed(conn, chat_id);
+    let is_secret = conn
+        .query_row(
+            "SELECT 1 FROM e2ee_secret_chats WHERE chat_id = ?1",
+            params![chat_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    (is_secret, destroyed)
+}
+
+pub(crate) fn mark_chat_destroyed_and_scrub(
+    conn: &Connection,
+    chat_id: &str,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    init_schema(conn)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT OR REPLACE INTO e2ee_destroyed_chats (chat_id, destroyed_at_ms, reason)
+         VALUES (?1, ?2, ?3)",
+        params![chat_id, now, reason.unwrap_or("destroyed")],
+    )
+    .map_err(|e| format!("Failed persisting E2EE destroyed tombstone: {e}"))?;
+    let _ = conn.execute(
+        "DELETE FROM e2ee_secret_chats WHERE chat_id = ?1",
+        params![chat_id],
+    );
+    // Scrub any local cached messages, drafts, or local cards for this secret chat (best-effort across tables).
+    let _ = conn.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id]);
+    let _ = conn.execute("DELETE FROM tg_messages WHERE chat_id = ?1", params![chat_id]);
+    let _ = conn.execute("DELETE FROM tg_drafts WHERE chat_id = ?1", params![chat_id]);
+    let _ = conn.execute("DELETE FROM draft_journal WHERE chat_id = ?1", params![chat_id]);
+    let _ = conn.execute(
+        "DELETE FROM local_chat_messages WHERE chat_id = ?1",
+        params![chat_id],
+    );
+    Ok(())
 }
 
 pub(crate) fn load_or_create_device(
@@ -1270,6 +1331,11 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 .get("chatId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "sendEncrypted requires 'chatId'".to_string())?;
+            if is_chat_destroyed(conn, chat_id) {
+                return Err(format!(
+                    "E2EE_CHAT_DESTROYED: Secret chat '{chat_id}' was destroyed and scrubbed"
+                ));
+            }
             let (init_raw, resp_raw): (String, Option<String>) = conn
                 .query_row(
                     "SELECT initiator_session_json, responder_session_json FROM e2ee_secret_chats WHERE chat_id = ?1",
@@ -1369,6 +1435,43 @@ pub fn handle_rpc(conn: &Connection, submethod: &str, params: &Value) -> Result<
                 CallsEmojiFingerprint::from_shared_key(call_id.as_bytes())
             };
             serde_json::to_value(fp).map_err(|e| e.to_string())
+        }
+
+        "isDestroyed" | "checkDestroyed" => {
+            let chat_id = params
+                .get("chatId")
+                .or_else(|| params.get("chat_id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .ok_or_else(|| "isDestroyed requires 'chatId'".to_string())?;
+            let (is_secret, destroyed) = is_secret_or_destroyed_chat(conn, &chat_id);
+            Ok(json!({
+                "chatId": chat_id,
+                "isSecretChat": is_secret,
+                "destroyed": destroyed,
+            }))
+        }
+
+        "markDestroyed" | "scrubDestroyedChat" => {
+            let chat_id = params
+                .get("chatId")
+                .or_else(|| params.get("chat_id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .ok_or_else(|| "markDestroyed requires 'chatId'".to_string())?;
+            let reason = params.get("reason").and_then(Value::as_str);
+            mark_chat_destroyed_and_scrub(conn, &chat_id, reason)?;
+            Ok(json!({
+                "chatId": chat_id,
+                "destroyed": true,
+                "scrubbed": true,
+            }))
         }
 
         other => Err(format!("Unsupported telegram.e2ee method: {other}")),

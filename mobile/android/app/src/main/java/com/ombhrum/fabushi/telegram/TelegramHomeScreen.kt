@@ -100,6 +100,9 @@ fun TelegramHomeScreen(
     onSwitchAccount: (String) -> Unit = {},
     onAddAccount: (displayName: String, phone: String, username: String) -> Unit = { _, _, _ -> },
     onOpenStory: (String) -> Unit = {},
+    onSelectSavedTagFilter: (String?) -> Unit = {},
+    onDeleteSavedTag: (String) -> Unit = {},
+    onOpenFappCatalog: (() -> Unit)? = null,
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -391,6 +394,84 @@ fun TelegramHomeScreen(
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
+                            }
+                        }
+                    }
+
+                    // R11: Saved Messages Tag Filter Bar & R7 `.fapp` Catalog quick chip
+                    if (state.savedTags.isNotEmpty() || onOpenFappCatalog != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .testTag("saved-tags-filter-bar"),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (onOpenFappCatalog != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.primaryAccent.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable(onClick = onOpenFappCatalog)
+                                        .testTag("home-fapp-catalog-chip"),
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) ".fapp Apps" else ".fapp 小程序",
+                                        color = palette.primaryAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            if (state.savedTags.isNotEmpty()) {
+                                val allSelected = state.activeSavedTagFilter.isNullOrBlank()
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (allSelected) palette.selectedPillBackground else palette.inputBg,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onSelectSavedTagFilter(null) },
+                                ) {
+                                    Text(
+                                        text = if (strings.isEnglish) "All Tags" else "全部标签",
+                                        color = if (allSelected) palette.selectedPillContent else palette.primaryText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
+                                state.savedTags.forEach { tagItem ->
+                                    val active = state.activeSavedTagFilter == tagItem.tag
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (active) palette.primaryAccent else palette.inputBg,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .combinedClickable(
+                                                onClick = {
+                                                    onSelectSavedTagFilter(if (active) null else tagItem.tag)
+                                                },
+                                                onLongClick = { onDeleteSavedTag(tagItem.tag) },
+                                            )
+                                            .testTag("saved-tag-chip-${tagItem.tag}"),
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                append("#")
+                                                append(tagItem.title.ifBlank { tagItem.tag })
+                                                if (tagItem.count > 0) append(" (${tagItem.count})")
+                                            },
+                                            color = if (active) Color.White else palette.primaryText,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1648,7 +1729,7 @@ internal fun MultiAccountPlushSwitcherSheet(
                         FlowerFruitPlushAvatar(
                             seed = acc.id,
                             size = 40.dp,
-                            ringKind = SidebarPlushRingKind.RAISED,
+                            ringKind = null,
                             isDark = palette.isDark,
                         )
                         Column(modifier = Modifier.weight(1f)) {

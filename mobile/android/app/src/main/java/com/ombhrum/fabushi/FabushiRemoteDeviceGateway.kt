@@ -207,14 +207,14 @@ internal class FabushiRemoteDeviceGateway(
                 appendTrace("socket-closed", mapOf("code" to code, "reason" to reason.take(80)))
             }
 
-            override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 synchronized(stateLock) {
                     if (socket === webSocket) {
                         socket = null
                         registered = false
                     }
                 }
-                appendTrace("receive-failed", mapOf("error" to safeErrorCode(error)))
+                appendTrace("receive-failed", mapOf("error" to safeErrorCode(t)))
             }
         }
         synchronized(stateLock) {

@@ -894,7 +894,7 @@ internal class TelegramAgentResilienceController(
                         .build()
                     runCatching {
                         httpClientProvider().newCall(request).execute().use { resp ->
-                            resp.code to (resp.body?.string().orEmpty())
+                            resp.code to resp.body.string()
                         }
                     }
                 }
@@ -927,15 +927,13 @@ internal class TelegramAgentResilienceController(
                 val compactionObj = parsedJson?.optJSONObject("compaction")
                     ?: parsedJson?.optJSONObject("context_compaction")
                     ?: parsedJson
-                val hasAfter = compactionObj != null && (
-                    (compactionObj.has("afterTokens") && !compactionObj.isNull("afterTokens")) ||
-                        (compactionObj.has("after_tokens") && !compactionObj.isNull("after_tokens"))
-                    )
-                val serverAfterTokens = if (hasAfter && compactionObj != null) {
-                    if (compactionObj.has("afterTokens") && !compactionObj.isNull("afterTokens")) {
-                        compactionObj.optLong("afterTokens", -1L)
-                    } else {
-                        compactionObj.optLong("after_tokens", -1L)
+                val serverAfterTokens = if (compactionObj != null) {
+                    when {
+                        compactionObj.has("afterTokens") && !compactionObj.isNull("afterTokens") ->
+                            compactionObj.optLong("afterTokens", -1L)
+                        compactionObj.has("after_tokens") && !compactionObj.isNull("after_tokens") ->
+                            compactionObj.optLong("after_tokens", -1L)
+                        else -> -1L
                     }
                 } else -1L
 
@@ -1012,6 +1010,22 @@ internal class TelegramAgentResilienceController(
                 }
             } finally {
                 inFlightCompactions.remove(chatId, capturedGen)
+                // R8: Guarantee compacting spinner ALWAYS clears on timeout/cancel/401/disconnect
+                state.update { cur ->
+                    val existing = cur.contextUsageByChat[chatId]
+                    if (existing != null && existing.compacting) {
+                        cur.copy(
+                            contextUsageByChat = cur.contextUsageByChat + (
+                                chatId to existing.copy(
+                                    compacting = false,
+                                    compactionFinishedAtMs = existing.compactionFinishedAtMs ?: System.currentTimeMillis(),
+                                    compactionStatus = existing.compactionStatus?.takeUnless { it == ContextCompactionStatus.RUNNING }
+                                        ?: ContextCompactionStatus.FAILED,
+                                )
+                                ),
+                        )
+                    } else cur
+                }
             }
         }
     }
@@ -1569,6 +1583,46 @@ internal class TelegramAgentResilienceController(
         return true
     }
 
+    fun moveQueuedMessageUp(chatId: String, itemId: String) {
+        state.update { cur ->
+            val list = cur.queuedMessagesByChat[chatId].orEmpty().toMutableList()
+            val idx = list.indexOfFirst { it.id == itemId }
+            if (idx <= 0) return@update cur
+            val item = list.removeAt(idx)
+            list.add(idx - 1, item)
+            cur.copy(queuedMessagesByChat = cur.queuedMessagesByChat + (chatId to list))
+        }
+    }
+
+    fun clearQueuedMessages(chatId: String) {
+        state.update { cur ->
+            if (!cur.queuedMessagesByChat.containsKey(chatId)) return@update cur
+            val isZh = !isEnglishLanguage(cur.uiLanguage)
+            cur.copy(
+                queuedMessagesByChat = cur.queuedMessagesByChat - chatId,
+                toastBanner = if (isZh) "已清空待发送队列" else "Cleared message queue",
+            )
+        }
+    }
+
+    fun runQueuedMessageNow(chatId: String, itemId: String): Boolean {
+        val cur = state.value
+        val item = cur.queuedMessagesByChat[chatId]?.firstOrNull { it.id == itemId } ?: return false
+        val chat = cur.chats.firstOrNull { it.id == chatId }
+        val exec = chat?.botExecutionState?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val isIdle = exec.isEmpty() || exec in setOf("idle", "sleeping", "active_sleep", "waiting", "watching")
+        if (isIdle) {
+            state.update { st ->
+                val remaining = st.queuedMessagesByChat[chatId].orEmpty().filterNot { it.id == itemId }
+                val nextMap = if (remaining.isEmpty()) st.queuedMessagesByChat - chatId else st.queuedMessagesByChat + (chatId to remaining)
+                st.copy(queuedMessagesByChat = nextMap)
+            }
+            sendMessage(chatId, item.text)
+            return true
+        }
+        return steerQueuedMessage(chatId, itemId)
+    }
+
     // ------------------------------------------------------------------------
     // Non-Destructive In-Chat Search (R9, F11, STATIC-INCHAT-SEARCH-01)
     // ------------------------------------------------------------------------
@@ -1615,13 +1669,30 @@ internal class TelegramAgentResilienceController(
         return messages.filter { msg ->
             msg.text.contains(q, ignoreCase = true) ||
                 msg.senderName.contains(q, ignoreCase = true) ||
-                (msg.mediaFileName?.contains(q, ignoreCase = true) == true)
+                (msg.mediaFileName?.contains(q, ignoreCase = true) == true) ||
+                (msg.mediaCaption?.contains(q, ignoreCase = true) == true)
         }.map { it.id }
     }
 
     // ------------------------------------------------------------------------
-    // Honest Server-Backed E2EE Prekeys & Secret Chats (ZS-7, F08)
+    // Honest Server-Backed E2EE Prekeys & Full Secret Chat Lifecycle (R3, ZS-7)
     // ------------------------------------------------------------------------
+
+    fun isSecretChatCleartextBlocked(chatId: String): String? {
+        val chat = state.value.chats.firstOrNull { it.id == chatId } ?: return null
+        if (!chat.isSecretChat && chat.kind != ConversationKind.SECRET) return null
+        if (chat.secretChatState.equals("destroyed", ignoreCase = true)) {
+            return "Secret chat destroyed — messages scrubbed"
+        }
+        return "E2EE_PLAINTEXT_FORBIDDEN"
+    }
+
+    fun isSecretChatDestroyed(chatId: String): Boolean {
+        val chat = state.value.chats.firstOrNull { it.id == chatId }
+        if (chat?.secretChatState.equals("destroyed", ignoreCase = true)) return true
+        val res = rpc("e2ee.isDestroyed", JSONObject().put("chatId", chatId)).getOrNull()
+        return res?.optBoolean("destroyed", false) == true
+    }
 
     fun refreshE2eeStatus() {
         val capturedGen = generationFence.currentGeneration
@@ -1771,10 +1842,13 @@ internal class TelegramAgentResilienceController(
                 val hexFp = fpObj?.optNullableString("key_sha256_hex")
                     ?: fpObj?.optNullableString("hex_fingerprint")
                     ?: fpObj?.optNullableString("keySha256Hex")
+                    ?: resp.optNullableString("key_fingerprint")
                     ?: ""
                 val emojiDisplay = fpObj?.optNullableString("emoji_display")
                     ?: fpObj?.optNullableString("emojiDisplay")
                     ?: ""
+                val initialState = resp.optNullableString("state")?.lowercase(Locale.ROOT) ?: "active"
+                val ttl = resp.optInt("ttl_seconds", 86_400).coerceAtLeast(0)
                 val now = System.currentTimeMillis()
                 val secretChat = TelegramChatItem(
                     id = actualChatId,
@@ -1785,7 +1859,10 @@ internal class TelegramAgentResilienceController(
                     kind = ConversationKind.SECRET,
                     isSecretChat = true,
                     secretFingerprintSeed = hexFp.ifBlank { actualChatId },
-                    ttlSeconds = 86_400,
+                    secretChatState = initialState,
+                    secretChatFingerprint = hexFp.ifBlank { null },
+                    noForwards = true,
+                    ttlSeconds = ttl,
                     online = false,
                     lastMessageAtMs = now,
                 )
@@ -1799,11 +1876,11 @@ internal class TelegramAgentResilienceController(
                     time = nowTimeLabel(now),
                     timestampMs = now,
                     deliveryState = "sent",
-                    ttlSeconds = 86_400,
+                    ttlSeconds = ttl,
                 )
                 state.update { current ->
                     current.copy(
-                        chats = (listOf(secretChat) + current.chats).sortedWith(
+                        chats = (listOf(secretChat) + current.chats.filterNot { it.id == actualChatId }).sortedWith(
                             compareByDescending<TelegramChatItem> { it.isPinned }.thenByDescending { it.lastMessageAtMs },
                         ),
                         messagesByChat = current.messagesByChat + (actualChatId to listOf(initMsg)),
@@ -1823,6 +1900,169 @@ internal class TelegramAgentResilienceController(
                 val safeErr = withContext(Dispatchers.IO) { sanitizeError(err.message ?: "E2EE_UNSUPPORTED_BY_SERVER") }
                 onBanner("建立加密聊天失败：$safeErr")
             }
+        }
+    }
+
+    fun acceptSecretChat(chatId: String) {
+        val cleanId = chatId.trim().ifBlank { return }
+        if (!state.value.isAuthenticated) {
+            onBanner("E2EE_UNAVAILABLE: 需登录服务器后接受加密聊天")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject().put("chatId", cleanId.toLongOrNull() ?: cleanId)
+            val res = withContext(Dispatchers.IO) { rpc("telegram.server.acceptSecretChat", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                applySecretChatRecord(cleanId, resp, defaultState = "active")
+                onBanner("已接受端到端加密聊天")
+            }.onFailure { err ->
+                onBanner(sanitizeError("接受加密聊天失败：${err.message ?: "网络异常"}"))
+            }
+        }
+    }
+
+    fun rekeySecretChat(chatId: String) {
+        val cleanId = chatId.trim().ifBlank { return }
+        if (!state.value.isAuthenticated) {
+            onBanner("E2EE_UNAVAILABLE: 需登录服务器后轮换会话密钥")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject().put("chatId", cleanId.toLongOrNull() ?: cleanId)
+            val res = withContext(Dispatchers.IO) { rpc("telegram.server.rekeySecretChat", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                applySecretChatRecord(cleanId, resp, defaultState = "rekeyed")
+                onBanner("端到端加密会话密钥已轮换 (Rekeyed)")
+            }.onFailure { err ->
+                onBanner(sanitizeError("轮换加密会话密钥失败：${err.message ?: "网络异常"}"))
+            }
+        }
+    }
+
+    fun destroySecretChat(chatId: String) {
+        val cleanId = chatId.trim().ifBlank { return }
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject().put("chatId", cleanId.toLongOrNull() ?: cleanId)
+            val res = withContext(Dispatchers.IO) {
+                val remote = if (state.value.isAuthenticated) {
+                    rpc("telegram.server.destroySecretChat", params)
+                } else {
+                    Result.success(JSONObject().put("destroyed", true))
+                }
+                rpc("e2ee.markDestroyed", JSONObject().put("chatId", cleanId))
+                remote
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess {
+                applyDestroyedSecretChatTombstone(cleanId)
+            }.onFailure { err ->
+                // Even if server returns already-destroyed/404, fail closed locally when tombstone was recorded
+                val msg = err.message.orEmpty()
+                if (msg.contains("destroyed", ignoreCase = true) || msg.contains("404")) {
+                    applyDestroyedSecretChatTombstone(cleanId)
+                } else {
+                    onBanner(sanitizeError("销毁加密聊天失败：${msg.ifBlank { "网络异常" }}"))
+                }
+            }
+        }
+    }
+
+    fun refreshSecretChat(chatId: String) {
+        val cleanId = chatId.trim().ifBlank { return }
+        if (!state.value.isAuthenticated) return
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val params = JSONObject().put("chatId", cleanId.toLongOrNull() ?: cleanId)
+            val res = withContext(Dispatchers.IO) { rpc("telegram.server.getSecretChat", params) }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            res.onSuccess { resp ->
+                applySecretChatRecord(cleanId, resp, defaultState = "active")
+            }
+        }
+    }
+
+    fun handleSecretChatUpdatedWs(
+        chatId: String,
+        stateStr: String,
+        keyFingerprint: String? = null,
+        ttlSeconds: Int? = null,
+    ) {
+        val cleanState = stateStr.trim().lowercase(Locale.ROOT)
+        if (cleanState == "destroyed") {
+            scope.launch(Dispatchers.IO) {
+                rpc("e2ee.markDestroyed", JSONObject().put("chatId", chatId))
+            }
+            applyDestroyedSecretChatTombstone(chatId)
+            return
+        }
+        state.update { cur ->
+            cur.copy(
+                chats = cur.chats.map { c ->
+                    if (c.id == chatId) {
+                        c.copy(
+                            isSecretChat = true,
+                            noForwards = true,
+                            secretChatState = cleanState.ifBlank { c.secretChatState ?: "active" },
+                            secretChatFingerprint = keyFingerprint?.takeIf { it.isNotBlank() } ?: c.secretChatFingerprint,
+                            secretFingerprintSeed = keyFingerprint?.takeIf { it.isNotBlank() } ?: c.secretFingerprintSeed,
+                            ttlSeconds = ttlSeconds ?: c.ttlSeconds,
+                        )
+                    } else c
+                },
+            )
+        }
+    }
+
+    private fun applySecretChatRecord(chatId: String, resp: JSONObject, defaultState: String) {
+        val secretObj = resp.optJSONObject("secret_chat") ?: resp.optJSONObject("secretChat") ?: resp
+        val st = secretObj.optNullableString("state")?.lowercase(Locale.ROOT) ?: defaultState
+        val fp = secretObj.optNullableString("key_fingerprint")
+            ?: secretObj.optNullableString("keyFingerprint")
+            ?: secretObj.optJSONObject("safetyFingerprint")?.optNullableString("key_sha256_hex")
+        val ttl = secretObj.optInt("ttl_seconds", -1).takeIf { it >= 0 }
+        handleSecretChatUpdatedWs(chatId, st, fp, ttl)
+    }
+
+    private fun applyDestroyedSecretChatTombstone(chatId: String) {
+        val now = System.currentTimeMillis()
+        val tombstoneText = "Secret chat destroyed — messages scrubbed"
+        val tombstoneMsg = TelegramMessageItem(
+            id = "tombstone-sec-$chatId",
+            conversationId = chatId,
+            senderId = "system",
+            senderName = "E2EE",
+            text = tombstoneText,
+            contentType = "service",
+            outgoing = false,
+            time = nowTimeLabel(now),
+            timestampMs = now,
+            deliveryState = "sent",
+        )
+        state.update { cur ->
+            cur.copy(
+                chats = cur.chats.map { c ->
+                    if (c.id == chatId) {
+                        c.copy(
+                            isSecretChat = true,
+                            noForwards = true,
+                            secretChatState = "destroyed",
+                            draftText = "",
+                            preview = tombstoneText,
+                            subtitle = tombstoneText,
+                        )
+                    } else c
+                },
+                messagesByChat = cur.messagesByChat + (chatId to listOf(tombstoneMsg)),
+                editTarget = cur.editTarget?.takeUnless { it.conversationId == chatId },
+                replyTarget = cur.replyTarget?.takeUnless { it.conversationId == chatId },
+                secretChatDialogChatId = cur.secretChatDialogChatId?.takeUnless { it == chatId },
+                toastBanner = tombstoneText,
+            )
         }
     }
 }

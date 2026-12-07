@@ -199,8 +199,8 @@ fn test_zero_fake_data_cold_start_and_fail_closed_invariants() {
 
     // feature.info parity metadata
     let info = host.dispatch("feature.info", &json!({})).unwrap();
-    assert_eq!(info["desktopParityVersion"], "2.2.6");
-    assert_eq!(info["desktopParityCommit"], "25fd2165");
+    assert_eq!(info["desktopParityVersion"], "2.7.1");
+    assert_eq!(info["desktopParityCommit"], "f4dbe5462d");
 
     // Default endpoint unified to desktop v1.6.6 IP
     let status = host.dispatch("telegram.server.status", &json!({})).unwrap();
@@ -606,7 +606,7 @@ fn test_lock_free_http_concurrency_e2e_t2_e1() {
         .unwrap();
     let b_elapsed = t_b.elapsed();
 
-    assert_eq!(info["desktopParityVersion"], "2.2.6");
+    assert_eq!(info["desktopParityVersion"], "2.7.1");
     assert_eq!(sess["authenticated"], true);
     assert_eq!(saved["stored"], true);
     assert!(

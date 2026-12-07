@@ -109,6 +109,16 @@ fun TelegramSettingsScreen(
     onOpenCommunity: () -> Unit = {},
     onOpenContentHub: () -> Unit = {},
     onOpenOrca: () -> Unit = {},
+    onIssueMcpGrant: (String) -> Unit = {},
+    onRevokeMcpGrant: (String) -> Unit = {},
+    onRefreshIntegrations: () -> Unit = {},
+    onConnectIntegrationApiKey: (integrationId: String, apiKey: String, baseUrl: String?) -> Unit = { _, _, _ -> },
+    onActivateCredential: (String) -> Unit = {},
+    onDeleteCredential: (String) -> Unit = {},
+    onRefreshExtensionSignIn: () -> Unit = {},
+    onAnswerExtensionSignIn: (requestId: String, number: Int) -> Unit = { _, _ -> },
+    onDenyExtensionSignIn: (requestId: String, snooze: String?) -> Unit = { _, _ -> },
+    onClearExtensionSignInSnooze: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -163,6 +173,10 @@ fun TelegramSettingsScreen(
                     onOpenCommunity = onOpenCommunity,
                     onOpenContentHub = onOpenContentHub,
                     onOpenOrca = onOpenOrca,
+                    onRefreshExtensionSignIn = onRefreshExtensionSignIn,
+                    onAnswerExtensionSignIn = onAnswerExtensionSignIn,
+                    onDenyExtensionSignIn = onDenyExtensionSignIn,
+                    onClearExtensionSignInSnooze = onClearExtensionSignInSnooze,
                 )
             } else {
                 AppleSubPageHeader(
@@ -176,6 +190,19 @@ fun TelegramSettingsScreen(
                         onSetStrategy = onSetMagpieStrategy,
                         onConfigureProvider = onConfigureAiProvider,
                         onSyncModelsDev = onSyncModelsDev,
+                        mcpGrants = state.remoteMcpGrants,
+                        onIssueMcpGrant = onIssueMcpGrant,
+                        onRevokeMcpGrant = onRevokeMcpGrant,
+                        integrationsState = state.integrationsState,
+                        onRefreshIntegrations = onRefreshIntegrations,
+                        onConnectIntegrationApiKey = onConnectIntegrationApiKey,
+                        onActivateCredential = onActivateCredential,
+                        onDeleteCredential = onDeleteCredential,
+                        extensionSignInState = state.extensionSignInState,
+                        onRefreshExtensionSignIn = onRefreshExtensionSignIn,
+                        onAnswerExtensionSignIn = onAnswerExtensionSignIn,
+                        onDenyExtensionSignIn = onDenyExtensionSignIn,
+                        onClearExtensionSignInSnooze = onClearExtensionSignInSnooze,
                     )
                 } else {
                     SettingsSubPageContent(
@@ -203,6 +230,10 @@ fun TelegramSettingsScreen(
                         onDeleteCustomTheme = onDeleteCustomTheme,
                         onRefreshCustomThemes = onRefreshCustomThemes,
                         onOpenBilling = onOpenBilling,
+                        onRefreshExtensionSignIn = onRefreshExtensionSignIn,
+                        onAnswerExtensionSignIn = onAnswerExtensionSignIn,
+                        onDenyExtensionSignIn = onDenyExtensionSignIn,
+                        onClearExtensionSignInSnooze = onClearExtensionSignInSnooze,
                     )
                 }
             }
@@ -285,6 +316,10 @@ private fun SettingsOverviewContent(
     onOpenCommunity: () -> Unit = {},
     onOpenContentHub: () -> Unit = {},
     onOpenOrca: () -> Unit = {},
+    onRefreshExtensionSignIn: () -> Unit = {},
+    onAnswerExtensionSignIn: (requestId: String, number: Int) -> Unit = { _, _ -> },
+    onDenyExtensionSignIn: (requestId: String, snooze: String?) -> Unit = { _, _ -> },
+    onClearExtensionSignInSnooze: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -330,6 +365,20 @@ private fun SettingsOverviewContent(
                         )
                     }
                 }
+            }
+        }
+
+        // R14: Prominent Chrome Extension PKCE 3-Choice Sign-In Approval Card when pending
+        if (state.extensionSignInState.requests.isNotEmpty()) {
+            item {
+                ExtensionSignInApprovalCard(
+                    state = state.extensionSignInState,
+                    isZh = !strings.isEnglish,
+                    onRefresh = onRefreshExtensionSignIn,
+                    onAnswer = onAnswerExtensionSignIn,
+                    onDeny = onDenyExtensionSignIn,
+                    onClearSnooze = onClearExtensionSignInSnooze,
+                )
             }
         }
 
@@ -402,7 +451,7 @@ private fun SettingsOverviewContent(
                             FlowerFruitPlushAvatar(
                                 seed = acc.id,
                                 size = 34.dp,
-                                ringKind = SidebarPlushRingKind.RAISED,
+                                ringKind = null,
                                 isDark = palette.isDark,
                                 reducedMotion = state.themeSettings.chatDetails.reducedMotion,
                             )
@@ -810,6 +859,10 @@ private fun SettingsSubPageContent(
     onDeleteCustomTheme: (String) -> Unit = {},
     onRefreshCustomThemes: () -> Unit = {},
     onOpenBilling: () -> Unit = {},
+    onRefreshExtensionSignIn: () -> Unit = {},
+    onAnswerExtensionSignIn: (requestId: String, number: Int) -> Unit = { _, _ -> },
+    onDenyExtensionSignIn: (requestId: String, snooze: String?) -> Unit = { _, _ -> },
+    onClearExtensionSignInSnooze: () -> Unit = {},
 ) {
     val palette = LocalTelegramPalette.current
     val strings = LocalAppleUiStrings.current
@@ -991,6 +1044,16 @@ private fun SettingsSubPageContent(
             }
 
             TelegramSettingsPage.DEVICES_SESSIONS -> {
+                item {
+                    ExtensionSignInApprovalCard(
+                        state = state.extensionSignInState,
+                        isZh = !strings.isEnglish,
+                        onRefresh = onRefreshExtensionSignIn,
+                        onAnswer = onAnswerExtensionSignIn,
+                        onDeny = onDenyExtensionSignIn,
+                        onClearSnooze = onClearExtensionSignInSnooze,
+                    )
+                }
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),

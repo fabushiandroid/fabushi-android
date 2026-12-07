@@ -304,7 +304,7 @@ object ContextUsageEngine {
             (lastCompactionIdx >= 0 && activeMessages.none { it.contentType != "service" && it.contentType != "context_compaction" })
 
         val totalUsed = if (preserveServerReported) {
-            existing!!.usedTokens.coerceAtMost(window)
+            existing.usedTokens.coerceAtMost(window)
         } else {
             rawSlices.sumOf { it.tokens }.coerceAtMost(window)
         }

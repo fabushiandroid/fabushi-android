@@ -4,10 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.MediaPlayer
-import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -178,12 +175,14 @@ internal class TelegramMediaVoiceController(
                     val resolvedMime = resp.optNullableString("mimeType") ?: mimeType
                     val sha256 = resp.optNullableString("sha256")
                     val cached = resp.optBoolean("cached", false)
-                    val diskValid = !localPath.isNullOrBlank() && File(localPath).let { it.isFile && it.length() > 0L }
-                    val finalState = if (diskValid) {
+                    val resolvedPath = localPath?.takeIf { it.isNotBlank() }
+                    val resolvedFile = resolvedPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+                    val diskValid = resolvedFile != null
+                    val finalState = if (resolvedFile != null) {
                         CachedMediaState(
                             mediaId = cleanId,
-                            localPath = localPath,
-                            byteSize = byteSize.takeIf { it > 0L } ?: File(localPath!!).length(),
+                            localPath = resolvedPath,
+                            byteSize = byteSize.takeIf { it > 0L } ?: resolvedFile.length(),
                             mimeType = resolvedMime,
                             sha256 = sha256,
                             cached = cached,
@@ -246,9 +245,64 @@ internal class TelegramMediaVoiceController(
         job.start()
     }
 
-    fun sendMediaAttachment(conversationId: String, fileName: String, mimeType: String, bytes: ByteArray) {
+    fun sendMediaWithCaption(
+        chatId: String,
+        localUri: String,
+        mimeType: String,
+        fileName: String,
+        caption: String?,
+    ) {
+        val cleanUri = localUri.trim()
+        if (cleanUri.isEmpty()) {
+            onBanner("附件路径为空")
+            return
+        }
+        val capturedGen = generationFence.currentGeneration
+        scope.launch {
+            val bytesResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val directFile = File(cleanUri)
+                    when {
+                        directFile.isFile && directFile.canRead() -> directFile.readBytes()
+                        cleanUri.startsWith("file://") -> File(android.net.Uri.parse(cleanUri).path.orEmpty()).readBytes()
+                        else -> appContext.contentResolver.openInputStream(android.net.Uri.parse(cleanUri))?.use { it.readBytes() }
+                            ?: error("无法读取附件 URI")
+                    }
+                }
+            }
+            if (!generationFence.isCurrent(capturedGen)) return@launch
+            bytesResult.onSuccess { bytes ->
+                sendMediaAttachment(
+                    conversationId = chatId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    bytes = bytes,
+                    caption = caption,
+                )
+            }.onFailure { err ->
+                onBanner("读取附件失败：${err.message ?: "权限或路径错误"}")
+            }
+        }
+    }
+
+    fun sendMediaAttachment(
+        conversationId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        caption: String? = null,
+    ) {
         if (bytes.isEmpty()) {
             onBanner("附件内容为空")
+            return
+        }
+        val chat = state.value.chats.firstOrNull { it.id == conversationId }
+        if (chat?.isSecretChat == true) {
+            if (chat.secretChatState == "destroyed") {
+                onBanner("Secret chat destroyed — messages scrubbed")
+            } else {
+                onBanner("E2EE_PLAINTEXT_FORBIDDEN: 加密聊天禁止发送明文媒体附件")
+            }
             return
         }
         bumpChatEpochs(conversationId)
@@ -260,6 +314,13 @@ internal class TelegramMediaVoiceController(
             mimeType.startsWith("audio/") -> "audio"
             else -> "document"
         }
+        // R5: Preserve optional caption cleanly on Document/Audio/Photo/Video; NEVER fall back to filename for captionless photos/videos.
+        val cleanCaption = caption?.trim()?.takeIf { it.isNotEmpty() }
+        val (plainCaption, captionEntities) = if (cleanCaption != null) {
+            TelegramEntitiesEngine.parseMarkdownAndAutoEntities(cleanCaption)
+        } else {
+            "" to emptyList()
+        }
         val nowMs = System.currentTimeMillis()
         val clientNonce = UUID.randomUUID().toString()
         val msgId = "msg-med-${clientNonce.take(8)}"
@@ -268,7 +329,9 @@ internal class TelegramMediaVoiceController(
             conversationId = conversationId,
             senderId = currentUserIdProvider()?.toString() ?: actorIdProvider(),
             senderName = state.value.activeAccount?.displayName ?: "我",
-            text = fileName,
+            text = plainCaption,
+            rawMarkdownText = cleanCaption,
+            entities = captionEntities,
             contentType = contentType,
             outgoing = true,
             time = nowTimeLabel(nowMs),
@@ -278,6 +341,7 @@ internal class TelegramMediaVoiceController(
             mediaBlobId = localBlobId,
             mediaMimeType = mimeType,
             mediaSizeBytes = bytes.size,
+            mediaCaption = cleanCaption,
             clientNonce = clientNonce,
         )
         appendMessage(conversationId, optimistic, false)
@@ -312,15 +376,20 @@ internal class TelegramMediaVoiceController(
                 val fileId = uploaded.optNonNullString("file_id").ifBlank { uploaded.optNonNullString("media_id") }
                 val thumb = uploaded.optNullableString("thumbnail_data_url")
                 if (fileId.isNotBlank()) cachedVoiceBlobs[fileId] = bytes
+                val sendPayload = JSONObject()
+                    .put("chatId", numericChatId)
+                    .put("text", plainCaption)
+                    .put("mediaId", fileId)
+                    .put("contentType", contentType)
+                    .put("filename", fileName)
+                    .put("mimeType", mimeType)
+                    .put("sizeBytes", bytes.size)
+                    .put("clientNonce", clientNonce)
+                if (cleanCaption != null) {
+                    sendPayload.put("caption", cleanCaption)
+                }
                 val sendRes = withContext(Dispatchers.IO) {
-                    rpc(
-                        "telegram.server.sendMessage",
-                        JSONObject()
-                            .put("chatId", numericChatId)
-                            .put("text", fileName)
-                            .put("mediaId", fileId)
-                            .put("clientNonce", clientNonce),
-                    )
+                    rpc("telegram.server.sendMessage", sendPayload)
                 }
                 if (!generationFence.isCurrent(capturedGen)) return@launch
                 sendRes.onSuccess { resp ->
@@ -435,7 +504,7 @@ internal class TelegramMediaVoiceController(
     }
 
     // ------------------------------------------------------------------------
-    // Voice Recording (Real RECORD_AUDIO Guard + Fail-Closed Round Video Note)
+    // Unified Voice Recording Lifecycle (Click-to-Record + Hold-to-Record, R5)
     // ------------------------------------------------------------------------
 
     fun toggleComposerRecordMode() {
@@ -449,10 +518,26 @@ internal class TelegramMediaVoiceController(
         }
     }
 
+    fun startHandsFreeVoiceRecording(chatId: String) {
+        startVoiceOrVideoRecording(chatId = chatId, startLockedHandsFree = true)
+    }
+
     @SuppressLint("MissingPermission")
-    fun startVoiceOrVideoRecording() {
+    fun startVoiceOrVideoRecording(chatId: String? = null, startLockedHandsFree: Boolean = false) {
         val currentState = state.value
-        if (currentState.recordingState.isRecording) return
+        if (currentState.recordingState.isRecording) {
+            if (startLockedHandsFree && !currentState.recordingState.lockedHandsFree) {
+                state.update { cur ->
+                    cur.copy(
+                        recordingState = cur.recordingState.copy(
+                            lockedHandsFree = true,
+                            recordingChatId = chatId ?: cur.recordingState.recordingChatId ?: cur.activeChatId,
+                        ),
+                    )
+                }
+            }
+            return
+        }
 
         // ZS-6 / STATIC-NOFAKE-VIDEONOTE-01: Round video capture requires a real camera pipeline;
         // fail closed honestly instead of recording 0 bytes or faking a round video message.
@@ -479,62 +564,48 @@ internal class TelegramMediaVoiceController(
         }
 
         val startResult = voiceRecorder.start()
-        val startedRecorder = startResult.isSuccess
-        if (!startedRecorder) {
+        if (startResult.isFailure) {
             val err = startResult.exceptionOrNull()
             onBanner("启动麦克风录制失败：${err?.message ?: err?.javaClass?.simpleName ?: "设备不可用"}")
             return
         }
         val startedAt = System.currentTimeMillis()
+        val resolvedChatId = chatId ?: currentState.activeChatId
         state.update {
             it.copy(
                 recordingState = it.recordingState.copy(
                     isRecording = true,
-                    lockedHandsFree = false,
+                    lockedHandsFree = startLockedHandsFree,
                     elapsedMs = 0L,
                     dragOffsetX = 0f,
                     dragOffsetY = 0f,
                     liveBars = emptyList(),
+                    peakAmplitude = 0,
+                    currentVuLevel = 0,
+                    warning = null,
+                    recordingChatId = resolvedChatId,
                 ),
             )
         }
         recordingTimerJob?.cancel()
         recordingTimerJob = scope.launch {
-            var audioRecord: AudioRecord? = null
-            val minBuf = runCatching {
-                AudioRecord.getMinBufferSize(16_000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            }.getOrDefault(0)
-            if (minBuf > 0 && (!startedRecorder || !voiceRecorder.isRecording)) {
-                runCatching {
-                    audioRecord = AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        16_000,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf * 2,
+            while (isActive && state.value.recordingState.isRecording) {
+                val elapsed = System.currentTimeMillis() - startedAt
+                val amp = voiceRecorder.currentMaxAmplitude()
+                val bar = TelegramWaveformCodec.computeAmplitudeBar31(amp)
+                state.update { current ->
+                    val nextPeak = maxOf(current.recordingState.peakAmplitude, amp)
+                    val nextBars = (current.recordingState.liveBars + bar).takeLast(100)
+                    current.copy(
+                        recordingState = current.recordingState.copy(
+                            elapsedMs = elapsed,
+                            liveBars = nextBars,
+                            peakAmplitude = nextPeak,
+                            currentVuLevel = bar,
+                        ),
                     )
-                    audioRecord?.startRecording()
                 }
-            }
-            val pcmBuf = ShortArray(512)
-            try {
-                while (isActive && state.value.recordingState.isRecording) {
-                    val elapsed = System.currentTimeMillis() - startedAt
-                    val bar = if (audioRecord != null && audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        val read = audioRecord?.read(pcmBuf, 0, pcmBuf.size) ?: 0
-                        TelegramWaveformCodec.computeRmsBar31(pcmBuf, read)
-                    } else {
-                        1
-                    }
-                    state.update { current ->
-                        val nextBars = (current.recordingState.liveBars + bar).takeLast(100)
-                        current.copy(recordingState = current.recordingState.copy(elapsedMs = elapsed, liveBars = nextBars))
-                    }
-                    delay(90)
-                }
-            } finally {
-                runCatching { audioRecord?.stop() }
-                runCatching { audioRecord?.release() }
+                delay(60L)
             }
         }
     }
@@ -562,6 +633,7 @@ internal class TelegramMediaVoiceController(
 
     fun cancelRecording() {
         recordingTimerJob?.cancel()
+        recordingTimerJob = null
         if (voiceRecorder.isRecording) voiceRecorder.cancel()
         state.update {
             it.copy(
@@ -575,6 +647,23 @@ internal class TelegramMediaVoiceController(
         val snap = state.value.recordingState
         if (!snap.isRecording) return
         recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        val targetChatId = conversationId.ifBlank { snap.recordingChatId.orEmpty() }
+        val isZh = !isEnglishLanguage(state.value.uiLanguage)
+
+        // R5 Short-recording guard (< 350ms): prevent accidental short tap from sending silent 0:01 clips
+        if (snap.elapsedMs < MIN_VOICE_RECORDING_MS) {
+            if (voiceRecorder.isRecording) voiceRecorder.cancel()
+            val warn = if (isZh) "录音时间过短（少于 0.35 秒），已自动取消" else "Recording too short (< 0.35s) — discarded"
+            state.update {
+                it.copy(
+                    recordingState = ActiveRecordingState(mode = snap.mode, warning = warn),
+                    toastBanner = warn,
+                )
+            }
+            return
+        }
+
         val recordedBytes = if (voiceRecorder.isRecording) {
             voiceRecorder.stop().getOrNull()?.bytes
         } else null
@@ -591,9 +680,30 @@ internal class TelegramMediaVoiceController(
             onBanner("未采集到有效语音音频数据，请重试")
             return
         }
+        // R5 Silent-audio guard: if multiple 60ms VU polls ran and peak amplitude stayed completely silent, warn instead of sending a silent clip
+        if (snap.liveBars.size >= 6 && snap.peakAmplitude <= SILENCE_AMPLITUDE_THRESHOLD) {
+            val warn = if (isZh) "未检测到有效人声音量，未发送静音语音" else "No microphone audio detected — silent clip not sent"
+            state.update {
+                it.copy(
+                    recordingState = ActiveRecordingState(mode = snap.mode, warning = warn),
+                    toastBanner = warn,
+                )
+            }
+            return
+        }
+
+        val chat = state.value.chats.firstOrNull { it.id == targetChatId }
+        if (chat?.isSecretChat == true) {
+            onBanner(
+                if (chat.secretChatState == "destroyed") "Secret chat destroyed — messages scrubbed"
+                else "E2EE_PLAINTEXT_FORBIDDEN: 加密聊天禁止明文语音上传",
+            )
+            return
+        }
 
         val durationSec = ((snap.elapsedMs / 1000L).toInt()).coerceAtLeast(1)
-        val bars100 = TelegramWaveformCodec.normalizeTo100Bars(snap.liveBars, seedHint = conversationId)
+        val bars100 = TelegramWaveformCodec.normalizeTo100Bars(snap.liveBars, seedHint = targetChatId)
+        val waveformB64 = TelegramWaveformCodec.encodeBase64(bars100)
         val blobId = "voice-${UUID.randomUUID()}"
         val fileName = "$blobId.m4a"
         val mimeType = "audio/mp4"
@@ -605,10 +715,10 @@ internal class TelegramMediaVoiceController(
         val msgId = "msg-rec-${clientNonce.take(8)}"
         val msg = TelegramMessageItem(
             id = msgId,
-            conversationId = conversationId,
+            conversationId = targetChatId,
             senderId = currentUserIdProvider()?.toString() ?: actorIdProvider(),
             senderName = state.value.activeAccount?.displayName ?: "我",
-            text = "🎙 语音消息 (${durationSec}s)",
+            text = "",
             contentType = "voice",
             outgoing = true,
             time = nowTimeLabel(nowMs),
@@ -636,9 +746,9 @@ internal class TelegramMediaVoiceController(
                     ),
             )
         }
-        appendMessage(conversationId, msg, false)
+        appendMessage(targetChatId, msg, false)
 
-        val numericChatId = conversationId.toLongOrNull()
+        val numericChatId = targetChatId.toLongOrNull()
         if (state.value.isAuthenticated && numericChatId != null) {
             val capturedGen = generationFence.currentGeneration
             scope.launch {
@@ -660,7 +770,7 @@ internal class TelegramMediaVoiceController(
                     if (isUnauthorizedError(err)) {
                         onUnauthorized(err?.message ?: "HTTP 401", capturedGen)
                     } else {
-                        updateMessage(conversationId, msgId) { it.copy(deliveryState = "failed") }
+                        updateMessage(targetChatId, msgId) { it.copy(deliveryState = "failed") }
                         onBanner("语音上传失败：${err?.message ?: "网络异常"}")
                     }
                     return@launch
@@ -674,8 +784,13 @@ internal class TelegramMediaVoiceController(
                         "telegram.server.sendMessage",
                         JSONObject()
                             .put("chatId", numericChatId)
-                            .put("text", "🎙 语音消息 (${durationSec}s)")
+                            .put("text", "")
+                            .put("contentType", "voice")
                             .put("mediaId", fileId)
+                            .put("filename", fileName)
+                            .put("mimeType", mimeType)
+                            .put("durationSeconds", durationSec)
+                            .put("waveformBase64", waveformB64)
                             .put("clientNonce", clientNonce),
                     )
                 }
@@ -685,17 +800,22 @@ internal class TelegramMediaVoiceController(
                         ?: resp.optLong("id").takeIf { it > 0L }?.toString()
                         ?: msgId
                     val serverDateMs = resp.optLong("date_ms").takeIf { it > 0L } ?: nowMs
-                    reconcileSent(conversationId, msgId, serverMsgId, serverDateMs, fileId.ifBlank { blobId }, null)
+                    reconcileSent(targetChatId, msgId, serverMsgId, serverDateMs, fileId.ifBlank { blobId }, null)
                 }.onFailure { err ->
                     if (isUnauthorizedError(err)) {
                         onUnauthorized(err.message ?: "HTTP 401", capturedGen)
                     } else {
-                        updateMessage(conversationId, msgId) { it.copy(deliveryState = "failed") }
+                        updateMessage(targetChatId, msgId) { it.copy(deliveryState = "failed") }
                         onBanner("语音发送失败：${err.message ?: "网络异常"}")
                     }
                 }
             }
         }
+    }
+
+    companion object {
+        private const val MIN_VOICE_RECORDING_MS = 350L
+        private const val SILENCE_AMPLITUDE_THRESHOLD = 40
     }
 
     // ------------------------------------------------------------------------

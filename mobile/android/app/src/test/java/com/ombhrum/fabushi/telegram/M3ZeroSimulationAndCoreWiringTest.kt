@@ -67,13 +67,13 @@ class M3ZeroSimulationAndCoreWiringTest {
 
         val rejected = listOf(
             "",
-            "http://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/app.apk",
-            "https://user:pass@github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/app.apk",
-            "https://github.com:8443/fabushiandroid/fabushi-android/releases/download/v2.6.0/app.apk",
+            "http://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/app.apk",
+            "https://user:pass@github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/app.apk",
+            "https://github.com:8443/fabushiandroid/fabushi-android/releases/download/v2.7.0/app.apk",
             "https://github.com/fabushiandroid/fabushi-android/releases/download/../evil/app.apk",
             "https://github.com/fabushiandroid/fabushi-android/releases/download/%2e%2e/app.apk",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/a%5cb.apk",
-            "https://github.com/evil/fabushi-android/releases/download/v2.6.0/app.apk",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/a%5cb.apk",
+            "https://github.com/evil/fabushi-android/releases/download/v2.7.0/app.apk",
             "https://github.com/fabushiandroid/fabushi-android/releases/download/",
         )
         for (bad in rejected) {
@@ -92,10 +92,10 @@ class M3ZeroSimulationAndCoreWiringTest {
             {
               "schemaVersion": 1,
               "repository": "fabushiandroid/fabushi-android",
-              "tag": "v2.6.0",
-              "version": "2.6.0",
-              "versionCode": 20600,
-              "apk": "Fabushi-v2.6.0.apk",
+              "tag": "v2.7.0",
+              "version": "2.7.0",
+              "versionCode": 20700,
+              "apk": "Fabushi-v2.7.0.apk",
               "sha256": "$sha",
               "size": 1048576
             }
@@ -105,16 +105,16 @@ class M3ZeroSimulationAndCoreWiringTest {
             ArtEmulatingJSONObject(
                 """
                 {
-                  "name": "Fabushi-v2.6.0.apk",
+                  "name": "Fabushi-v2.7.0.apk",
                   "size": 1048576,
-                  "browser_download_url": "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/Fabushi-v2.6.0.apk"
+                  "browser_download_url": "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/Fabushi-v2.7.0.apk"
                 }
                 """.trimIndent(),
             ),
         )
         val candidate = AndroidUpdateValidator.parseReleaseManifest(
             manifest = validManifest,
-            expectedTag = "v2.6.0",
+            expectedTag = "v2.7.0",
             currentVersion = "2.5.0",
             currentVersionCode = 20500L,
             assets = assets,
@@ -122,16 +122,16 @@ class M3ZeroSimulationAndCoreWiringTest {
             maxApkBytes = 500L * 1024L * 1024L,
         )
         assertNotNull(candidate)
-        assertEquals("2.6.0", candidate!!.version)
+        assertEquals("2.7.0", candidate!!.version)
         assertNull(candidate.notes)
 
         val nullRepoManifest = ArtEmulatingJSONObject(
-            """{"schemaVersion":1,"repository":null,"tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"a.apk","sha256":"$sha","size":100}""",
+            """{"schemaVersion":1,"repository":null,"tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"a.apk","sha256":"$sha","size":100}""",
         )
         assertNull(
             AndroidUpdateValidator.parseReleaseManifest(
                 manifest = nullRepoManifest,
-                expectedTag = "v2.6.0",
+                expectedTag = "v2.7.0",
                 currentVersion = "2.5.0",
                 currentVersionCode = 20500L,
                 assets = assets,
@@ -593,14 +593,14 @@ class M3ZeroSimulationAndCoreWiringTest {
                     it.customThemes.any { t -> t.name == "M3 Midnight" }
                 }
 
-                // 7. Media viewer zoom & pan math + What's New v2.6.0
+                // 7. Media viewer zoom & pan math + What's New v2.7.0
                 assertEquals(1f, clampMediaZoomScale(0.2f), 0.001f)
                 assertEquals(5f, clampMediaZoomScale(9.0f), 0.001f)
                 assertEquals(Offset.Zero, clampMediaPanOffset(Offset(999f, 999f), 1f, 1000, 1000))
                 val clampedPan = clampMediaPanOffset(Offset(5000f, -5000f), 2f, 1000, 800)
                 assertEquals(500f, clampedPan.x, 0.01f)
                 assertEquals(-400f, clampedPan.y, 0.01f)
-                assertEquals("2.6.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
+                assertEquals("2.7.0", FabushiWhatsNewCatalog.CURRENT_RELEASE_VERSION)
 
                 // 8. Atomic multi-account switch wipes previous account in-memory caches
                 fix.vm.addAccount("First Account", "", "first_user")
@@ -633,7 +633,7 @@ class M3ZeroSimulationAndCoreWiringTest {
         val testStore = ProviderStore(
             dir = tempDir,
             cipher = AesGcmKeyCipher { aesKey },
-            userAgent = "FabushiTest/2.6.0",
+            userAgent = "FabushiTest/2.7.0",
         )
         val testMikaApp = object : MikaApp() {
             override fun getFilesDir(): File = tempDir
@@ -700,13 +700,13 @@ class M3ZeroSimulationAndCoreWiringTest {
     @Test
     fun otaValidatorRejectsQueryFragmentDoubleEncodingBadSegmentsBadIntegersAndUntrustedAssetWithoutThrowing() {
         val rejectedUrls = listOf(
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/a.apk?redirect=https://evil.com",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/a.apk#evil",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/a.apk?redirect=https://evil.com",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/a.apk#evil",
             "https://github.com/fabushiandroid/fabushi-android/releases/download/%252e%252e/a.apk",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/sub/a.apk",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/sub/a.apk",
             "https://github.com/fabushiandroid/fabushi-android/releases/download/not-a-tag/a.apk",
-            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/.hidden.apk",
+            "https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/.hidden.apk",
         )
         for (bad in rejectedUrls) {
             try {
@@ -720,21 +720,21 @@ class M3ZeroSimulationAndCoreWiringTest {
         val sha = "b".repeat(64)
         val goodAssets = JSONArray().put(
             ArtEmulatingJSONObject(
-                """{"name":"app.apk","size":1048576,"browser_download_url":"https://github.com/fabushiandroid/fabushi-android/releases/download/v2.6.0/app.apk"}""",
+                """{"name":"app.apk","size":1048576,"browser_download_url":"https://github.com/fabushiandroid/fabushi-android/releases/download/v2.7.0/app.apk"}""",
             ),
         )
         val badManifests = listOf(
-            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":-500}""",
-            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":0}""",
-            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":null}""",
-            """{"schemaVersion":"1","repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":1048576}""",
-            """{"schemaVersion":1.9,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":1048576}""",
-            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":"20600","apk":"app.apk","sha256":"$sha","size":1048576}""",
+            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":-500}""",
+            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":0}""",
+            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":null}""",
+            """{"schemaVersion":"1","repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":1048576}""",
+            """{"schemaVersion":1.9,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":1048576}""",
+            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":"20700","apk":"app.apk","sha256":"$sha","size":1048576}""",
         )
         for (raw in badManifests) {
             val res = AndroidUpdateValidator.parseReleaseManifest(
                 manifest = ArtEmulatingJSONObject(raw),
-                expectedTag = "v2.6.0",
+                expectedTag = "v2.7.0",
                 currentVersion = "2.5.0",
                 currentVersionCode = 20500L,
                 assets = goodAssets,
@@ -746,7 +746,7 @@ class M3ZeroSimulationAndCoreWiringTest {
 
         // Untrusted asset URL must return null instead of throwing uncaught IllegalArgumentException (OTA-03)
         val validManifest = ArtEmulatingJSONObject(
-            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.6.0","version":"2.6.0","versionCode":20600,"apk":"app.apk","sha256":"$sha","size":1048576}""",
+            """{"schemaVersion":1,"repository":"fabushiandroid/fabushi-android","tag":"v2.7.0","version":"2.7.0","versionCode":20700,"apk":"app.apk","sha256":"$sha","size":1048576}""",
         )
         val evilAssets = JSONArray().put(
             ArtEmulatingJSONObject(
@@ -756,7 +756,7 @@ class M3ZeroSimulationAndCoreWiringTest {
         assertNull(
             AndroidUpdateValidator.parseReleaseManifest(
                 manifest = validManifest,
-                expectedTag = "v2.6.0",
+                expectedTag = "v2.7.0",
                 currentVersion = "2.5.0",
                 currentVersionCode = 20500L,
                 assets = evilAssets,

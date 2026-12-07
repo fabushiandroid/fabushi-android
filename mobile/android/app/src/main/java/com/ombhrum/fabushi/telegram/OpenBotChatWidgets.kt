@@ -1,5 +1,8 @@
 package com.ombhrum.fabushi.telegram
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -70,6 +73,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -1466,6 +1470,117 @@ fun formatQueueSteerRefusalLabel(reason: String?, isZh: Boolean): String = when 
     else -> if (isZh) "未插入 · 保持排队" else "Not steered"
 }
 
+// ============================================================================
+// 3b. Compact Streaming Session HUD Pill (Desktop 5ad6f712e4, R15)
+// ============================================================================
+
+@Composable
+fun StreamingSessionHudPill(
+    hud: StreamingSessionHudState?,
+    palette: TelegramPalette,
+    isZh: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (hud == null || (!hud.active && hud.outputTokens <= 0L)) return
+    val elapsedStr = if (hud.elapsedMs >= 1000L) {
+        String.format(Locale.US, "%.1fs", hud.elapsedMs / 1000.0)
+    } else {
+        "${hud.elapsedMs}ms"
+    }
+    val tokStr = ContextUsageEngine.formatCompactTokens(hud.outputTokens, isZh)
+    val tpsStr = if (hud.tokensPerSecond > 0.05) {
+        String.format(Locale.US, "%.1f tok/s", hud.tokensPerSecond)
+    } else ""
+    val phaseLabel = hud.phase.trim().ifBlank { if (hud.active) (if (isZh) "生成中" else "Streaming") else (if (isZh) "已完成" else "Done") }
+
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .testTag("streaming-session-hud-${hud.chatId}"),
+        shape = RoundedCornerShape(999.dp),
+        color = palette.groupedRowBg.copy(alpha = 0.94f),
+        border = BorderStroke(0.5.dp, palette.groupedBorder),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (hud.active) palette.statusGreenText else palette.primaryAccent),
+            )
+            Text(
+                text = buildList {
+                    add(phaseLabel)
+                    if (tpsStr.isNotEmpty()) add(tpsStr)
+                    if (hud.outputTokens > 0L) add("$tokStr tok")
+                    if (hud.elapsedMs > 0L) add(elapsedStr)
+                }.joinToString(" · "),
+                color = palette.secondaryText,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 4. Antigravity-Style Composer Queue Tray (`R8`, `8d8746283f` / `v2.2.7`)
+// ============================================================================
+
+internal fun sanitizeQueueItemSingleLine(item: QueuedMessageItem): String {
+    val src = item.sanitizedSingleLine.ifBlank { item.text }
+    return src
+        .replace('\r', ' ')
+        .replace('\n', ' ')
+        .replace(Regex("\\s+"), " ")
+        .trim()
+}
+
+private data class QueueBadgeStyle(
+    val label: String,
+    val bg: Color,
+    val fg: Color,
+)
+
+private fun resolveQueueBadgeStyle(
+    badgeKind: String,
+    isZh: Boolean,
+    palette: TelegramPalette,
+): QueueBadgeStyle = when (badgeKind.trim().lowercase(Locale.ROOT)) {
+    "workflow" -> QueueBadgeStyle(
+        label = if (isZh) "工作流" else "Workflow",
+        bg = palette.primaryAccent.copy(alpha = 0.16f),
+        fg = palette.primaryAccent,
+    )
+    "routine" -> QueueBadgeStyle(
+        label = if (isZh) "例行" else "Routine",
+        bg = palette.warningColor.copy(alpha = 0.18f),
+        fg = palette.warningTextColor,
+    )
+    "subagent" -> QueueBadgeStyle(
+        label = if (isZh) "子智能体" else "Subagent",
+        bg = Color(0xFF8A4CFF).copy(alpha = 0.16f),
+        fg = if (palette.isDark) Color(0xFFC4A1FF) else Color(0xFF6B2ED8),
+    )
+    "running" -> QueueBadgeStyle(
+        label = if (isZh) "运行中" else "Running",
+        bg = palette.secretGreen.copy(alpha = 0.16f),
+        fg = palette.statusGreenText,
+    )
+    else -> QueueBadgeStyle(
+        label = if (isZh) "排队" else "Queued",
+        bg = palette.inputBg,
+        fg = palette.secondaryText,
+    )
+}
+
 @Composable
 fun QueuedMessagesBarAndSheet(
     chatId: String,
@@ -1479,101 +1594,361 @@ fun QueuedMessagesBarAndSheet(
     modifier: Modifier = Modifier,
     paused: Boolean = false,
     onTogglePause: (() -> Unit)? = null,
+    onRunNow: ((String) -> Unit)? = null,
+    onMoveUp: ((String) -> Unit)? = null,
+    onClearAll: (() -> Unit)? = null,
+    isBotIdle: Boolean = false,
+    onCopyText: ((String) -> Unit)? = null,
 ) {
     if (queued.isEmpty()) return
+    val context = LocalContext.current
+    var trayExpanded by remember(chatId) { mutableStateOf(true) }
+    var expandedItemId by remember(chatId) { mutableStateOf<String?>(null) }
     var showSheet by remember(chatId) { mutableStateOf(false) }
     var editingItem by remember(chatId) { mutableStateOf<QueuedMessageItem?>(null) }
     var editBuffer by remember(chatId) { mutableStateOf("") }
     val hasRefused = queued.any { it.steerRefused }
 
+    val copyItemText: (String) -> Unit = { txt ->
+        if (onCopyText != null) {
+            onCopyText(txt)
+        } else {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("queued_message", txt))
+        }
+    }
+    val triggerMoveUp: (String) -> Unit = { id ->
+        if (onMoveUp != null) onMoveUp(id) else onMove(id, true)
+    }
+    val triggerRunOrSteer: (String) -> Unit = { id ->
+        if (isBotIdle && onRunNow != null) onRunNow(id) else onSteerNow(id)
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .clickable { showSheet = true },
+            .testTag("composer-queue-tray-$chatId"),
         shape = RoundedCornerShape(14.dp),
         color = palette.warningSoftBg,
         border = BorderStroke(0.75.dp, palette.warningColor.copy(alpha = 0.45f)),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TelegramIcon(
-                glyph = TelegramGlyph.CLOCK_SENDING,
-                tint = palette.warningTextColor,
-                size = 16.dp,
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = if (isZh) {
-                            "${queued.size} 条排队消息" + if (paused) "（已暂停）" else ""
-                        } else {
-                            "${queued.size} queued" + if (paused) " (Paused)" else ""
-                        },
-                        color = palette.warningTextColor,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                    )
-                    if (hasRefused) {
-                        val firstRefused = queued.first { it.steerRefused }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = palette.destructiveRed.copy(alpha = 0.16f),
-                        ) {
-                            Text(
-                                text = formatQueueSteerRefusalLabel(firstRefused.steerRefusedReason, isZh),
-                                color = palette.destructiveRed,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                            )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Collapsible Summary Header Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { trayExpanded = !trayExpanded }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("composer-queue-summary-bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TelegramIcon(
+                    glyph = TelegramGlyph.CLOCK_SENDING,
+                    tint = palette.warningTextColor,
+                    size = 15.dp,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = if (isZh) {
+                                "${queued.size} 条排队" + if (paused) "（已暂停）" else ""
+                            } else {
+                                "${queued.size} queued" + if (paused) " (Paused)" else ""
+                            },
+                            color = palette.warningTextColor,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                        )
+                        val headBadge = resolveQueueBadgeStyle(queued.first().badgeKind, isZh, palette)
+                        if (queued.first().badgeKind != "message") {
+                            Surface(shape = RoundedCornerShape(999.dp), color = headBadge.bg) {
+                                Text(
+                                    text = headBadge.label,
+                                    color = headBadge.fg,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (hasRefused) {
+                            val firstRefused = queued.first { it.steerRefused }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.destructiveRed.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    text = formatQueueSteerRefusalLabel(firstRefused.steerRefusedReason, isZh),
+                                    color = palette.destructiveRed,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
                         }
                     }
+                    if (!trayExpanded) {
+                        Text(
+                            text = sanitizeQueueItemSingleLine(queued.first()),
+                            color = palette.primaryText,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-                Text(
-                    text = queued.first().text,
-                    color = palette.primaryText,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (onTogglePause != null) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = palette.surfaceColor.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onTogglePause),
-                ) {
+                if (onTogglePause != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.surfaceColor.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onTogglePause),
+                    ) {
+                        Text(
+                            text = if (paused) {
+                                if (isZh) "继续" else "Resume"
+                            } else {
+                                if (isZh) "暂停" else "Pause"
+                            },
+                            color = palette.primaryText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+                if (onClearAll != null && queued.size > 1) {
                     Text(
-                        text = if (paused) {
-                            if (isZh) "继续" else "Resume"
-                        } else {
-                            if (isZh) "暂停" else "Pause"
-                        },
-                        color = palette.primaryText,
-                        fontSize = 11.sp,
+                        text = if (isZh) "清空" else "Clear",
+                        color = palette.destructiveRed,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onClearAll)
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .testTag("composer-queue-clear-all"),
                     )
                 }
+                Text(
+                    text = if (isZh) "管理" else "All",
+                    color = palette.warningTextColor,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showSheet = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                TelegramIcon(
+                    glyph = if (trayExpanded) TelegramGlyph.CHEVRON_DOWN else TelegramGlyph.CHEVRON_RIGHT,
+                    tint = palette.warningTextColor,
+                    size = 13.dp,
+                )
             }
-            Text(
-                text = if (isZh) "管理" else "Manage",
-                color = palette.warningTextColor,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp,
-            )
+
+            // Inline Antigravity Single-Line Queue Rows with Tap-to-Expand Detail Card
+            AnimatedVisibility(visible = trayExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    queued.take(4).forEachIndexed { idx, item ->
+                        val isRowExpanded = expandedItemId == item.id
+                        val badge = resolveQueueBadgeStyle(item.badgeKind, isZh, palette)
+                        val singleLine = sanitizeQueueItemSingleLine(item)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.surfaceColor.copy(alpha = 0.92f),
+                            border = BorderStroke(
+                                0.6.dp,
+                                if (item.steerRefused) palette.warningColor else palette.groupedBorder,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    expandedItemId = if (isRowExpanded) null else item.id
+                                }
+                                .testTag("composer-queue-row-${item.id}"),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Surface(shape = RoundedCornerShape(6.dp), color = badge.bg) {
+                                        Text(
+                                            text = badge.label,
+                                            color = badge.fg,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = singleLine,
+                                        color = palette.primaryText,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (idx > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .clickable { triggerMoveUp(item.id) }
+                                                .testTag("composer-queue-move-up-${item.id}"),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            TelegramIcon(TelegramGlyph.ARROW_UP, tint = palette.secondaryText, size = 13.dp)
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .clickable { onDelete(item.id) }
+                                            .testTag("composer-queue-remove-${item.id}"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TelegramIcon(TelegramGlyph.CLOSE, tint = palette.secondaryText, size = 12.dp)
+                                    }
+                                }
+
+                                // Tap-to-Expand Inline Detail Card (Copy / Edit / Run Now or Steer / Remove)
+                                if (isRowExpanded) {
+                                    HorizontalDivider(color = palette.groupedBorder.copy(alpha = 0.6f), thickness = 0.5.dp)
+                                    if (editingItem?.id == item.id) {
+                                        OutlinedTextField(
+                                            value = editBuffer,
+                                            onValueChange = { editBuffer = it },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = palette.primaryText),
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                                        ) {
+                                            TextButton(onClick = { editingItem = null }) {
+                                                Text(if (isZh) "取消" else "Cancel", fontSize = 11.sp)
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    onEdit(item.id, editBuffer)
+                                                    editingItem = null
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent, contentColor = Color.White),
+                                            ) {
+                                                Text(if (isZh) "保存" else "Save", fontSize = 11.sp)
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = item.text,
+                                            color = palette.primaryText,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                        )
+                                        if (item.steerRefused) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = palette.warningSoftBg,
+                                                modifier = Modifier.testTag("queue-steer-refused-badge-${item.id}"),
+                                            ) {
+                                                Text(
+                                                    text = formatQueueSteerRefusalLabel(item.steerRefusedReason, isZh),
+                                                    color = palette.warningTextColor,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = if (isZh) "复制" else "Copy",
+                                                color = palette.primaryAccent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable { copyItemText(item.text) }
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            )
+                                            Text(
+                                                text = if (isZh) "编辑" else "Edit",
+                                                color = palette.primaryAccent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        editingItem = item
+                                                        editBuffer = item.text
+                                                    }
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            )
+                                            Spacer(Modifier.weight(1f))
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = palette.primaryAccent,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable { triggerRunOrSteer(item.id) }
+                                                    .testTag("composer-queue-run-now-${item.id}"),
+                                            ) {
+                                                Text(
+                                                    text = if (isBotIdle && onRunNow != null) {
+                                                        if (isZh) "立即发送" else "Run Now"
+                                                    } else {
+                                                        if (isZh) "立即插入" else "Steer"
+                                                    },
+                                                    color = Color.White,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (queued.size > 4) {
+                        Text(
+                            text = if (isZh) "查看全部 ${queued.size} 条排队消息…" else "View all ${queued.size} queued items…",
+                            color = palette.warningTextColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable { showSheet = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1582,6 +1957,7 @@ fun QueuedMessagesBarAndSheet(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 580.dp)
                     .padding(horizontal = 14.dp, vertical = 20.dp),
                 shape = RoundedCornerShape(22.dp),
                 color = palette.sheetBg,
@@ -1605,13 +1981,18 @@ fun QueuedMessagesBarAndSheet(
                             fontSize = 17.sp,
                         )
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (onClearAll != null) {
+                                TextButton(onClick = { onClearAll(); showSheet = false }) {
+                                    Text(if (isZh) "清空全部" else "Clear All", color = palette.destructiveRed, fontSize = 12.sp)
+                                }
+                            }
                             if (onTogglePause != null) {
                                 TextButton(onClick = onTogglePause) {
                                     Text(
                                         text = if (paused) {
-                                            if (isZh) "恢复队列" else "Resume"
+                                            if (isZh) "恢复" else "Resume"
                                         } else {
-                                            if (isZh) "暂停队列" else "Pause"
+                                            if (isZh) "暂停" else "Pause"
                                         },
                                         color = palette.primaryAccent,
                                         fontSize = 12.sp,
@@ -1649,100 +2030,134 @@ fun QueuedMessagesBarAndSheet(
                             }
                         }
                     } else {
-                        queued.forEachIndexed { idx, item ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.groupedRowBg,
-                                border = BorderStroke(
-                                    0.6.dp,
-                                    if (item.steerRefused) palette.warningColor else palette.groupedBorder,
-                                ),
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            queued.forEachIndexed { idx, item ->
+                                val badge = resolveQueueBadgeStyle(item.badgeKind, isZh, palette)
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.groupedRowBg,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        if (item.steerRefused) palette.warningColor else palette.groupedBorder,
+                                    ),
                                 ) {
-                                    Text(
-                                        text = "${idx + 1}. ${item.text}",
-                                        color = palette.primaryText,
-                                        fontSize = 14.sp,
-                                    )
-                                    // E08: Explicit distinction between routine-run refusal vs provider-unsupported
-                                    if (item.steerRefused) {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = palette.warningSoftBg,
-                                            modifier = Modifier.testTag("queue-steer-refused-badge-${item.id}"),
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
+                                            Surface(shape = RoundedCornerShape(6.dp), color = badge.bg) {
+                                                Text(
+                                                    text = badge.label,
+                                                    color = badge.fg,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                )
+                                            }
                                             Text(
-                                                text = formatQueueSteerRefusalLabel(item.steerRefusedReason, isZh),
-                                                color = palette.warningTextColor,
+                                                text = "#${idx + 1}",
+                                                color = palette.groupedSecondaryText,
                                                 fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                fontWeight = FontWeight.Medium,
                                             )
                                         }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            IconButton(
-                                                onClick = { onMove(item.id, true) },
-                                                enabled = idx > 0,
-                                                modifier = Modifier.size(30.dp),
+                                        Text(
+                                            text = item.text,
+                                            color = palette.primaryText,
+                                            fontSize = 14.sp,
+                                        )
+                                        if (item.steerRefused) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = palette.warningSoftBg,
+                                                modifier = Modifier.testTag("queue-steer-refused-badge-${item.id}"),
                                             ) {
-                                                TelegramIcon(TelegramGlyph.ARROW_UP, tint = palette.secondaryText, size = 16.dp)
-                                            }
-                                            IconButton(
-                                                onClick = { onMove(item.id, false) },
-                                                enabled = idx < queued.lastIndex,
-                                                modifier = Modifier.size(30.dp),
-                                            ) {
-                                                TelegramIcon(TelegramGlyph.CHEVRON_DOWN, tint = palette.secondaryText, size = 16.dp)
-                                            }
-                                            IconButton(
-                                                onClick = {
-                                                    editingItem = item
-                                                    editBuffer = item.text
-                                                },
-                                                modifier = Modifier.size(30.dp),
-                                            ) {
-                                                TelegramIcon(TelegramGlyph.PENCIL, tint = palette.secondaryText, size = 16.dp)
-                                            }
-                                            IconButton(
-                                                onClick = { onDelete(item.id) },
-                                                modifier = Modifier.size(30.dp),
-                                            ) {
-                                                TelegramIcon(TelegramGlyph.TRASH, tint = palette.destructiveRed, size = 16.dp)
+                                                Text(
+                                                    text = formatQueueSteerRefusalLabel(item.steerRefusedReason, isZh),
+                                                    color = palette.warningTextColor,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
                                             }
                                         }
-                                        Surface(
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = palette.primaryAccent,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .clickable {
-                                                    // Keep sheet open on refused steer so user observes E08 refusal badge
-                                                    onSteerNow(item.id)
-                                                },
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                IconButton(
+                                                    onClick = { triggerMoveUp(item.id) },
+                                                    enabled = idx > 0,
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.ARROW_UP, tint = palette.secondaryText, size = 16.dp)
+                                                }
+                                                IconButton(
+                                                    onClick = { onMove(item.id, false) },
+                                                    enabled = idx < queued.lastIndex,
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.CHEVRON_DOWN, tint = palette.secondaryText, size = 16.dp)
+                                                }
+                                                IconButton(
+                                                    onClick = { copyItemText(item.text) },
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.COPY, tint = palette.secondaryText, size = 15.dp)
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        editingItem = item
+                                                        editBuffer = item.text
+                                                    },
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.PENCIL, tint = palette.secondaryText, size = 16.dp)
+                                                }
+                                                IconButton(
+                                                    onClick = { onDelete(item.id) },
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.TRASH, tint = palette.destructiveRed, size = 16.dp)
+                                                }
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = palette.primaryAccent,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable { triggerRunOrSteer(item.id) },
                                             ) {
-                                                TelegramIcon(TelegramGlyph.PLAY, tint = Color.White, size = 14.dp)
-                                                Text(
-                                                    text = if (isZh) "立即插入" else "Steer Now",
-                                                    color = Color.White,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    TelegramIcon(TelegramGlyph.PLAY, tint = Color.White, size = 14.dp)
+                                                    Text(
+                                                        text = if (isBotIdle && onRunNow != null) {
+                                                            if (isZh) "立即发送" else "Run Now"
+                                                        } else {
+                                                            if (isZh) "立即插入" else "Steer Now"
+                                                        },
+                                                        color = Color.White,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                }
                                             }
                                         }
                                     }

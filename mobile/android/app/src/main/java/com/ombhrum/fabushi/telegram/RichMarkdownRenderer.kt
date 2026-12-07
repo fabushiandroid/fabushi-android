@@ -1150,6 +1150,81 @@ internal fun applySearchHighlight(
     }
 }
 
+private val CODE_KEYWORDS: Set<String> = setOf(
+    "fun", "val", "var", "class", "object", "interface", "enum", "sealed", "data", "override",
+    "private", "public", "internal", "protected", "return", "if", "else", "when", "for", "while",
+    "try", "catch", "finally", "throw", "import", "package", "suspend", "true", "false", "null",
+    "fn", "let", "mut", "pub", "struct", "impl", "trait", "match", "use", "mod", "async", "await",
+    "const", "static", "def", "from", "as", "with", "yield", "lambda", "function", "export",
+    "default", "switch", "case", "break", "continue", "type", "select", "where", "insert", "update",
+)
+
+private fun isUnifiedDiffBlock(language: String, code: String): Boolean {
+    val normLang = language.trim().lowercase(Locale.ROOT)
+    if (normLang == "diff" || normLang == "patch") return true
+    val lines = code.lineSequence().take(40).toList()
+    val hasHunk = lines.any { it.startsWith("@@ ") || it.startsWith("+++ ") || it.startsWith("--- ") }
+    val hasChanges = lines.any { it.startsWith("+") && !it.startsWith("+++") } ||
+        lines.any { it.startsWith("-") && !it.startsWith("---") }
+    return hasHunk && hasChanges
+}
+
+private fun highlightCodeSyntax(
+    code: String,
+    linkColor: Color,
+    isDark: Boolean,
+): AnnotatedString = buildAnnotatedString {
+    append(code)
+    val commentColor = if (isDark) Color(0xFF8B949E) else Color(0xFF6E7781)
+    val stringColor = if (isDark) Color(0xFFA5D6FF) else Color(0xFF0A3069)
+    val numberColor = if (isDark) Color(0xFF79C0FF) else Color(0xFF0550AE)
+    val keywordColor = if (isDark) Color(0xFFFF7B72) else Color(0xFFCF222E)
+    val typeColor = linkColor
+
+    var i = 0
+    val n = code.length
+    while (i < n) {
+        val ch = code[i]
+        when {
+            (ch == '/' && i + 1 < n && code[i + 1] == '/') ||
+                (ch == '#' && (i == 0 || code[i - 1] == '\n' || code[i - 1] == ' ')) -> {
+                val start = i
+                while (i < n && code[i] != '\n') i++
+                addStyle(SpanStyle(color = commentColor, fontStyle = FontStyle.Italic), start, i)
+            }
+            ch == '"' || ch == '\'' -> {
+                val quote = ch
+                val start = i
+                i++
+                while (i < n && code[i] != quote && code[i] != '\n') {
+                    if (code[i] == '\\' && i + 1 < n) i++
+                    i++
+                }
+                if (i < n && code[i] == quote) i++
+                addStyle(SpanStyle(color = stringColor), start, i)
+            }
+            ch.isDigit() && (i == 0 || (!code[i - 1].isLetterOrDigit() && code[i - 1] != '_')) -> {
+                val start = i
+                while (i < n && (code[i].isLetterOrDigit() || code[i] == '.' || code[i] == '_')) i++
+                addStyle(SpanStyle(color = numberColor), start, i)
+            }
+            ch.isLetter() || ch == '_' || ch == '@' -> {
+                val start = i
+                if (ch == '@') i++
+                while (i < n && (code[i].isLetterOrDigit() || code[i] == '_')) i++
+                val token = code.substring(start, i)
+                when {
+                    token.startsWith("@") -> addStyle(SpanStyle(color = typeColor, fontWeight = FontWeight.Medium), start, i)
+                    token in CODE_KEYWORDS -> addStyle(SpanStyle(color = keywordColor, fontWeight = FontWeight.SemiBold), start, i)
+                    token.length >= 2 && token[0].isUpperCase() && token.any(Char::isLowerCase) ->
+                        addStyle(SpanStyle(color = typeColor), start, i)
+                }
+            }
+            else -> i++
+        }
+    }
+}
+
 @Composable
 private fun MarkdownCodeBlockCard(
     language: String,
@@ -1160,9 +1235,27 @@ private fun MarkdownCodeBlockCard(
     copyLabel: String,
     onCopy: () -> Unit,
 ) {
+    val isDark = codeBg.red * 0.299f + codeBg.green * 0.587f + codeBg.blue * 0.114f < 0.45f
+    val isDiff = remember(language, code) { isUnifiedDiffBlock(language, code) }
+    val lines = remember(code) { code.lines() }
+    val diffStats = remember(isDiff, lines) {
+        if (!isDiff) null
+        else {
+            val added = lines.count { it.startsWith("+") && !it.startsWith("+++") }
+            val removed = lines.count { it.startsWith("-") && !it.startsWith("---") }
+            added to removed
+        }
+    }
+    val addBg = if (isDark) Color(0xFF143524) else Color(0xFFE6FFEC)
+    val addFg = if (isDark) Color(0xFF7EE787) else Color(0xFF116329)
+    val delBg = if (isDark) Color(0xFF3E191E) else Color(0xFFFFEBE9)
+    val delFg = if (isDark) Color(0xFFFFA198) else Color(0xFF82071E)
+    val hunkBg = linkColor.copy(alpha = if (isDark) 0.16f else 0.10f)
+
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = codeBg,
+        border = BorderStroke(0.5.dp, codeFg.copy(alpha = 0.12f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1171,13 +1264,41 @@ private fun MarkdownCodeBlockCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = language.ifBlank { "code" },
-                    color = linkColor,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (isDiff) "diff" else language.ifBlank { "code" },
+                        color = linkColor,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (diffStats != null) {
+                        Text(
+                            text = "+${diffStats.first}",
+                            color = addFg,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "-${diffStats.second}",
+                            color = delFg,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    } else if (lines.size > 1) {
+                        Text(
+                            text = "${lines.size}L",
+                            color = codeFg.copy(alpha = 0.55f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
                 Text(
                     text = copyLabel,
                     color = linkColor,
@@ -1189,15 +1310,47 @@ private fun MarkdownCodeBlockCard(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                 )
             }
-            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                Text(
-                    text = code,
-                    color = codeFg,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                )
+            if (isDiff) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    lines.forEach { line ->
+                        val (bg, fg) = when {
+                            line.startsWith("@@") -> hunkBg to linkColor
+                            line.startsWith("+") && !line.startsWith("+++") -> addBg to addFg
+                            line.startsWith("-") && !line.startsWith("---") -> delBg to delFg
+                            else -> Color.Transparent to codeFg
+                        }
+                        Text(
+                            text = line.ifEmpty { " " },
+                            color = fg,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(bg)
+                                .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                        )
+                    }
+                }
+            } else {
+                val highlighted = remember(code, linkColor, isDark) {
+                    highlightCodeSyntax(code, linkColor, isDark)
+                }
+                Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    Text(
+                        text = highlighted,
+                        color = codeFg,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
             }
         }
     }
 }
+
