@@ -108,9 +108,4 @@ impl InvoiceCard {
         self.status = PaymentStatus::Failed;
         self.is_paid = false;
     }
-
-    pub fn mark_cancelled(&mut self) {
-        self.status = PaymentStatus::Cancelled;
-        self.is_paid = false;
-    }
 }

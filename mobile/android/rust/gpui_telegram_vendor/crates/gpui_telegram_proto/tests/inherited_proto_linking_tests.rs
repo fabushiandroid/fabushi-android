@@ -1,5 +1,4 @@
 //! Verification tests for Mandate #10 inherited tdrp coordinator re-exports in gpui_telegram_proto.
-#![cfg(feature = "inherited-coordinator")]
 
 use gpui_telegram_proto::tdrp::{
     calls_group_calls, chat_admin_moderation, export_payments_bots, folders_filters, forum_topics,

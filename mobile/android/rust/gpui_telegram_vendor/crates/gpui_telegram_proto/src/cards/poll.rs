@@ -64,7 +64,11 @@ pub struct PollCard {
     pub is_quiz: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correct_option_id: Option<u8>,
-    #[serde(default, alias = "explanation", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "explanation",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub solution: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solution_entities: Vec<MessageEntity>,

@@ -2,51 +2,80 @@
 resolver = "2"
 members = [
     "mahayana_android_host",
-    "gpui_telegram_vendor/crates/fabushi_miniapp",
-    "gpui_telegram_vendor/crates/magpie_gateway",
-    "gpui_telegram_vendor/crates/gpui_telegram_core",
+    "gpui_telegram_vendor/crates/gpui_telegram_client",
     "gpui_telegram_vendor/crates/gpui_telegram_proto",
+    "gpui_telegram_vendor/crates/gpui_telegram_core",
+    "gpui_telegram_vendor/crates/gpui_telegram_community",
+    "gpui_telegram_vendor/crates/gpui_telegram_media",
+    "gpui_telegram_vendor/crates/atproto_core",
+    "gpui_telegram_vendor/crates/opencode_core",
+    "gpui_telegram_vendor/crates/fabushi_subscription",
+    "gpui_telegram_vendor/inherited/mahayana-messaging",
+    "gpui_telegram_vendor/inherited/node-agent-coordinator",
 ]
 
-# Desktop GPUI/Metal/Vulkan, Axum/Tantivy server, and WASM targets from bhrum/gpui-telegram
-# are strictly excluded from the Android workspace closure:
-# - crates/gpui_telegram_desktop
-# - crates/gpui_telegram_server
-# - crates/gpui_telegram_test_harness
-# - crates/fabushi_miniapp_wasm
+# Desktop GPUI/Metal/Vulkan, Axum/Tantivy server, desktop CUA (`fabushi_remote_engine`/xcap),
+# browser (`bot-browser`), WASM, and retired `magpie_gateway` crates are strictly excluded.
 
 [workspace.package]
-version = "2.8.0"
+version = "3.0.0"
 edition = "2024"
 license = "Apache-2.0"
-authors = ["Fabushi Android & GPUI Telegram Contributors"]
+authors = ["Fabushi Android & GPUI Fabushi Contributors"]
+rust-version = "1.85"
 
 [workspace.dependencies]
-fabushi_miniapp = { path = "gpui_telegram_vendor/crates/fabushi_miniapp", features = ["sqlite"] }
-magpie_gateway = { path = "gpui_telegram_vendor/crates/magpie_gateway", default-features = false }
-gpui_telegram_core = { path = "gpui_telegram_vendor/crates/gpui_telegram_core", default-features = false }
-gpui_telegram_proto = { path = "gpui_telegram_vendor/crates/gpui_telegram_proto", default-features = false }
+# --- Canonical Desktop 10-Crate Single-Kernel Closure ---
+gpui_telegram_client = { path = "gpui_telegram_vendor/crates/gpui_telegram_client", default-features = false }
+gpui_telegram_proto = { path = "gpui_telegram_vendor/crates/gpui_telegram_proto" }
+gpui_telegram_core = { path = "gpui_telegram_vendor/crates/gpui_telegram_core" }
+gpui_telegram_community = { path = "gpui_telegram_vendor/crates/gpui_telegram_community", default-features = false, features = ["sqlite"] }
+gpui_telegram_media = { path = "gpui_telegram_vendor/crates/gpui_telegram_media" }
+atproto_core = { path = "gpui_telegram_vendor/crates/atproto_core" }
+opencode_core = { path = "gpui_telegram_vendor/crates/opencode_core" }
+fabushi_subscription = { path = "gpui_telegram_vendor/crates/fabushi_subscription" }
+fabushi-messaging-core = { path = "gpui_telegram_vendor/inherited/mahayana-messaging" }
+mahayana-node-agent-coordinator = { path = "gpui_telegram_vendor/inherited/node-agent-coordinator" }
 
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# --- Async, Networking & Android-Safe TLS (rustls + ring + webpki-roots; ZERO aws-lc-sys / native-roots / system-proxy) ---
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-webpki-roots", "http2", "socks", "stream", "gzip"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures = "0.3"
+
+# --- Serialization & Formats ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 base64 = "0.22"
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+
+# --- Storage (Bundled SQLite 3 compiled via NDK clang) ---
+rusqlite = { version = "0.39", features = ["bundled", "backup", "blob"] }
+
+# --- Cryptography & Security ---
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
 sha2 = "0.10"
 sha1 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
-pbkdf2 = "0.12"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-chacha20poly1305 = "0.10"
-zeroize = { version = "1.8", features = ["derive"] }
-rand = "0.8"
-uuid = { version = "1.11", features = ["v4", "serde"] }
+argon2 = "0.5"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.2"
+k256 = { version = "0.13", features = ["ecdsa", "sha256"] }
+p256 = { version = "0.13", features = ["ecdsa", "sha256"] }
+unicode-segmentation = "1"
+zstd = "0.13"
+
+# --- Media Processing ---
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+# --- Utilities & Observability ---
+uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-thiserror = "2.0"
+thiserror = "2"
+tracing = "0.1"
 parking_lot = "0.12"
-futures = "0.3"
-ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 [profile.dev]
 opt-level = 0

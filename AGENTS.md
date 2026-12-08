@@ -4,7 +4,7 @@ These instructions apply repository-wide to AI-assisted development in `fabu-and
 
 ## CRITICAL: Repository ownership
 
-This repository is the canonical source for **native Android application, Android-specific UI/runtime integration, on-device Mika phone-control agent modules (`:mika-core`, `:mika-agent`), Android Rust JNI host bridge (`mobile/android/rust/mahayana_android_host`), packaging and Play/GitHub distribution** (see `docs/specs/gpui-telegram-android-mika-fusion.md`).
+This repository is the canonical source for **native Android application, Android-specific UI/runtime integration, headless Android phone-control module (`:phone-control`), Android Rust JNI host bridge (`mobile/android/rust/mahayana_android_host`), packaging and Play/GitHub distribution** (see `docs/specs/v3-0-0-single-kernel-unification-and-mobile-overhaul.md`).
 
 - Verify the current GitHub repository before product-affecting work.
 - Do not implement another Fabushi platform's product code (Desktop/iOS/Web) here. Switch to that platform's canonical repository first.

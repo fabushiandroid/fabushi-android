@@ -18,6 +18,8 @@ pub struct CreateChatRequest {
     pub member_ids: Vec<u64>,
     #[serde(default)]
     pub member_usernames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +115,9 @@ pub struct ChatFolderDto {
     pub title: String,
     #[serde(default)]
     pub emoticon: Option<String>,
-    #[serde(default, alias = "included_chat_ids")]
+    #[serde(default, alias = "included_chat_ids", alias = "include_chat_ids")]
     pub include_chats: Vec<i64>,
-    #[serde(default, alias = "excluded_chat_ids")]
+    #[serde(default, alias = "excluded_chat_ids", alias = "exclude_chat_ids")]
     pub exclude_chats: Vec<i64>,
     #[serde(default, alias = "pinned_chat_ids")]
     pub pinned_chats: Vec<i64>,
@@ -141,6 +143,18 @@ pub struct ChatFolderDto {
 
 pub type FolderDto = ChatFolderDto;
 pub type UpsertFolderRequest = ChatFolderDto;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderShareLinkDto {
+    pub slug: String,
+    pub url: String,
+    pub title: String,
+    pub folder_id: i64,
+    #[serde(default)]
+    pub chat_ids: Vec<i64>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DraftDto {

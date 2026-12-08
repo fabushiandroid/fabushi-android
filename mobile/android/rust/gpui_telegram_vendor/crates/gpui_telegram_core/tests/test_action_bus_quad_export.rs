@@ -1,8 +1,8 @@
 use gpui_telegram_core::action_bus::*;
 use serde_json::json;
 
-#[test]
-fn test_action_registry_register_and_lookup() {
+#[tokio::test]
+async fn test_action_registry_register_and_lookup() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(GetChatHistoryAction).unwrap();
@@ -24,8 +24,8 @@ fn test_action_registry_register_and_lookup() {
     assert_eq!(dialogs_actions[0].name(), "list_dialogs");
 }
 
-#[test]
-fn test_action_json_schema_generation() {
+#[tokio::test]
+async fn test_action_json_schema_generation() {
     let action = SendMessageAction;
     let in_schema = action.input_schema();
     let out_schema = action.output_schema();
@@ -39,8 +39,8 @@ fn test_action_json_schema_generation() {
     assert!(out_str.contains("pts"));
 }
 
-#[test]
-fn test_openapi_export() {
+#[tokio::test]
+async fn test_openapi_export() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(DeleteMessageAction).unwrap();
@@ -64,8 +64,8 @@ fn test_openapi_export() {
     assert_eq!(del_op["x-requires-approval"], true);
 }
 
-#[test]
-fn test_hermes_tool_export() {
+#[tokio::test]
+async fn test_hermes_tool_export() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(GetChatHistoryAction).unwrap();
@@ -96,8 +96,8 @@ fn test_hermes_tool_export() {
     assert!(anthropic_tools[0]["input_schema"].is_object());
 }
 
-#[test]
-fn test_mcp_tool_export() {
+#[tokio::test]
+async fn test_mcp_tool_export() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(DeleteMessageAction).unwrap();
@@ -117,14 +117,14 @@ fn test_mcp_tool_export() {
     assert!(jsonrpc["result"]["tools"].is_array());
 }
 
-#[test]
-fn test_cli_subcommand_export() {
+#[tokio::test]
+async fn test_cli_subcommand_export() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(DeleteMessageAction).unwrap();
 
-    let cli_export = CliExporter::export_cli_schema(&registry, "gpui-tg-cli", "1.0.0");
-    assert_eq!(cli_export.program_name, "gpui-tg-cli");
+    let cli_export = CliExporter::export_cli_schema(&registry, "fabushi", "1.0.0");
+    assert_eq!(cli_export.program_name, "fabushi");
     assert_eq!(cli_export.subcommands.len(), 2);
 
     let send_sub = cli_export.subcommands.iter().find(|s| s.name == "send_message").unwrap();
@@ -145,41 +145,41 @@ fn test_cli_subcommand_export() {
     assert!(del_sub.requires_approval);
 }
 
-#[test]
-fn test_action_execution_success_and_validation_error() {
-    futures::executor::block_on(async {
-        let registry = ActionRegistry::new();
-        registry.register_typed(SendMessageAction).unwrap();
+#[tokio::test]
+async fn test_action_execution_success_and_validation_error() {
+    let registry = ActionRegistry::new();
+    registry.register_typed(SendMessageAction).unwrap();
 
-        let ctx = ActionContext::new().with_user(1001);
-        let valid_input = json!({
-            "chat_id": 42,
-            "text": "Hello world from Action Bus!"
-        });
-
-        let res = registry.execute("send_message", ctx.clone(), valid_input).await;
-        assert!(res.is_ok());
-        let val = res.unwrap();
-        assert_eq!(val["chat_id"], 42);
-        assert_eq!(val["message_id"], 1);
-
-        let invalid_input = json!({
-            "chat_id": 42,
-            "text": "   "
-        });
-        let err = registry.execute("send_message", ctx.clone(), invalid_input).await;
-        assert!(matches!(err, Err(ActionError::InvalidInput(_))));
-
-        let missing_field = json!({
-            "text": "Hello"
-        });
-        let err2 = registry.execute("send_message", ctx, missing_field).await;
-        assert!(matches!(err2, Err(ActionError::InvalidInput(_))));
+    let ctx = ActionContext::new().with_user(1001);
+    let valid_input = json!({
+        "chat_id": 42,
+        "text": "Hello world from Action Bus!"
     });
+
+    let res = registry.execute("send_message", ctx.clone(), valid_input).await;
+    assert!(res.is_ok());
+    let val = res.unwrap();
+    assert_eq!(val["chat_id"], 42);
+    assert_eq!(val["message_id"], 1);
+
+    // Empty text validation error
+    let invalid_input = json!({
+        "chat_id": 42,
+        "text": "   "
+    });
+    let err = registry.execute("send_message", ctx.clone(), invalid_input).await;
+    assert!(matches!(err, Err(ActionError::InvalidInput(_))));
+
+    // Missing required field (chat_id)
+    let missing_field = json!({
+        "text": "Hello"
+    });
+    let err2 = registry.execute("send_message", ctx, missing_field).await;
+    assert!(matches!(err2, Err(ActionError::InvalidInput(_))));
 }
 
-#[test]
-fn test_high_risk_approval_detection() {
+#[tokio::test]
+async fn test_high_risk_approval_detection() {
     let del: &dyn PlatformAction = &DeleteMessageAction;
     assert_eq!(del.risk_level(), ActionRiskLevel::High);
     assert!(del.risk_level().requires_explicit_confirmation());
@@ -241,8 +241,8 @@ impl TypedPlatformAction for ComplexTestAction {
     }
 }
 
-#[test]
-fn test_schema_consistency_across_quad_export() {
+#[tokio::test]
+async fn test_schema_consistency_across_quad_export() {
     let registry = ActionRegistry::new();
     registry.register_typed(SendMessageAction).unwrap();
     registry.register_typed(GetChatHistoryAction).unwrap();
@@ -253,7 +253,7 @@ fn test_schema_consistency_across_quad_export() {
     let openapi = OpenApiExporter::export_spec(&registry, "Test", "1.0.0", "http://localhost");
     let hermes = HermesToolExporter::export_tools(&registry);
     let mcp = McpExporter::export_tools_list(&registry);
-    let cli = CliExporter::export_cli_schema(&registry, "gpui-tg-cli", "1.0.0");
+    let cli = CliExporter::export_cli_schema(&registry, "fabushi", "1.0.0");
 
     // 1. OpenAPI documents 422 and 400 and matches Hermes/MCP schemas
     let send_op = &openapi["paths"]["/api/v1/actions/send_message"]["post"];
@@ -318,41 +318,99 @@ fn test_schema_consistency_across_quad_export() {
         "boolean"
     );
 
+    // 3. #[serde(deny_unknown_fields)] rejects unknown fields
     let ctx = ActionContext::new().with_user(1001);
-    let extra_res = futures::executor::block_on(registry.execute(
-        "send_message",
-        ctx,
-        json!({ "chat_id": 42, "text": "hello", "unexpected_field": 123 }),
-    ));
+    let extra_res = registry
+        .execute(
+            "send_message",
+            ctx,
+            json!({ "chat_id": 42, "text": "hello", "unexpected_field": 123 }),
+        )
+        .await;
     assert!(matches!(extra_res, Err(ActionError::InvalidInput(_))));
 }
 
-#[test]
-fn test_high_risk_action_requires_approval_in_registry() {
-    futures::executor::block_on(async {
-        let registry = ActionRegistry::new();
-        registry.register_typed(DeleteMessageAction).unwrap();
+#[tokio::test]
+async fn test_high_risk_action_requires_approval_in_registry() {
+    let registry = ActionRegistry::new();
+    registry.register_typed(DeleteMessageAction).unwrap();
 
-        let unapproved_ctx = ActionContext::new().with_user(1001);
-        let err = registry
-            .execute(
-                "delete_message",
-                unapproved_ctx,
-                json!({ "chat_id": 42, "message_ids": [1, 2] }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ActionError::Forbidden(_)));
+    let unapproved_ctx = ActionContext::new().with_user(1001);
+    let err = registry
+        .execute(
+            "delete_message",
+            unapproved_ctx,
+            json!({ "chat_id": 42, "message_ids": [1, 2] }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActionError::Forbidden(_)));
 
-        let approved_ctx = ActionContext::new().with_user(1001).with_approval(true);
-        let ok = registry
-            .execute(
-                "delete_message",
-                approved_ctx,
-                json!({ "chat_id": 42, "message_ids": [1, 2] }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok["deleted_count"], 2);
-    });
+    let approved_ctx = ActionContext::new().with_user(1001).with_approval(true);
+    let ok = registry
+        .execute(
+            "delete_message",
+            approved_ctx,
+            json!({ "chat_id": 42, "message_ids": [1, 2] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["deleted_count"], 2);
+}
+
+#[tokio::test]
+async fn test_full_app_action_bus_quad_export() {
+    let registry = ActionRegistry::new();
+    register_full_app_actions(&registry).unwrap();
+
+    let count = registry.count();
+    assert!(count >= 30, "expected full-app action catalog, got {count}");
+
+    let openapi = OpenApiExporter::export_spec(&registry, "Fabushi Action Bus", "1.4.0", "http://localhost");
+    let hermes = HermesToolExporter::export_tools(&registry);
+    let mcp = McpExporter::export_tools_list(&registry);
+    let cli = CliExporter::export_cli_schema(&registry, "fabushi", "1.4.0");
+
+    assert_eq!(cli.program_name, "fabushi");
+    assert_eq!(cli.subcommands.len(), count);
+    assert_eq!(hermes.len(), count);
+    assert_eq!(mcp.tools.len(), count);
+    assert_eq!(openapi["paths"].as_object().unwrap().len(), count);
+
+    let categories: std::collections::HashSet<&str> = cli
+        .subcommands
+        .iter()
+        .map(|s| s.category.as_str())
+        .collect();
+    for expected in [
+        "messaging",
+        "dialogs",
+        "chat",
+        "media",
+        "search",
+        "user",
+        "call",
+        "miniapp",
+        "admin",
+        "system",
+        "device",
+        "remote",
+        "terminal",
+        "assist",
+        "cloud_pc",
+        "bot",
+        "task",
+        "vault",
+        "mcp",
+    ] {
+        assert!(
+            categories.contains(expected),
+            "Missing category '{expected}' in full-app quad export"
+        );
+    }
+
+    assert!(cli.subcommands.iter().any(|s| s.kebab_name == "device-list"));
+    assert!(cli.subcommands.iter().any(|s| s.kebab_name == "remote-capture-screen"));
+    assert!(cli.subcommands.iter().any(|s| s.kebab_name == "terminal-exec"));
+    assert!(cli.subcommands.iter().any(|s| s.kebab_name == "mcp-status"));
 }

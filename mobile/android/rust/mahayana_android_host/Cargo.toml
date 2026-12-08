@@ -1,37 +1,34 @@
 [package]
 name = "mahayana_android_host"
-version = "2.8.0"
-edition = "2021"
-license = "Apache-2.0"
-description = "Unified Mahayana + GPUI-Telegram Native Rust Host Bridge for Fabushi Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Razor-thin Android JNI bridge delegating directly to Desktop's canonical gpui_telegram_client + opencode_core single kernel"
 
 [lib]
 name = "mahayana_app_host"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-fabushi_miniapp = { workspace = true }
-magpie_gateway = { workspace = true }
-gpui_telegram_core = { workspace = true }
+gpui_telegram_client = { workspace = true }
 gpui_telegram_proto = { workspace = true }
+gpui_telegram_core = { workspace = true }
+opencode_core = { workspace = true }
 
 jni = "0.21"
-argon2 = "0.5"
+tokio = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-rusqlite = { workspace = true }
-ed25519-dalek = { workspace = true }
-x25519-dalek = { workspace = true }
-chacha20poly1305 = { workspace = true }
-sha2 = { workspace = true }
-hmac = { workspace = true }
-hkdf = { workspace = true }
-pbkdf2 = { workspace = true }
-rand = { workspace = true }
 base64 = { workspace = true }
+argon2 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-zeroize = { workspace = true }
-thiserror = { workspace = true }
 parking_lot = { workspace = true }
-ureq = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

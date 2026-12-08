@@ -6,6 +6,7 @@
 
 use crate::remote_control_contracts::PowerActionKind;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Classification of a controllable computer node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -15,6 +16,7 @@ pub enum ComputerNodeKind {
     LocalDevice,
     CloudServer,
     CloudSandbox,
+    LocalVm,
 }
 
 impl ComputerNodeKind {
@@ -23,11 +25,8 @@ impl ComputerNodeKind {
             Self::LocalDevice => "local_device",
             Self::CloudServer => "cloud_server",
             Self::CloudSandbox => "cloud_sandbox",
+            Self::LocalVm => "local_vm",
         }
-    }
-
-    pub fn default_run_policy(&self) -> ComputerRunPolicy {
-        ComputerRunPolicy::default_for_kind(*self)
     }
 
     pub fn default_tier_badge(&self) -> &'static str {
@@ -35,6 +34,7 @@ impl ComputerNodeKind {
             Self::LocalDevice => "本地",
             Self::CloudServer => "云电脑",
             Self::CloudSandbox => "免费",
+            Self::LocalVm => "本地VM",
         }
     }
 }
@@ -54,9 +54,9 @@ impl ComputerRunPolicy {
     pub fn default_for_kind(kind: ComputerNodeKind) -> Self {
         match kind {
             ComputerNodeKind::LocalDevice => Self::AskEveryTime,
-            ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => {
-                Self::AlwaysAllowAuthorized
-            }
+            ComputerNodeKind::CloudServer
+            | ComputerNodeKind::CloudSandbox
+            | ComputerNodeKind::LocalVm => Self::AlwaysAllowAuthorized,
         }
     }
 
@@ -164,6 +164,28 @@ pub struct ComputerNodeDto {
     pub last_seen_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_frame_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_ip: Option<String>,
+    #[serde(default)]
+    pub derp_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub active_session_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_fingerprint: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_mac_address: Option<String>,
 }
 
 /// Request payload for registering or heartbeating the current local device.
@@ -247,8 +269,222 @@ pub struct UpdateBotComputerRequest {
     pub allow_cloud_self_config: Option<bool>,
 }
 
-/// Operation to execute on a target computer node.
+fn default_primary_display() -> String {
+    "primary".to_string()
+}
+
+/// Target scope for a CUA 2.0 input or verification action.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionTarget {
+    Window {
+        pid: u32,
+        window_id: u64,
+    },
+    Desktop {
+        #[serde(default = "default_primary_display")]
+        display_id: String,
+    },
+}
+
+impl Default for ActionTarget {
+    fn default() -> Self {
+        Self::Desktop {
+            display_id: default_primary_display(),
+        }
+    }
+}
+
+/// Preferred input delivery mode for `RemoteComputerOp::TargetedAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDeliveryMode {
+    Background,
+    Foreground,
+    #[default]
+    Auto,
+}
+
+impl InputDeliveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Semantic postcondition predicate kind evaluated by `RemoteComputerOp::VerifyState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StatePredicateKind {
+    #[default]
+    WindowExists,
+    WindowBounds,
+    ElementExists,
+    ElementValueEquals,
+    ElementValueContains,
+    ElementEnabled,
+    ElementSelected,
+}
+
+/// Single semantic postcondition predicate checked during `RemoteComputerOp::VerifyState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StatePredicateDto {
+    pub kind: StatePredicateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bool: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bounds: Option<[i32; 4]>,
+    #[serde(default)]
+    pub negate: bool,
+}
+
+/// Tri-state verification outcome for semantic postcondition checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyOutcome {
+    Satisfied,
+    Unsatisfied,
+    #[default]
+    Unknown,
+}
+
+/// Per-predicate evaluation entry within `VerifyStateResultDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PredicateEvalDto {
+    pub index: usize,
+    pub kind: StatePredicateKind,
+    pub outcome: VerifyOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Aggregated tri-state verification result returned by `RemoteComputerOp::VerifyState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VerifyStateResultDto {
+    pub outcome: VerifyOutcome,
+    pub stable_samples_observed: u8,
+    pub elapsed_ms: u64,
+    pub predicates: Vec<PredicateEvalDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_data_url: Option<String>,
+}
+
+/// Running GUI application summary returned by `RemoteComputerOp::ListApps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppInfoDto {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub focused: bool,
+    pub window_count: u32,
+}
+
+/// Top-level window metadata returned by `RemoteComputerOp::ListWindows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowInfoDto {
+    pub pid: u32,
+    pub window_id: u64,
+    pub title: String,
+    pub app_name: String,
+    pub bounds: [i32; 4],
+    pub focused: bool,
+    pub minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+}
+
+/// Session-scoped window snapshot returned by `RemoteComputerOp::GetWindowState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowStateSnapshotDto {
+    pub snapshot_id: String,
+    pub frame_id: u64,
+    pub session_id: String,
+    pub pid: u32,
+    pub window_id: u64,
+    pub title: String,
+    pub bounds: [i32; 4],
+    pub scale_factor_x100: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub focused: bool,
+    pub minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<crate::remote_control_contracts::AccessibilityNodeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_data_url: Option<String>,
+    pub captured_at_ms: i64,
+}
+
+/// Self-describing per-feature support status inside `HostCapabilitiesDto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CapabilityEntryDto {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitation: Option<String>,
+}
+
+/// Self-describing host capability matrix returned by `RemoteComputerOp::GetCapabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostCapabilitiesDto {
+    pub os: String,
+    pub arch: String,
+    pub daemon_version: String,
+    pub runtime_kind: String,
+    pub a11y: CapabilityEntryDto,
+    pub background_input: CapabilityEntryDto,
+    pub window_capture: CapabilityEntryDto,
+    pub desktop_stream: CapabilityEntryDto,
+    pub h264_hw: CapabilityEntryDto,
+    pub audio_loopback: CapabilityEntryDto,
+    pub cursor_shape: CapabilityEntryDto,
+    pub local_vm: CapabilityEntryDto,
+    #[serde(default)]
+    pub features: BTreeMap<String, CapabilityEntryDto>,
+}
+
+/// Multiplayer cursor presence indicator returned by `RemoteComputerOp::ListPresence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentCursorPresenceDto {
+    pub session_id: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub nx: f32,
+    pub ny: f32,
+    pub shape: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_action: Option<String>,
+    pub is_human: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Operation to execute on a target computer node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RemoteComputerOp {
     ShellExec {
@@ -273,6 +509,22 @@ pub enum RemoteComputerOp {
         path: String,
     },
     CaptureScreen,
+    CaptureFrame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_cursor: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_frame_hash: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+    },
     GuiInput {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +557,23 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         relative: bool,
     },
+    PointerEvent {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default)]
+        nx: f32,
+        #[serde(default)]
+        ny: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dx: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dy: Option<f32>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
     KeyboardAction {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +583,23 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         modifiers: Vec<String>,
     },
+    KeyEvent {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scancode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        macos_remap: Option<bool>,
+    },
+    SetStreamConfig {
+        #[serde(default)]
+        settings: crate::remote_control_contracts::RemoteStreamSettingsDto,
+    },
     ClipboardGet,
     ClipboardSet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +608,16 @@ pub enum RemoteComputerOp {
         image_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
+    },
+    SyncClipboard {
+        #[serde(rename = "clipboard_op", alias = "sub_op")]
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     PowerAction {
         action: PowerActionKind,
@@ -355,6 +651,13 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_name: Option<String>,
     },
+    TerminalStreamRead {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
     AccessibilityTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_depth: Option<u32>,
@@ -378,6 +681,78 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_size: Option<u64>,
     },
+    FileTransferOp {
+        #[serde(rename = "transfer_op", alias = "sub_op")]
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256_hex: Option<String>,
+    },
+    GetSessionTelemetry,
+    GetCapabilities,
+    ListApps,
+    ListWindows {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    GetWindowState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_screenshot: Option<bool>,
+    },
+    TargetedAction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        target: ActionTarget,
+        #[serde(default)]
+        delivery: InputDeliveryMode,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_frame_id: Option<u64>,
+    },
+    VerifyState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        pid: u32,
+        window_id: u64,
+        predicates: Vec<StatePredicateDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stable_samples: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_screenshot: Option<bool>,
+    },
+    ListPresence,
     #[default]
     TestConnection,
 }
@@ -389,18 +764,29 @@ impl RemoteComputerOp {
             Self::ReadFile { .. }
             | Self::ListDir { .. }
             | Self::CaptureScreen
+            | Self::CaptureFrame { .. }
             | Self::TestConnection
             | Self::ClipboardGet
             | Self::DisplayList
-            | Self::AccessibilityTree { .. } => true,
+            | Self::AccessibilityTree { .. }
+            | Self::TerminalStreamRead { .. }
+            | Self::GetSessionTelemetry
+            | Self::GetCapabilities
+            | Self::ListApps
+            | Self::ListWindows { .. }
+            | Self::GetWindowState { .. }
+            | Self::VerifyState { .. }
+            | Self::ListPresence => true,
             Self::TerminalOp { op, .. } => matches!(op.as_str(), "ls" | "has" | "read"),
+            Self::SyncClipboard { op, .. } => matches!(op.as_str(), "get" | "poll" | "status"),
+            Self::FileTransferOp { op, .. } => matches!(op.as_str(), "list" | "status" | "stat"),
             _ => false,
         }
     }
 }
 
 /// Request payload for executing a remote operation on a computer node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RemoteComputerCommandRequest {
     pub node_id: String,
@@ -413,7 +799,7 @@ pub struct RemoteComputerCommandRequest {
 }
 
 /// Queued command waiting for local host polling or user approval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PendingComputerCommandDto {
     pub command_id: String,
@@ -455,7 +841,7 @@ pub struct RemoteComputerCommandResult {
 }
 
 /// Combined response for `GET /api/v1/computers`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ComputerListResponse {
     pub computers: Vec<ComputerNodeDto>,
@@ -465,297 +851,379 @@ pub struct ComputerListResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_control_contracts::AccessibilityNodeDto;
 
     #[test]
-    fn test_computer_run_policy_roundtrip_and_labels() {
-        let cases = [
-            (
-                ComputerRunPolicy::AskEveryTime,
-                "\"ask_every_time\"",
-                "每次询问",
-                "Ask Every Time",
-            ),
-            (
-                ComputerRunPolicy::AllowReadOnly,
-                "\"allow_read_only\"",
-                "自动允许只读",
-                "Allow Read-Only",
-            ),
-            (
-                ComputerRunPolicy::AlwaysAllowAuthorized,
-                "\"always_allow_authorized\"",
-                "始终允许已授权",
-                "Always Allow Authorized",
-            ),
-            (
-                ComputerRunPolicy::Disabled,
-                "\"disabled\"",
-                "禁止运行",
-                "Disabled",
-            ),
-        ];
-
-        for (policy, expected_json, expected_zh, expected_en) in cases {
-            let json = serde_json::to_string(&policy).expect("serialize policy");
-            assert_eq!(json, expected_json);
-            let parsed: ComputerRunPolicy = serde_json::from_str(&json).expect("deserialize policy");
-            assert_eq!(parsed, policy);
-            assert_eq!(parsed.label_zh(), expected_zh);
-            assert_eq!(parsed.label_en(), expected_en);
-        }
-
+    fn local_vm_node_kind_policy_and_serde_roundtrip() {
+        assert_eq!(ComputerNodeKind::LocalVm.as_str(), "local_vm");
+        assert_eq!(ComputerNodeKind::LocalVm.default_tier_badge(), "本地VM");
         assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::LocalDevice),
-            ComputerRunPolicy::AskEveryTime
-        );
-        assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudServer),
+            ComputerRunPolicy::default_for_kind(ComputerNodeKind::LocalVm),
             ComputerRunPolicy::AlwaysAllowAuthorized
         );
-        assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudSandbox),
-            ComputerRunPolicy::AlwaysAllowAuthorized
-        );
+
+        let json = serde_json::to_string(&ComputerNodeKind::LocalVm)
+            .expect("serialize ComputerNodeKind::LocalVm");
+        assert_eq!(json, "\"local_vm\"");
+        let parsed: ComputerNodeKind =
+            serde_json::from_str(&json).expect("deserialize ComputerNodeKind::LocalVm");
+        assert_eq!(parsed, ComputerNodeKind::LocalVm);
     }
 
     #[test]
-    fn test_cloud_auth_method_roundtrip() {
-        let cases = [
-            (CloudAuthMethod::SshPassword, "\"ssh_password\""),
-            (CloudAuthMethod::SshPrivateKey, "\"ssh_private_key\""),
-            (CloudAuthMethod::AgentHttpToken, "\"agent_http_token\""),
-        ];
-        for (method, expected_json) in cases {
-            let json = serde_json::to_string(&method).expect("serialize auth method");
-            assert_eq!(json, expected_json);
-            let parsed: CloudAuthMethod =
-                serde_json::from_str(&json).expect("deserialize auth method");
-            assert_eq!(parsed, method);
+    fn action_target_and_input_delivery_mode_roundtrip() {
+        let win = ActionTarget::Window {
+            pid: 4242,
+            window_id: 9001,
+        };
+        let win_json = serde_json::to_string(&win).expect("serialize window ActionTarget");
+        let win_val: serde_json::Value =
+            serde_json::from_str(&win_json).expect("parse window ActionTarget JSON");
+        assert_eq!(win_val["kind"], "window");
+        assert_eq!(win_val["pid"], 4242);
+        assert_eq!(win_val["window_id"], 9001);
+        let parsed_win: ActionTarget =
+            serde_json::from_str(&win_json).expect("deserialize window ActionTarget");
+        assert_eq!(parsed_win, win);
+
+        let default_desktop: ActionTarget = serde_json::from_str(r#"{"kind":"desktop"}"#)
+            .expect("deserialize desktop ActionTarget with default display_id");
+        assert_eq!(
+            default_desktop,
+            ActionTarget::Desktop {
+                display_id: "primary".to_string(),
+            }
+        );
+        assert_eq!(ActionTarget::default(), default_desktop);
+
+        let custom_desktop = ActionTarget::Desktop {
+            display_id: "display-2".to_string(),
+        };
+        let custom_json =
+            serde_json::to_string(&custom_desktop).expect("serialize desktop ActionTarget");
+        let parsed_desktop: ActionTarget =
+            serde_json::from_str(&custom_json).expect("deserialize desktop ActionTarget");
+        assert_eq!(parsed_desktop, custom_desktop);
+
+        assert_eq!(InputDeliveryMode::default(), InputDeliveryMode::Auto);
+        for (mode, expected) in [
+            (InputDeliveryMode::Background, "\"background\""),
+            (InputDeliveryMode::Foreground, "\"foreground\""),
+            (InputDeliveryMode::Auto, "\"auto\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize InputDeliveryMode");
+            assert_eq!(encoded, expected);
+            let decoded: InputDeliveryMode =
+                serde_json::from_str(&encoded).expect("deserialize InputDeliveryMode");
+            assert_eq!(decoded, mode);
         }
     }
 
     #[test]
-    fn test_remote_computer_op_tagged_roundtrips() {
-        let ops = vec![
-            RemoteComputerOp::ShellExec {
-                command: "uname -a".to_string(),
-                cwd: Some("/tmp".to_string()),
-                timeout_ms: Some(5_000),
+    fn cua_v2_dtos_json_roundtrip_and_legacy_a11y_compat() {
+        let legacy_node: AccessibilityNodeDto = serde_json::from_str(
+            r#"{"element_id":"macos-ax:10:0","role":"AXButton","name":"Save","actions":["press"]}"#,
+        )
+        .expect("legacy AccessibilityNodeDto must deserialize");
+        assert_eq!(legacy_node.element_token, None);
+        assert_eq!(legacy_node.enabled, None);
+        assert_eq!(legacy_node.selected, None);
+        assert_eq!(legacy_node.focused, None);
+        assert!(legacy_node.custom_actions.is_empty());
+
+        let snapshot = WindowStateSnapshotDto {
+            snapshot_id: "s00000001".to_string(),
+            frame_id: 7,
+            session_id: "sess-a".to_string(),
+            pid: 512,
+            window_id: 88,
+            title: "Fabushi Editor".to_string(),
+            bounds: [10, 20, 1280, 800],
+            scale_factor_x100: 200,
+            logical_width: 1280,
+            logical_height: 800,
+            focused: true,
+            minimized: false,
+            tree: Some(AccessibilityNodeDto {
+                element_id: "macos-ax:512:root".to_string(),
+                role: "AXWindow".to_string(),
+                name: Some("Fabushi Editor".to_string()),
+                value: None,
+                bounds: Some([10, 20, 1280, 800]),
+                actions: vec!["focus".to_string()],
+                children: vec![AccessibilityNodeDto {
+                    element_id: "macos-ax:512:0".to_string(),
+                    role: "AXButton".to_string(),
+                    name: Some("Send".to_string()),
+                    value: None,
+                    bounds: Some([1180, 740, 80, 32]),
+                    actions: vec!["press".to_string()],
+                    children: Vec::new(),
+                    element_token: Some("s00000001:1".to_string()),
+                    enabled: Some(true),
+                    selected: Some(false),
+                    focused: Some(true),
+                    custom_actions: vec!["AXShowMenu".to_string()],
+                }],
+                element_token: Some("s00000001:0".to_string()),
+                enabled: Some(true),
+                selected: None,
+                focused: Some(true),
+                custom_actions: Vec::new(),
+            }),
+            frame_data_url: Some("data:image/jpeg;base64,AAAA".to_string()),
+            captured_at_ms: 1_765_000_000_000,
+        };
+        let snap_json = serde_json::to_string(&snapshot).expect("serialize WindowStateSnapshotDto");
+        let parsed_snap: WindowStateSnapshotDto =
+            serde_json::from_str(&snap_json).expect("deserialize WindowStateSnapshotDto");
+        assert_eq!(parsed_snap, snapshot);
+
+        let app = AppInfoDto {
+            pid: 512,
+            name: "Fabushi".to_string(),
+            bundle_id: Some("com.fabushi.desktop".to_string()),
+            focused: true,
+            window_count: 2,
+        };
+        let parsed_app: AppInfoDto = serde_json::from_str(
+            &serde_json::to_string(&app).expect("serialize AppInfoDto"),
+        )
+        .expect("deserialize AppInfoDto");
+        assert_eq!(parsed_app, app);
+
+        let window = WindowInfoDto {
+            pid: 512,
+            window_id: 88,
+            title: "Fabushi Editor".to_string(),
+            app_name: "Fabushi".to_string(),
+            bounds: [10, 20, 1280, 800],
+            focused: true,
+            minimized: false,
+            display_id: Some(1),
+        };
+        let parsed_window: WindowInfoDto = serde_json::from_str(
+            &serde_json::to_string(&window).expect("serialize WindowInfoDto"),
+        )
+        .expect("deserialize WindowInfoDto");
+        assert_eq!(parsed_window, window);
+
+        let sparse_pred: StatePredicateDto =
+            serde_json::from_str(r#"{"kind":"element_exists"}"#)
+                .expect("deserialize sparse StatePredicateDto");
+        assert_eq!(sparse_pred.kind, StatePredicateKind::ElementExists);
+        assert!(!sparse_pred.negate);
+        assert_eq!(sparse_pred.element_token, None);
+
+        let verify_result = VerifyStateResultDto {
+            outcome: VerifyOutcome::Satisfied,
+            stable_samples_observed: 2,
+            elapsed_ms: 145,
+            predicates: vec![
+                PredicateEvalDto {
+                    index: 0,
+                    kind: StatePredicateKind::WindowBounds,
+                    outcome: VerifyOutcome::Satisfied,
+                    reason: None,
+                },
+                PredicateEvalDto {
+                    index: 1,
+                    kind: StatePredicateKind::ElementValueContains,
+                    outcome: VerifyOutcome::Unknown,
+                    reason: Some("ax attribute unavailable".to_string()),
+                },
+            ],
+            frame_data_url: None,
+        };
+        let parsed_verify: VerifyStateResultDto = serde_json::from_str(
+            &serde_json::to_string(&verify_result).expect("serialize VerifyStateResultDto"),
+        )
+        .expect("deserialize VerifyStateResultDto");
+        assert_eq!(parsed_verify, verify_result);
+
+        let mut features = BTreeMap::new();
+        features.insert(
+            "focus_guard".to_string(),
+            CapabilityEntryDto {
+                supported: true,
+                backend: Some("macos_ax".to_string()),
+                limitation: None,
             },
-            RemoteComputerOp::ReadFile {
-                path: "/etc/hosts".to_string(),
-                max_bytes: Some(4096),
+        );
+        let caps = HostCapabilitiesDto {
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            daemon_version: "2.19.0".to_string(),
+            runtime_kind: "native".to_string(),
+            a11y: CapabilityEntryDto {
+                supported: true,
+                backend: Some("AXUIElement".to_string()),
+                limitation: None,
             },
-            RemoteComputerOp::WriteFile {
-                path: "/tmp/test.txt".to_string(),
-                content: "hello".to_string(),
-                create_dirs: true,
+            background_input: CapabilityEntryDto {
+                supported: true,
+                backend: Some("AXUIElement".to_string()),
+                limitation: Some("pixel fallback requires foreground".to_string()),
             },
-            RemoteComputerOp::ListDir {
-                path: "/tmp".to_string(),
+            window_capture: CapabilityEntryDto {
+                supported: true,
+                backend: Some("ScreenCaptureKit".to_string()),
+                limitation: None,
             },
-            RemoteComputerOp::CaptureScreen,
-            RemoteComputerOp::GuiInput {
+            desktop_stream: CapabilityEntryDto {
+                supported: true,
+                backend: Some("ScreenCaptureKit".to_string()),
+                limitation: None,
+            },
+            h264_hw: CapabilityEntryDto {
+                supported: true,
+                backend: Some("VideoToolbox".to_string()),
+                limitation: None,
+            },
+            audio_loopback: CapabilityEntryDto {
+                supported: false,
+                backend: None,
+                limitation: Some("requires ScreenCaptureKit audio permission".to_string()),
+            },
+            cursor_shape: CapabilityEntryDto {
+                supported: true,
+                backend: Some("NSCursor".to_string()),
+                limitation: None,
+            },
+            local_vm: CapabilityEntryDto {
+                supported: true,
+                backend: Some("lume".to_string()),
+                limitation: None,
+            },
+            features,
+        };
+        let parsed_caps: HostCapabilitiesDto = serde_json::from_str(
+            &serde_json::to_string(&caps).expect("serialize HostCapabilitiesDto"),
+        )
+        .expect("deserialize HostCapabilitiesDto");
+        assert_eq!(parsed_caps, caps);
+
+        let presence = AgentCursorPresenceDto {
+            session_id: "sess-a".to_string(),
+            label: "Coder Agent".to_string(),
+            x: 640,
+            y: 360,
+            nx: 0.5,
+            ny: 0.5,
+            shape: "pointer".to_string(),
+            badge: Some("AI".to_string()),
+            active_action: Some("click s00000001:1".to_string()),
+            is_human: false,
+            updated_at_ms: 1_765_000_000_123,
+        };
+        let parsed_presence: AgentCursorPresenceDto = serde_json::from_str(
+            &serde_json::to_string(&presence).expect("serialize AgentCursorPresenceDto"),
+        )
+        .expect("deserialize AgentCursorPresenceDto");
+        assert_eq!(parsed_presence, presence);
+    }
+
+    #[test]
+    fn cua_v2_remote_computer_ops_roundtrip_and_is_read_only() {
+        let read_only_ops = vec![
+            RemoteComputerOp::GetCapabilities,
+            RemoteComputerOp::ListApps,
+            RemoteComputerOp::ListWindows { pid: Some(512) },
+            RemoteComputerOp::GetWindowState {
+                session_id: Some("sess-a".to_string()),
+                pid: 512,
+                window_id: Some(88),
+                max_depth: Some(6),
+                include_screenshot: Some(true),
+            },
+            RemoteComputerOp::VerifyState {
+                session_id: Some("sess-a".to_string()),
+                pid: 512,
+                window_id: 88,
+                predicates: vec![
+                    StatePredicateDto {
+                        kind: StatePredicateKind::WindowExists,
+                        ..Default::default()
+                    },
+                    StatePredicateDto {
+                        kind: StatePredicateKind::ElementValueEquals,
+                        element_token: Some("s00000001:1".to_string()),
+                        expected_value: Some("Done".to_string()),
+                        ..Default::default()
+                    },
+                    StatePredicateDto {
+                        kind: StatePredicateKind::ElementEnabled,
+                        role: Some("AXButton".to_string()),
+                        name_contains: Some("Submit".to_string()),
+                        expected_bool: Some(true),
+                        ..Default::default()
+                    },
+                    StatePredicateDto {
+                        kind: StatePredicateKind::ElementSelected,
+                        expected_bool: Some(false),
+                        negate: true,
+                        ..Default::default()
+                    },
+                ],
+                timeout_ms: Some(5000),
+                stable_samples: Some(2),
+                include_screenshot: Some(false),
+            },
+            RemoteComputerOp::ListPresence,
+        ];
+
+        for op in read_only_ops {
+            assert!(op.is_read_only(), "expected read-only op: {op:?}");
+            let json = serde_json::to_string(&op).expect("serialize read-only CUA 2.0 op");
+            let parsed: RemoteComputerOp =
+                serde_json::from_str(&json).expect("deserialize read-only CUA 2.0 op");
+            assert_eq!(parsed, op);
+        }
+
+        let targeted = RemoteComputerOp::TargetedAction {
+            session_id: Some("sess-a".to_string()),
+            target: ActionTarget::Window {
+                pid: 512,
+                window_id: 88,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "press".to_string(),
+            element_token: Some("s00000001:1".to_string()),
+            x: None,
+            y: None,
+            text: None,
+            key: None,
+            modifiers: vec!["cmd".to_string()],
+            expected_frame_id: Some(7),
+        };
+        assert!(!targeted.is_read_only());
+        let targeted_json =
+            serde_json::to_string(&targeted).expect("serialize TargetedAction");
+        let parsed_targeted: RemoteComputerOp =
+            serde_json::from_str(&targeted_json).expect("deserialize TargetedAction");
+        assert_eq!(parsed_targeted, targeted);
+
+        let minimal_targeted: RemoteComputerOp = serde_json::from_str(
+            r#"{"op":"targeted_action","target":{"kind":"desktop"},"action":"click","x":100,"y":200}"#,
+        )
+        .expect("deserialize minimal TargetedAction");
+        assert_eq!(
+            minimal_targeted,
+            RemoteComputerOp::TargetedAction {
+                session_id: None,
+                target: ActionTarget::Desktop {
+                    display_id: "primary".to_string(),
+                },
+                delivery: InputDeliveryMode::Auto,
                 action: "click".to_string(),
+                element_token: None,
                 x: Some(100),
                 y: Some(200),
                 text: None,
-                key: Some("Enter".to_string()),
-            },
-            RemoteComputerOp::TestConnection,
-        ];
-
-        for op in ops {
-            let val = serde_json::to_value(&op).expect("serialize RemoteComputerOp");
-            assert!(val.get("op").is_some(), "tagged op field must exist");
-            let parsed: RemoteComputerOp =
-                serde_json::from_value(val).expect("deserialize RemoteComputerOp");
-            assert_eq!(parsed, op);
-        }
-
-        // Minimal JSON without optional fields should deserialize cleanly
-        let minimal: RemoteComputerOp =
-            serde_json::from_str(r#"{"op":"shell_exec","command":"ls"}"#)
-                .expect("minimal shell_exec");
-        assert_eq!(
-            minimal,
-            RemoteComputerOp::ShellExec {
-                command: "ls".to_string(),
-                cwd: None,
-                timeout_ms: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
             }
         );
-        assert!(RemoteComputerOp::CaptureScreen.is_read_only());
-        assert!(
-            !RemoteComputerOp::WriteFile {
-                path: "a".into(),
-                content: "b".into(),
-                create_dirs: false
-            }
-            .is_read_only()
-        );
-    }
-
-    #[test]
-    fn test_computer_node_dto_roundtrip_and_defaults() {
-        let node = ComputerNodeDto {
-            node_id: "cloud:42:prod-1".to_string(),
-            owner_user_id: 42,
-            kind: ComputerNodeKind::CloudServer,
-            display_name: "Prod Ubuntu".to_string(),
-            ip_address: "203.0.113.10".to_string(),
-            host: Some("203.0.113.10".to_string()),
-            ssh_port: Some(22),
-            ssh_username: Some("root".to_string()),
-            auth_method: Some(CloudAuthMethod::SshPassword),
-            agent_endpoint_url: None,
-            workdir: Some("/opt/app".to_string()),
-            has_saved_credential: true,
-            os_name: "Ubuntu 24.04".to_string(),
-            resolution: "1920x1080".to_string(),
-            online: true,
-            is_current_device: false,
-            device_id: None,
-            tier_badge: "云电脑".to_string(),
-            run_policy: ComputerRunPolicy::AlwaysAllowAuthorized,
-            authorized_controllers: vec![AuthorizedControllerEntry {
-                controller_id: "bot:777001".to_string(),
-                kind: AuthorizedControllerKind::Bot,
-                display_name: "OpsBot".to_string(),
-                added_at_ms: 1_700_000_000_000,
-            }],
-            bound_bot_ids: vec![777001],
-            last_seen_ms: 1_700_000_000_500,
-            latest_frame_data_url: Some("data:image/png;base64,AAAA".to_string()),
-        };
-
-        let json = serde_json::to_string(&node).expect("serialize ComputerNodeDto");
-        let parsed: ComputerNodeDto =
-            serde_json::from_str(&json).expect("deserialize ComputerNodeDto");
-        assert_eq!(parsed, node);
-
-        // Partial JSON deserializes with safe defaults
-        let partial: ComputerNodeDto =
-            serde_json::from_str(r#"{"node_id":"local:1:dev-1","owner_user_id":1}"#)
-                .expect("partial ComputerNodeDto");
-        assert_eq!(partial.node_id, "local:1:dev-1");
-        assert_eq!(partial.kind, ComputerNodeKind::LocalDevice);
-        assert_eq!(partial.run_policy, ComputerRunPolicy::AskEveryTime);
-        assert!(!partial.has_saved_credential);
-    }
-
-    #[test]
-    fn test_extended_remote_computer_ops_roundtrip_and_read_only() {
-        let ops = vec![
-            RemoteComputerOp::MouseAction {
-                action: "click".into(),
-                x: Some(120),
-                y: Some(240),
-                dx: None,
-                dy: None,
-                button: Some("left".into()),
-                clicks: Some(2),
-                scroll_x: None,
-                scroll_y: None,
-                relative: false,
-            },
-            RemoteComputerOp::KeyboardAction {
-                action: "hotkey".into(),
-                text: None,
-                key: Some("c".into()),
-                modifiers: vec!["cmd".into()],
-            },
-            RemoteComputerOp::ClipboardGet,
-            RemoteComputerOp::ClipboardSet {
-                text: Some("hello".into()),
-                image_b64: None,
-                mime_type: Some("text/plain".into()),
-            },
-            RemoteComputerOp::PowerAction {
-                action: PowerActionKind::WakeOnLan {
-                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
-                    broadcast_ip: Some("192.168.1.255".into()),
-                },
-            },
-            RemoteComputerOp::DisplayList,
-            RemoteComputerOp::DisplaySwitch { display_index: 1 },
-            RemoteComputerOp::PrivacyScreenToggle {
-                enabled: true,
-                message: Some("Remote maintenance".into()),
-            },
-            RemoteComputerOp::TerminalOp {
-                op: "exec".into(),
-                session_name: Some("main".into()),
-                shell: None,
-                input: None,
-                command: Some("pwd".into()),
-                cols: Some(120),
-                rows: Some(40),
-                timeout_ms: Some(5000),
-                new_name: None,
-            },
-            RemoteComputerOp::AccessibilityTree { max_depth: Some(4) },
-            RemoteComputerOp::SemanticAction {
-                element_id: "el-1".into(),
-                action: "press".into(),
-                value: None,
-            },
-            RemoteComputerOp::FileChunkOp {
-                op: "write_chunk".into(),
-                transfer_id: "tx-1".into(),
-                path: "/tmp/file.bin".into(),
-                offset: 0,
-                data_b64: Some("AAAA".into()),
-                sha256: Some("deadbeef".into()),
-                total_size: Some(3),
-            },
-        ];
-
-        for op in ops {
-            let val = serde_json::to_value(&op).expect("serialize extended RemoteComputerOp");
-            assert!(val.get("op").is_some());
-            let parsed: RemoteComputerOp =
-                serde_json::from_value(val).expect("deserialize extended RemoteComputerOp");
-            assert_eq!(parsed, op);
-        }
-
-        assert!(RemoteComputerOp::ClipboardGet.is_read_only());
-        assert!(RemoteComputerOp::DisplayList.is_read_only());
-        assert!(RemoteComputerOp::AccessibilityTree { max_depth: None }.is_read_only());
-        for ro in ["ls", "has", "read"] {
-            assert!(
-                RemoteComputerOp::TerminalOp {
-                    op: ro.into(),
-                    session_name: None,
-                    shell: None,
-                    input: None,
-                    command: None,
-                    cols: None,
-                    rows: None,
-                    timeout_ms: None,
-                    new_name: None,
-                }
-                .is_read_only()
-            );
-        }
-        assert!(
-            !RemoteComputerOp::TerminalOp {
-                op: "exec".into(),
-                session_name: None,
-                shell: None,
-                input: None,
-                command: Some("ls".into()),
-                cols: None,
-                rows: None,
-                timeout_ms: None,
-                new_name: None,
-            }
-            .is_read_only()
-        );
-        assert!(!RemoteComputerOp::PrivacyScreenToggle {
-            enabled: true,
-            message: None
-        }
-        .is_read_only());
     }
 }

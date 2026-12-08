@@ -1,6 +1,11 @@
 package com.ombhrum.fabushi
 
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,9 +29,59 @@ class AndroidVersionTest {
     }
 
     @Test
-    fun v280MonotonicallySupersedesV270() {
-        assertTrue(AndroidVersion.isNewer("2.8.0", 20800L, "2.7.0", 20700L))
-        assertTrue(AndroidVersion.isNewer("v2.8.0", 20800L, "v2.7.0", 20700L))
-        assertFalse(AndroidVersion.isNewer("2.7.0", 20700L, "2.8.0", 20800L))
+    fun v300MonotonicallySupersedesV280() {
+        assertTrue(AndroidVersion.isNewer("3.0.0", 30000L, "2.8.0", 20800L))
+        assertTrue(AndroidVersion.isNewer("v3.0.0", 30000L, "v2.8.0", 20800L))
+        assertFalse(AndroidVersion.isNewer("2.8.0", 20800L, "3.0.0", 30000L))
+    }
+
+    @Test
+    fun otaManifestValidatorAcceptsRenamedV300FabushiAndroidApk() {
+        val sha = "a".repeat(64)
+        val apkName = "Fabushi-Android-v3.0.0-githubRelease.apk"
+        val manifest = JSONObject()
+            .put("schemaVersion", 1)
+            .put("repository", "fabushiandroid/fabushi-android")
+            .put("tag", "v3.0.0")
+            .put("version", "3.0.0")
+            .put("versionCode", 30000)
+            .put("apk", apkName)
+            .put("sha256", sha)
+            .put("size", 24_000_000)
+        val assets = JSONArray().put(
+            JSONObject()
+                .put("name", apkName)
+                .put("size", 24_000_000)
+                .put(
+                    "browser_download_url",
+                    "https://github.com/fabushiandroid/fabushi-android/releases/download/v3.0.0/$apkName",
+                ),
+        )
+
+        val candidate = AndroidUpdateValidator.parseReleaseManifest(
+            manifest = manifest,
+            expectedTag = "v3.0.0",
+            currentVersion = "2.8.0",
+            currentVersionCode = 20800L,
+            assets = assets,
+            notes = "v3.0.0 Single-Kernel Release",
+            maxApkBytes = 768L * 1024L * 1024L,
+        )
+        assertNotNull(candidate)
+        assertEquals("3.0.0", candidate!!.version)
+        assertEquals(30000L, candidate.versionCode)
+        assertEquals(apkName, candidate.apkName)
+
+        // Untrusted repo rejected fail-closed
+        val untrusted = AndroidUpdateValidator.parseReleaseManifest(
+            manifest = JSONObject(manifest.toString()).put("repository", "evil/repo"),
+            expectedTag = "v3.0.0",
+            currentVersion = "2.8.0",
+            currentVersionCode = 20800L,
+            assets = assets,
+            notes = null,
+            maxApkBytes = 768L * 1024L * 1024L,
+        )
+        assertNull(untrusted)
     }
 }

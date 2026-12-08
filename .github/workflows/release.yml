@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   release-android:
-    name: Build, Sign & Publish Fabushi Telegram + Mika Android Release
+    name: Build, Sign & Publish Fabushi Android Release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -66,7 +66,7 @@ jobs:
       - name: Cache Rust compilation
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: mobile/android/rust/mahayana_android_host
+          workspaces: mobile/android/rust
           cache-on-failure: true
 
       - name: Set up Gradle
@@ -104,7 +104,7 @@ jobs:
             -PversionName="$RELEASE_VER" \
             -PversionCode="$RELEASE_VCODE" \
             -PgitHash="$RELEASE_TAG" \
-            :mika-core:test \
+            :phone-control:testDebugUnitTest \
             :app:testDebugUnitTest \
             :app:assembleDebug \
             --stacktrace
@@ -143,7 +143,7 @@ jobs:
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fabushi-telegram-mika-android-${{ env.RELEASE_TAG }}
+          name: fabushi-android-${{ env.RELEASE_TAG }}
           path: |
             dist/*.apk
             dist/fabushi-android-update.json
@@ -154,5 +154,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title "Fabushi Telegram + Mika Android ${RELEASE_TAG}" --generate-notes
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title "Fabushi Android ${RELEASE_TAG}" --generate-notes
           gh release upload "$RELEASE_TAG" dist/*.apk dist/fabushi-android-update.json dist/SHA256SUMS --clobber

@@ -92,6 +92,19 @@ pub enum ChatActionEvent {
     PinnedMessageChanged { message_id: Option<MessageId> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCallParticipantDto {
+    pub user_id: UserId,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hand_raised: bool,
+    #[serde(default)]
+    pub screen_sharing: bool,
+    #[serde(default)]
+    pub video_enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum UpdateEvent {
@@ -103,10 +116,19 @@ pub enum UpdateEvent {
     ReadHistory(ReadHistoryEvent),
     MessageReactions(ReactionEvent),
     ReactionUpdated(ReactionEvent),
-    UserStatusChanged { user_id: UserId, status: UserStatus },
-    PinnedMessageChanged { message_id: Option<MessageId> },
-    ReadHistoryOut { max_id: MessageId },
-    ReadHistoryIn { max_id: MessageId },
+    UserStatusChanged {
+        user_id: UserId,
+        status: UserStatus,
+    },
+    PinnedMessageChanged {
+        message_id: Option<MessageId>,
+    },
+    ReadHistoryOut {
+        max_id: MessageId,
+    },
+    ReadHistoryIn {
+        max_id: MessageId,
+    },
     PollUpdated {
         chat_id: ChatId,
         message_id: MessageId,
@@ -183,4 +205,77 @@ pub enum UpdateEvent {
         active_tool: Option<String>,
     },
     CodingHostCommand(crate::coding_agent_contracts::CodingHostCommand),
+    UserCreationChanged {
+        creation_id: String,
+        owner_user_id: i64,
+        kind: crate::creations::CreationKind,
+        review_status: crate::creations::CreationReviewStatus,
+        cloud_revision: i64,
+    },
+    PublicCatalogChanged {
+        creation_id: String,
+        kind: crate::creations::CreationKind,
+        action: String,
+    },
+    #[serde(rename = "community_event")]
+    CommunityEvent {
+        event_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        community_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+        #[serde(default)]
+        payload_json: String,
+        timestamp_ms: i64,
+    },
+    CallbackQueryAnswered {
+        query_id: String,
+        chat_id: ChatId,
+        message_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        show_alert: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    GroupCallUpdated {
+        chat_id: ChatId,
+        room_id: String,
+        #[serde(default)]
+        participants: Vec<GroupCallParticipantDto>,
+        #[serde(default)]
+        active_speakers: Vec<UserId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_sharer: Option<UserId>,
+    },
+    SecretChatUpdated {
+        chat_id: ChatId,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_public_key_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<u32>,
+    },
+    AdminLogEntryAdded {
+        chat_id: ChatId,
+        entry_id: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: ChatId,
+        user_id: UserId,
+        status: String,
+    },
+    ComputerCommandDispatched(crate::computer_contracts::PendingComputerCommandDto),
+    ComputerCommandCancelled {
+        command_id: String,
+        #[serde(default)]
+        computer_id: String,
+    },
 }

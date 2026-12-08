@@ -1,5 +1,4 @@
 //! Verification tests for Mandate #10 inherited crate linking and domain re-exports.
-#![cfg(feature = "inherited-messaging")]
 
 use gpui_telegram_core::domain::{
     conversation, dialog, engine_tdrp_dialogs, engine_tdrp_media_stories, engine_tdrp_moderation,

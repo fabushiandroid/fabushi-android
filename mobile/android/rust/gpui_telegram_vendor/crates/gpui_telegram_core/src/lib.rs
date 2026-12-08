@@ -1,5 +1,4 @@
 pub mod auth;
-#[cfg(feature = "inherited-messaging")]
 pub mod domain;
 pub mod error;
 pub mod types;
@@ -11,6 +10,7 @@ pub use types::{
     TopicId, TypingStatus, UserId, UserStatus,
 };
 
+
 pub mod core;
 pub mod mtproto;
 
@@ -19,3 +19,6 @@ pub use passport::*;
 
 pub mod action_bus;
 pub use action_bus::*;
+
+pub mod shell_env;
+

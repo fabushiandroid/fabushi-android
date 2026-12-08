@@ -5,29 +5,8 @@
 //! CloudStorage quota enforcement, and companion AI bot workflows.
 
 use crate::message::InlineKeyboardButton;
+pub use fabushi_messaging_core::miniapp::MiniAppPermission;
 use serde::{Deserialize, Serialize};
-
-/// Canonical Mini App runtime permissions shared across Telegram & Fabushi Mini Apps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MiniAppPermission {
-    Identity,
-    Theme,
-    ClipboardRead,
-    ClipboardWrite,
-    Camera,
-    Microphone,
-    Location,
-    Contacts,
-    Files,
-    Notifications,
-    Haptics,
-    Payments,
-    OpenExternal,
-    SendMessage,
-    ReadConversation,
-    ServiceCall,
-}
 
 /// Reserved official `@BotFather` user ID (`UserId(777_001)`).
 pub const BOTFATHER_USER_ID: i64 = 777_001;
@@ -36,26 +15,12 @@ pub const BOTFATHER_USERNAME: &str = "BotFather";
 
 /// Canonical Fabushi geometric avatar shapes (`profile.json` -> `avatarShape`).
 pub const FABUSHI_AVATAR_SHAPES: [&str; 8] = [
-    "squircle",
-    "blob",
-    "pebble",
-    "tablet",
-    "hex",
-    "cloud",
-    "teardrop",
-    "wedge",
+    "squircle", "blob", "pebble", "tablet", "hex", "cloud", "teardrop", "wedge",
 ];
 
 /// Canonical Fabushi avatar accent palette (`profile.json` -> `avatarColor`).
 pub const FABUSHI_AVATAR_COLORS: [&str; 8] = [
-    "#4F46E5",
-    "#0EA5E9",
-    "#10B981",
-    "#F59E0B",
-    "#EC4899",
-    "#8B5CF6",
-    "#14B8A6",
-    "#F97316",
+    "#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#14B8A6", "#F97316",
 ];
 
 fn stable_seed_hash(seed: &str) -> usize {
@@ -81,43 +46,18 @@ pub fn default_fabushi_avatar_color(seed: &str) -> &'static str {
 
 /// Canonical Grok Bot 0.18 dynamic avatar shapes (`character.tsx` / `scene.ts`).
 pub const GROK_AVATAR_SHAPES: [&str; 8] = [
-    "blob",
-    "pebble",
-    "squircle",
-    "tablet",
-    "wedge",
-    "hex",
-    "cloud",
-    "teardrop",
+    "blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop",
 ];
 
 /// Canonical Grok Bot 0.18 avatar color IDs (11 palette colors including `black`).
 pub const GROK_AVATAR_COLOR_IDS: [&str; 11] = [
-    "black",
-    "brown",
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "cyan",
-    "blue",
-    "violet",
-    "magenta",
+    "black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta",
     "gray",
 ];
 
 /// Grok Bot 0.18 deterministic fallback color IDs (10 non-black palette colors).
 pub const GROK_AVATAR_FALLBACK_COLOR_IDS: [&str; 10] = [
-    "brown",
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "cyan",
-    "blue",
-    "violet",
-    "magenta",
-    "gray",
+    "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray",
 ];
 
 /// Sentinel shape value opting out of Grok dynamic avatars in favor of classic circular initials.
@@ -181,13 +121,36 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
     GROK_AVATAR_FALLBACK_COLOR_IDS[grok_shipped_color_index(agent_id)].to_string()
 }
 
-/// Resolves an optional persona avatar shape into a Grok dynamic shape ID or `"classic"`,
-/// mapping legacy aliases and falling back deterministically via `grok_shipped_shape_hash(agent_id)`.
+/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot
+/// Plush (`plush`, `plush:<id>`) or Bloub (`bloub`, `bloub:<id>`) avatar spec.
+pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
+    if normalized == "plush" || normalized == "bloub" {
+        return true;
+    }
+    let Some(rest) = normalized
+        .strip_prefix("plush:")
+        .or_else(|| normalized.strip_prefix("bloub:"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 48
+        && rest.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+/// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot
+/// `plush:*` / `bloub:*` avatar spec, or `"classic"`, mapping legacy aliases and falling
+/// back deterministically via `grok_shipped_shape_hash(agent_id)`.
 pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String {
     if let Some(raw) = shape {
         let normalized = raw.trim().to_ascii_lowercase();
         if normalized == CLASSIC_INITIALS_AVATAR_SHAPE {
             return CLASSIC_INITIALS_AVATAR_SHAPE.to_string();
+        }
+        if is_valid_openbot_avatar_shape(&normalized) {
+            return normalized;
         }
         let mapped = match normalized.as_str() {
             "circle" | "round" => "blob",
@@ -204,7 +167,7 @@ pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String
         .to_string()
 }
 
-/// Normalizes an optional avatar shape against the Grok/Fabushi shape catalog.
+/// Normalizes an optional avatar shape against the unified Fabushi/OpenBot/Grok shape catalog.
 pub fn normalize_fabushi_avatar_shape(raw: &str, seed: &str) -> String {
     let trimmed = raw.trim();
     let opt = (!trimmed.is_empty()).then_some(trimmed);
@@ -219,11 +182,7 @@ pub fn normalize_fabushi_avatar_color(raw: &str, seed: &str) -> String {
 }
 
 /// Derives a safe Mahayana/Fabushi `agent_id` slug (`[a-z0-9][a-z0-9._-]*`).
-pub fn derive_safe_agent_id(
-    preferred: Option<&str>,
-    username: &str,
-    bot_user_id: i64,
-) -> String {
+pub fn derive_safe_agent_id(preferred: Option<&str>, username: &str, bot_user_id: i64) -> String {
     let sanitize = |raw: &str| -> String {
         let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
         let mut out = String::with_capacity(trimmed.len().min(48));
@@ -548,7 +507,9 @@ fn validate_schema_definition(schema: &serde_json::Value, label: &str) -> Result
                 }
             }
             _ => {
-                return Err(format!("{label}.type must be a valid JSON Schema type string or array"));
+                return Err(format!(
+                    "{label}.type must be a valid JSON Schema type string or array"
+                ));
             }
         }
     }
@@ -611,7 +572,9 @@ fn validate_value_against_schema(
         return if b {
             Ok(())
         } else {
-            Err(format!("Schema validation failed at '{path}': schema is false"))
+            Err(format!(
+                "Schema validation failed at '{path}': schema is false"
+            ))
         };
     }
     let obj = schema
@@ -820,13 +783,6 @@ impl AgentManifest {
             "status": "executed"
         }))
     }
-
-    pub fn validate_state(&self, state: &serde_json::Value) -> Result<(), String> {
-        if !state.is_object() {
-            return Err("State must be a JSON object".into());
-        }
-        validate_value_against_schema(state, &self.readable_state_schema, "state")
-    }
 }
 
 impl MiniAppManifestDto {
@@ -843,12 +799,7 @@ impl MiniAppManifestDto {
             actions.push(MiniAppActionSpec {
                 name: format!("widget:{}", w.id),
                 description: w.label.clone(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "value": value_schema
-                    }
-                }),
+                input_schema: serde_json::json!({ "type": "object", "properties": { "value": value_schema } }),
                 output_schema: serde_json::json!({ "type": "object" }),
                 risk_level: "low".to_string(),
                 requires_approval: false,
@@ -935,12 +886,33 @@ pub struct MiniAppEntry {
     pub header_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub discovered_tools: Vec<WebMcpToolDescriptor>,
+    #[serde(default)]
+    pub discovered_resources: Vec<MiniAppResourceSpec>,
+    #[serde(default)]
+    pub capabilities_updated_at: i64,
 }
 
 impl MiniAppEntry {
     pub fn deep_link(&self) -> String {
+        self.deep_link_with_base("https://connect.ombhrum.com")
+    }
+
+    pub fn deep_link_with_base(&self, base_url: &str) -> String {
+        let clean = base_url.trim().trim_end_matches('/');
+        let base = if clean.is_empty() {
+            "https://connect.ombhrum.com"
+        } else {
+            clean
+        };
         format!(
-            "https://t.me/{}/{}",
+            "{}/miniapps/{}/{}",
+            base,
             self.bot_username.trim_start_matches('@'),
             self.short_name
         )
@@ -949,14 +921,6 @@ impl MiniAppEntry {
     pub fn gpui_uri(&self) -> String {
         format!(
             "gpui-miniapp://{}/{}",
-            self.bot_username.trim_start_matches('@'),
-            self.short_name
-        )
-    }
-
-    pub fn relative_web_path(&self) -> String {
-        format!(
-            "/miniapps/{}/{}",
             self.bot_username.trim_start_matches('@'),
             self.short_name
         )
@@ -1273,6 +1237,48 @@ pub struct FabushiBotSummaryDto {
     pub coding_agent: Option<crate::coding_agent_contracts::CodingAgentBotConfig>,
 }
 
+/// Safe public summary of a Fabushi Bot's trusted skill exposed for Desktop local execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PublicBotSkillSummaryDto {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub category: String,
+}
+
+/// Read-only public execution bundle for running any visible non-standard Fabushi Bot
+/// (including official/public companion bots like `@fabushi_bot`) locally on Desktop without
+/// exposing owner-private secrets, API keys, or private owner memories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PublicBotRuntimeBundleDto {
+    pub bot_user_id: i64,
+    pub owner_user_id: i64,
+    pub agent_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    pub preferred_model: String,
+    pub thinking_level: String,
+    pub approval_mode: String,
+    pub toolset_preset: String,
+    pub is_official: bool,
+    pub inline_mode_enabled: bool,
+    pub commands: Vec<BotCommandSpec>,
+    pub avatar_shape: String,
+    pub avatar_color: String,
+    pub skills: Vec<PublicBotSkillSummaryDto>,
+    pub companion_apps: Vec<MiniAppEntry>,
+    pub cloud_kv: std::collections::BTreeMap<String, String>,
+}
+
 /// Response returned when creating a first-class Fabushi Bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FabushiBotCreateResponse {
@@ -1301,6 +1307,21 @@ pub struct CreateMiniAppRequest {
     pub peer_types: Vec<String>,
     #[serde(default)]
     pub is_attach_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+}
+
+/// Request payload to update or refresh a Mini App's declarative FAMAP v1 capability manifest.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct UpdateMiniAppManifestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub refresh_from_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1486,7 +1507,9 @@ pub fn validate_bot_username(raw: &str) -> Result<String, String> {
         return Err("Bot username may only contain letters, digits, and underscores".to_string());
     }
     if !trimmed.to_ascii_lowercase().ends_with("bot") {
-        return Err("Sorry, the username must end in 'bot' (e.g. 'TetrisBot' or 'tetris_bot')".to_string());
+        return Err(
+            "Sorry, the username must end in 'bot' (e.g. 'TetrisBot' or 'tetris_bot')".to_string(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -1594,7 +1617,9 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
     } else if let Some(idx) = path_part.find("/miniapps/") {
         &path_part[idx + "/miniapps/".len()..]
     } else if let Some(after) = path_part
-        .strip_prefix("https://t.me/")
+        .strip_prefix("https://connect.ombhrum.com/")
+        .or_else(|| path_part.strip_prefix("http://connect.ombhrum.com/"))
+        .or_else(|| path_part.strip_prefix("https://t.me/"))
         .or_else(|| path_part.strip_prefix("http://t.me/"))
         .or_else(|| path_part.strip_prefix("t.me/"))
     {
@@ -1612,11 +1637,90 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
     Some((bot, short, start_param))
 }
 
+/// Returns `true` when `raw` targets a known retired/dead Mini App placeholder host
+/// (such as `dharma.fabushi.app`, which has no live DNS record).
+pub fn is_dead_placeholder_miniapp_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("");
+    host == "dharma.fabushi.app"
+}
+
+/// Returns `true` when `raw` is the server's own canonical Mini App wrapper endpoint
+/// (`/miniapps/{bot_username}/{short_name}` or `http(s)://<host>/miniapps/{bot_username}/{short_name}`,
+/// ignoring trailing slashes, query parameters, and fragments, and requiring no extra subpath).
+pub fn is_canonical_miniapp_wrapper_url(
+    raw: &str,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let clean_bot = bot_username.trim().trim_start_matches('@');
+    let clean_short = short_name.trim();
+    if clean_bot.is_empty() || clean_short.is_empty() {
+        return false;
+    }
+    let trimmed = raw.trim();
+    let before_frag = trimmed.split('#').next().unwrap_or("");
+    let before_query = before_frag.split('?').next().unwrap_or("");
+    let lower = before_query.to_ascii_lowercase();
+    let path = if lower.starts_with("https://") {
+        let after = &before_query[8..];
+        let Some(slash) = after.find('/') else {
+            return false;
+        };
+        &after[slash..]
+    } else if lower.starts_with("http://") {
+        let after = &before_query[7..];
+        let Some(slash) = after.find('/') else {
+            return false;
+        };
+        &after[slash..]
+    } else if before_query.starts_with('/') {
+        before_query
+    } else {
+        return false;
+    };
+
+    let trimmed_path = path.trim_end_matches('/');
+    let prefix = "/miniapps/";
+    if trimmed_path.len() <= prefix.len()
+        || !trimmed_path[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return false;
+    }
+    let mut segments = trimmed_path[prefix.len()..].split('/');
+    let Some(seg_bot) = segments.next() else {
+        return false;
+    };
+    let Some(seg_short) = segments.next() else {
+        return false;
+    };
+    if segments.next().is_some() {
+        return false;
+    }
+    seg_bot
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(clean_bot)
+        && seg_short.eq_ignore_ascii_case(clean_short)
+}
+
 /// Validates a concrete Mini App `web_app.url` deep-link override (`http(s)://...` or `/path...`),
-/// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`) and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
+/// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`), retired dead placeholder hosts
+/// (`dharma.fabushi.app`), and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
 pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.contains('\\') {
+        return None;
+    }
+    if is_dead_placeholder_miniapp_url(trimmed) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1631,21 +1735,255 @@ pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = lower.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
             return None;
         }
         return Some(format!("https://{}", &trimmed[8..]));
     }
     if let Some(rest) = lower.strip_prefix("http://") {
-        if rest.is_empty() || rest.starts_with('/') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
             return None;
         }
         return Some(format!("http://{}", &trimmed[7..]));
     }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+    if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && !trimmed.contains('\\')
+    {
         return Some(trimmed.to_string());
     }
     None
+}
+
+// ============================================================================
+// Fabushi AI-Native Mini-App Protocol (FAMAP v1) Capability & Sync Contracts
+// ============================================================================
+
+/// Canonical schema version for Fabushi AI-Native Mini-App Protocol (FAMAP v1) manifests.
+pub const FAMAP_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+fn default_manifest_schema_version() -> u32 {
+    FAMAP_MANIFEST_SCHEMA_VERSION
+}
+
+/// Execution surface declared by a Mini App tool in FAMAP v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppExecutionSurface {
+    #[default]
+    #[serde(alias = "webmcp")]
+    WebMcp,
+    ServerAction,
+    Hybrid,
+    #[serde(rename = "headless_wasm", alias = "wasm_headless", alias = "wasm")]
+    HeadlessWasm,
+}
+
+/// Preferred client UI presentation mode when an AI agent invokes a Mini App tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppUiMode {
+    Silent,
+    #[default]
+    Pip,
+    Expanded,
+}
+
+/// User-approval requirement declared by a Mini App tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppApprovalPolicy {
+    #[default]
+    Never,
+    ConfirmOnce,
+    Always,
+}
+
+/// Routing aggressiveness for a companion bot bound to a Mini App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppRoutingPolicy {
+    ExplicitOnly,
+    #[default]
+    DomainAssist,
+    PrimaryDomainSurface,
+}
+
+/// Behavioral and risk annotations for a Mini App tool (aligned with MCP/WebMCP hints).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MiniAppToolAnnotations {
+    #[serde(default, alias = "readOnly", alias = "readOnlyHint")]
+    pub read_only: bool,
+    #[serde(default, alias = "destructiveHint")]
+    pub destructive: bool,
+    #[serde(default, alias = "idempotentHint")]
+    pub idempotent: bool,
+    #[serde(default, alias = "openWorld", alias = "openWorldHint")]
+    pub open_world: bool,
+    #[serde(default, alias = "requiresApproval")]
+    pub requires_approval: MiniAppApprovalPolicy,
+}
+
+/// Canonical FAMAP v1 declarative tool specification in a Mini App capability manifest.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppToolSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "inputSchema")]
+    pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "outputSchema")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub annotations: MiniAppToolAnnotations,
+    #[serde(default, alias = "executionSurface")]
+    pub execution_surface: MiniAppExecutionSurface,
+    #[serde(default, alias = "uiMode")]
+    pub ui_mode: MiniAppUiMode,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "serverActionPath")]
+    pub server_action_path: Option<String>,
+}
+
+impl MiniAppToolSpec {
+    /// Projects this declarative tool specification into a runtime [`WebMcpToolDescriptor`].
+    pub fn to_webmcp_descriptor(&self) -> WebMcpToolDescriptor {
+        WebMcpToolDescriptor::from(self)
+    }
+}
+
+/// Inspectable/readable resource declared or registered by a Mini App under FAMAP v1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniAppResourceSpec {
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: String,
+    #[serde(default = "default_true", alias = "readOnly")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "inlinePreview")]
+    pub inline_preview: Option<String>,
+}
+
+impl Default for MiniAppResourceSpec {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            name: String::new(),
+            description: String::new(),
+            mime_type: String::new(),
+            read_only: true,
+            inline_preview: None,
+        }
+    }
+}
+
+/// Canonical FAMAP v1 declarative capability manifest (`/.well-known/fabushi-miniapp.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiniAppCapabilityManifest {
+    #[serde(default = "default_manifest_schema_version")]
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub routing_policy: MiniAppRoutingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_action_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Vec<MiniAppToolSpec>,
+    #[serde(default)]
+    pub resources: Vec<MiniAppResourceSpec>,
+    #[serde(default)]
+    pub domain_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guidance: Option<String>,
+}
+
+impl Default for MiniAppCapabilityManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: default_manifest_schema_version(),
+            app_id: None,
+            short_name: None,
+            title: None,
+            description: None,
+            routing_policy: MiniAppRoutingPolicy::default(),
+            server_action_url: None,
+            state_schema: None,
+            tools: Vec::new(),
+            resources: Vec::new(),
+            domain_keywords: Vec::new(),
+            prompt_guidance: None,
+        }
+    }
+}
+
+/// Structured follow-up action button returned inside a [`MiniAppRichToolResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MiniAppRichActionButton {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub action_type: String,
+    #[serde(default)]
+    pub payload: String,
+}
+
+/// Structured rich result envelope returned by a FAMAP v1 Mini App tool (WebMCP or ServerAction).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppRichToolResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_summary: Option<serde_json::Value>,
+    #[serde(default)]
+    pub buttons: Vec<MiniAppRichActionButton>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+}
+
+/// Proactive Client -> Server capability sync payload (`WsClientFrame::MiniAppCapabilitiesSync`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppCapabilitiesSyncPayload {
+    #[serde(default)]
+    pub bot_username: String,
+    #[serde(default)]
+    pub short_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iframe_origin: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<WebMcpToolDescriptor>,
+    #[serde(default)]
+    pub resources: Vec<MiniAppResourceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_summary: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<u32>,
 }
 
 // ============================================================================
@@ -1653,15 +1991,91 @@ pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
 // ============================================================================
 
 /// Descriptor of a WebMCP tool exposed by a Mini App (`navigator.modelContext`) or host fallback.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct WebMcpToolDescriptor {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, alias = "inputSchema")]
     pub input_schema: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, alias = "readOnly", alias = "readOnlyHint")]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, alias = "destructiveHint")]
+    pub destructive: bool,
+    #[serde(default, alias = "idempotentHint")]
+    pub idempotent: bool,
+    #[serde(default, alias = "requiresApproval")]
+    pub requires_approval: MiniAppApprovalPolicy,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, alias = "executionSurface")]
+    pub execution_surface: MiniAppExecutionSurface,
+    #[serde(default, alias = "uiMode")]
+    pub ui_mode: MiniAppUiMode,
+}
+
+impl WebMcpToolDescriptor {
+    /// Creates a minimal WebMCP tool descriptor with FAMAP v1 defaults for optional fields.
+    pub fn basic(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            read_only,
+            ..Default::default()
+        }
+    }
+
+    /// Converts this runtime WebMCP descriptor into a canonical FAMAP v1 [`MiniAppToolSpec`].
+    pub fn to_tool_spec(&self) -> MiniAppToolSpec {
+        MiniAppToolSpec {
+            name: self.name.clone(),
+            title: self.title.clone().unwrap_or_default(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: None,
+            annotations: MiniAppToolAnnotations {
+                read_only: self.read_only,
+                destructive: self.destructive,
+                idempotent: self.idempotent,
+                open_world: false,
+                requires_approval: self.requires_approval,
+            },
+            execution_surface: self.execution_surface,
+            ui_mode: self.ui_mode,
+            intents: self.intents.clone(),
+            examples: self.examples.clone(),
+            server_action_path: None,
+        }
+    }
+}
+
+impl From<&MiniAppToolSpec> for WebMcpToolDescriptor {
+    fn from(spec: &MiniAppToolSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            input_schema: spec.input_schema.clone(),
+            read_only: spec.annotations.read_only,
+            title: (!spec.title.trim().is_empty()).then(|| spec.title.clone()),
+            destructive: spec.annotations.destructive,
+            idempotent: spec.annotations.idempotent,
+            requires_approval: spec.annotations.requires_approval,
+            intents: spec.intents.clone(),
+            examples: spec.examples.clone(),
+            execution_surface: spec.execution_surface,
+            ui_mode: spec.ui_mode,
+        }
+    }
 }
 
 /// Live AI/user control state of an attached or floating Mini App.
@@ -1676,18 +2090,20 @@ pub enum MiniAppControlMode {
 }
 
 /// Command dispatched from server AI tool execution to a connected desktop client Mini App WebView.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MiniAppWebMcpCommand {
     pub request_id: String,
     pub bot_username: String,
     pub short_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     #[serde(default)]
     pub chat_id: i64,
     #[serde(default)]
     pub bot_user_id: i64,
     #[serde(default)]
     pub app_title: String,
-    /// `"discover"` | `"call_tool"` | `"get_state"` | `"request_takeover"`
+    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"`
     pub operation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -1695,10 +2111,12 @@ pub struct MiniAppWebMcpCommand {
     pub arguments: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_uri: Option<String>,
 }
 
 /// Response returned from the client Mini App WebView back to the server WebMCP broker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MiniAppWebMcpResponse {
     pub request_id: String,
     pub ok: bool,
@@ -1712,6 +2130,16 @@ pub struct MiniAppWebMcpResponse {
     pub state_summary: Option<serde_json::Value>,
     #[serde(default)]
     pub control_mode: MiniAppControlMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<MiniAppResourceSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "observedOrigin")]
+    pub observed_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "iframeOrigin")]
+    pub iframe_origin: Option<String>,
+    #[serde(default, alias = "appReady")]
+    pub app_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "executionSurface")]
+    pub execution_surface: Option<MiniAppExecutionSurface>,
 }
 
 /// Human takeover / handback lifecycle event emitted by the desktop client for a Mini App.
@@ -1733,532 +2161,572 @@ pub struct MiniAppTakeoverEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::WsClientFrame;
 
     #[test]
-    fn test_bot_username_and_short_name_validation() {
+    fn test_sanitize_webapp_custom_url_blocks_origin_escape_and_control_chars() {
+        assert_eq!(sanitize_webapp_custom_url("/\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/\\\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/safe/path\\..\\evil"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://good.com\\@evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://good.com\\@evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\r\nInjected"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\0nul"), None);
+        assert_eq!(sanitize_webapp_custom_url("//evil.com/phish"), None);
         assert_eq!(
-            validate_bot_username("@CoffeeOrderBot").unwrap(),
-            "CoffeeOrderBot"
+            sanitize_webapp_custom_url("/miniapps/demo/page?tab=1"),
+            Some("/miniapps/demo/page?tab=1".to_string())
         );
         assert_eq!(
-            validate_bot_username("task_checkin_bot").unwrap(),
-            "task_checkin_bot"
+            sanitize_webapp_custom_url("https://connect.ombhrum.com/app/home"),
+            Some("https://connect.ombhrum.com/app/home".to_string())
         );
-        assert!(validate_bot_username("foo").is_err());
-        assert!(validate_bot_username("myhelper").is_err());
-        assert!(validate_bot_username("1badbot").is_err());
-
-        assert_eq!(validate_miniapp_short_name("focus").unwrap(), "focus");
-        assert_eq!(validate_miniapp_short_name("my-app_1").unwrap(), "my-app_1");
-        assert!(validate_miniapp_short_name("a").is_err());
-        assert!(validate_miniapp_short_name("bad name").is_err());
-
-        assert_eq!(validate_bot_command("/newbot").unwrap(), "newbot");
-        assert!(validate_bot_command("/BadCmd").is_err());
+        assert_eq!(sanitize_webapp_custom_url("https://dharma.fabushi.app"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://dharma.fabushi.app/miniapp?v=1"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://DHARMA.FABUSHI.APP:80/"), None);
     }
 
     #[test]
-    fn test_cloud_storage_limits_enforced() {
-        let mut items = Vec::new();
-        assert!(validate_cloud_storage_entry("theme", "dark", &items).is_ok());
-        assert!(validate_cloud_storage_entry("", "dark", &items).is_err());
-        let long_key = "k".repeat(CLOUD_STORAGE_MAX_KEY_BYTES + 1);
-        assert!(validate_cloud_storage_entry(&long_key, "v", &items).is_err());
-        let long_val = "v".repeat(CLOUD_STORAGE_MAX_VALUE_BYTES + 1);
-        assert!(validate_cloud_storage_entry("ok", &long_val, &items).is_err());
+    fn test_is_dead_placeholder_and_canonical_wrapper_urls() {
+        assert!(is_dead_placeholder_miniapp_url("https://dharma.fabushi.app"));
+        assert!(is_dead_placeholder_miniapp_url("http://dharma.fabushi.app/app"));
+        assert!(!is_dead_placeholder_miniapp_url("https://dharma.fabushi.app.example.com"));
+        assert!(!is_dead_placeholder_miniapp_url(
+            "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
+        ));
 
-        for i in 0..CLOUD_STORAGE_MAX_KEYS {
-            items.push(CloudStorageItem {
-                key: format!("k{}", i),
-                value: "1".to_string(),
-                updated_at: 1,
-            });
-        }
-        assert!(validate_cloud_storage_entry("k_over", "1", &items).is_err());
-        assert!(validate_cloud_storage_entry("k0", "updated", &items).is_ok());
+        assert!(is_canonical_miniapp_wrapper_url(
+            "/miniapps/fabushi_bot/fabushi",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(is_canonical_miniapp_wrapper_url(
+            "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi/?startapp=zen#tgWebAppData=1",
+            "@fabushi_bot",
+            "fabushi"
+        ));
+        assert!(is_canonical_miniapp_wrapper_url(
+            "http://127.0.0.1:8080/miniapps/FABUSHI_BOT/FABUSHI",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "/miniapps/fabushi_bot/fabushi/subpage",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "/miniapps/other_bot/fabushi",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "http://34.46.77.133/",
+            "fabushi_bot",
+            "fabushi"
+        ));
     }
 
     #[test]
-    fn test_parse_miniapp_uri_variants() {
+    fn test_famap_v1_enums_serde_and_defaults() {
         assert_eq!(
-            parse_miniapp_uri("gpui-miniapp://@PomodoroFocusBot/focus?startapp=work"),
-            Some((
-                "PomodoroFocusBot".to_string(),
-                "focus".to_string(),
-                Some("work".to_string())
-            ))
+            MiniAppExecutionSurface::default(),
+            MiniAppExecutionSurface::WebMcp
+        );
+        assert_eq!(MiniAppUiMode::default(), MiniAppUiMode::Pip);
+        assert_eq!(
+            MiniAppApprovalPolicy::default(),
+            MiniAppApprovalPolicy::Never
         );
         assert_eq!(
-            parse_miniapp_uri("http://127.0.0.1:8080/miniapps/SplitBillBot/split"),
-            Some(("SplitBillBot".to_string(), "split".to_string(), None))
+            MiniAppRoutingPolicy::default(),
+            MiniAppRoutingPolicy::DomainAssist
         );
-        assert_eq!(
-            parse_miniapp_uri("https://t.me/PollMasterBot/poll?startapp=team"),
-            Some((
-                "PollMasterBot".to_string(),
-                "poll".to_string(),
-                Some("team".to_string())
-            ))
-        );
-        assert_eq!(parse_miniapp_uri("https://example.com/docs"), None);
-    }
 
-    #[test]
-    fn test_sanitize_webapp_custom_url() {
-        assert_eq!(
-            sanitize_webapp_custom_url("  https://app.altery.com/kyc?resume=1  "),
-            Some("https://app.altery.com/kyc?resume=1".to_string())
-        );
-        assert_eq!(
-            sanitize_webapp_custom_url("HTTP://127.0.0.1:8080/miniapps/Bot/app?resume=1"),
-            Some("http://127.0.0.1:8080/miniapps/Bot/app?resume=1".to_string())
-        );
-        assert_eq!(
-            sanitize_webapp_custom_url("/miniapps/AlteryBot/app?step=2"),
-            Some("/miniapps/AlteryBot/app?step=2".to_string())
-        );
-        assert_eq!(sanitize_webapp_custom_url(""), None);
-        assert_eq!(sanitize_webapp_custom_url("gpui-miniapp://Bot/app"), None);
-        assert_eq!(sanitize_webapp_custom_url("tg://resolve?domain=Bot"), None);
-        assert_eq!(sanitize_webapp_custom_url("https://t.me/Bot/app"), None);
-        assert_eq!(sanitize_webapp_custom_url("t.me/Bot/app"), None);
-        assert_eq!(sanitize_webapp_custom_url("javascript:alert(1)"), None);
-        assert_eq!(sanitize_webapp_custom_url("data:text/html,hi"), None);
-        assert_eq!(sanitize_webapp_custom_url("file:///etc/passwd"), None);
-        assert_eq!(sanitize_webapp_custom_url("//evil.example.com/x"), None);
-        assert_eq!(sanitize_webapp_custom_url("https://"), None);
-    }
-
-    #[test]
-    fn test_miniapp_launch_context_roundtrip() {
-        let ctx = MiniAppLaunchContext {
-            app: MiniAppEntry {
-                app_id: "app_1".to_string(),
-                bot_user_id: 600_001,
-                bot_username: "CoffeeOrderBot".to_string(),
-                bot_display_name: "Coffee Order AI".to_string(),
-                short_name: "order".to_string(),
-                title: "Coffee Order".to_string(),
-                ui_schema: MiniAppUiSchema {
-                    title: "Coffee Order".to_string(),
-                    widgets: vec![MiniAppUiWidget {
-                        id: "qty".to_string(),
-                        kind: MiniAppWidgetType::Counter,
-                        label: "Cups".to_string(),
-                        count: 2,
-                        min: Some(1),
-                        max: Some(10),
-                        ..Default::default()
-                    }],
-                    main_button: Some(MiniAppActionButton {
-                        text: "Submit Order".to_string(),
-                        action_id: "submit".to_string(),
-                        sends_data: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            companion_bot: BotRegistryEntry {
-                bot_user_id: 600_001,
-                owner_user_id: 100_001,
-                username: "CoffeeOrderBot".to_string(),
-                display_name: "Coffee Order AI".to_string(),
-                commands: vec![BotCommandSpec {
-                    command: "start".to_string(),
-                    description: "Open bot".to_string(),
-                }],
-                ..Default::default()
-            },
-            companion_chat_id: 600_000_001,
-            launch_mode: MiniAppLaunchMode::CompactSheet,
-            state_json: serde_json::json!({"cups": 2}),
-            ..Default::default()
-        };
-        let encoded = serde_json::to_string(&ctx).expect("serialize launch context");
-        let decoded: MiniAppLaunchContext =
-            serde_json::from_str(&encoded).expect("deserialize launch context");
-        assert_eq!(ctx, decoded);
-    }
-
-    #[test]
-    fn test_grok_persona_avatar_deterministic_parity_and_resolution() {
-        // UTF-16 FNV-1a parity check for ASCII and surrogate-pair emoji
-        assert_eq!(grok_shipped_hash(""), 2_166_136_261);
-        assert_eq!(grok_shipped_hash("alpha-agent"), grok_shipped_hash("alpha-agent"));
-        assert_ne!(grok_shipped_hash("alpha-agent"), grok_shipped_hash("beta-agent"));
-        assert_eq!(grok_shipped_hash("🤖"), {
-            let mut h: u32 = 2_166_136_261;
-            for cu in [0xD83E_u16, 0xDD16_u16] {
-                h = (h ^ u32::from(cu)).wrapping_mul(16_777_619);
-            }
-            h
-        });
-
-        // Deterministic color index in 0..=9 (excludes "black") and shape hash parity
-        for seed in ["", "fabushi", "alpha-agent", "coffee_helper_bot", "agent-🚀"] {
-            let c_idx = grok_shipped_color_index(seed);
-            assert!(c_idx < GROK_AVATAR_FALLBACK_COLOR_IDS.len());
-            let fallback_color = resolve_grok_persona_color(seed, None);
-            assert_eq!(fallback_color, GROK_AVATAR_FALLBACK_COLOR_IDS[c_idx]);
-            assert_ne!(fallback_color, "black");
-
-            let s_hash = grok_shipped_shape_hash(seed);
-            let fallback_shape = resolve_grok_persona_shape(seed, None);
+        let surfaces = [
+            (MiniAppExecutionSurface::WebMcp, "\"web_mcp\""),
+            (MiniAppExecutionSurface::ServerAction, "\"server_action\""),
+            (MiniAppExecutionSurface::Hybrid, "\"hybrid\""),
+            (MiniAppExecutionSurface::HeadlessWasm, "\"headless_wasm\""),
+        ];
+        for (variant, expected_json) in surfaces {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
             assert_eq!(
-                fallback_shape,
-                GROK_AVATAR_SHAPES[(s_hash as usize) % GROK_AVATAR_SHAPES.len()]
+                serde_json::from_str::<MiniAppExecutionSurface>(expected_json).unwrap(),
+                variant
             );
-            assert_eq!(normalize_fabushi_avatar_color("", seed), fallback_color);
-            assert_eq!(normalize_fabushi_avatar_shape("   ", seed), fallback_shape);
         }
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"webmcp\"").unwrap(),
+            MiniAppExecutionSurface::WebMcp
+        );
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"wasm_headless\"").unwrap(),
+            MiniAppExecutionSurface::HeadlessWasm
+        );
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"wasm\"").unwrap(),
+            MiniAppExecutionSurface::HeadlessWasm
+        );
 
-        // All 11 Grok color IDs accepted (trimmed, case-insensitive)
-        for &cid in &GROK_AVATAR_COLOR_IDS {
-            assert_eq!(resolve_grok_persona_color("agent", Some(cid)), cid);
+        let ui_modes = [
+            (MiniAppUiMode::Silent, "\"silent\""),
+            (MiniAppUiMode::Pip, "\"pip\""),
+            (MiniAppUiMode::Expanded, "\"expanded\""),
+        ];
+        for (variant, expected_json) in ui_modes {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
             assert_eq!(
-                resolve_grok_persona_color("agent", Some(&format!("  {} ", cid.to_ascii_uppercase()))),
-                cid
-            );
-            assert_eq!(normalize_fabushi_avatar_color(cid, "agent"), cid);
-        }
-
-        // #RRGGBB preservation (uppercased)
-        for hex in ["#10B981", "#ec4899", " #ff6b6b ", "#8B5CF6"] {
-            assert_eq!(
-                resolve_grok_persona_color("agent", Some(hex)),
-                hex.trim().to_ascii_uppercase()
-            );
-            assert_eq!(
-                normalize_fabushi_avatar_color(hex, "agent"),
-                hex.trim().to_ascii_uppercase()
+                serde_json::from_str::<MiniAppUiMode>(expected_json).unwrap(),
+                variant
             );
         }
 
-        // #RGB expansion to uppercase #RRGGBB
-        assert_eq!(resolve_grok_persona_color("agent", Some("#abc")), "#AABBCC");
-        assert_eq!(resolve_grok_persona_color("agent", Some(" #0f8 ")), "#00FF88");
-        assert_eq!(normalize_fabushi_avatar_color("#3aF", "agent"), "#33AAFF");
+        let approvals = [
+            (MiniAppApprovalPolicy::Never, "\"never\""),
+            (MiniAppApprovalPolicy::ConfirmOnce, "\"confirm_once\""),
+            (MiniAppApprovalPolicy::Always, "\"always\""),
+        ];
+        for (variant, expected_json) in approvals {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppApprovalPolicy>(expected_json).unwrap(),
+                variant
+            );
+        }
 
-        // Invalid colors fall back deterministically
-        assert_eq!(
-            resolve_grok_persona_color("agent-x", Some("not-a-color")),
-            resolve_grok_persona_color("agent-x", None)
-        );
-        assert_eq!(
-            resolve_grok_persona_color("agent-x", Some("#12")),
-            resolve_grok_persona_color("agent-x", None)
-        );
-
-        // "classic" sentinel and shape aliases
-        assert_eq!(
-            resolve_grok_persona_shape("agent", Some("classic")),
-            CLASSIC_INITIALS_AVATAR_SHAPE
-        );
-        assert_eq!(
-            resolve_grok_persona_shape("agent", Some(" CLASSIC ")),
-            CLASSIC_INITIALS_AVATAR_SHAPE
-        );
-        assert_eq!(normalize_fabushi_avatar_shape("classic", "agent"), "classic");
-
-        assert_eq!(resolve_grok_persona_shape("agent", Some("circle")), "blob");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("round")), "blob");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("rounded")), "squircle");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("square")), "squircle");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("box")), "squircle");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("hexagon")), "hex");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("shield")), "wedge");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("diamond")), "wedge");
-        assert_eq!(resolve_grok_persona_shape("agent", Some("spark")), "wedge");
-
-        for &shape in &GROK_AVATAR_SHAPES {
-            assert_eq!(resolve_grok_persona_shape("agent", Some(shape)), shape);
-            assert_eq!(normalize_fabushi_avatar_shape(shape, "agent"), shape);
+        let routing = [
+            (MiniAppRoutingPolicy::ExplicitOnly, "\"explicit_only\""),
+            (MiniAppRoutingPolicy::DomainAssist, "\"domain_assist\""),
+            (
+                MiniAppRoutingPolicy::PrimaryDomainSurface,
+                "\"primary_domain_surface\"",
+            ),
+        ];
+        for (variant, expected_json) in routing {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppRoutingPolicy>(expected_json).unwrap(),
+                variant
+            );
         }
     }
 
     #[test]
-    fn test_natural_language_create_request_avatar_serde() {
-        let legacy: NaturalLanguageCreateRequest =
-            serde_json::from_str(r#"{"prompt":"make a todo bot"}"#).expect("legacy json");
-        assert_eq!(legacy.prompt, "make a todo bot");
-        assert_eq!(legacy.avatar_shape, None);
-        assert_eq!(legacy.avatar_color, None);
-        let legacy_encoded = serde_json::to_value(&legacy).unwrap();
-        assert!(legacy_encoded.get("avatar_shape").is_none());
-        assert!(legacy_encoded.get("avatar_color").is_none());
-
-        let with_avatar = NaturalLanguageCreateRequest {
-            prompt: "make a coffee bot".to_string(),
-            avatar_shape: Some("pebble".to_string()),
-            avatar_color: Some("orange".to_string()),
-        };
-        let roundtrip: NaturalLanguageCreateRequest =
-            serde_json::from_str(&serde_json::to_string(&with_avatar).unwrap()).unwrap();
-        assert_eq!(roundtrip, with_avatar);
-    }
-
-    #[test]
-    fn test_miniapp_parity_dto_backward_compatibility_and_roundtrip() {
-        // Legacy BotRegistryEntry without any new fields must deserialize cleanly
-        let legacy_bot_json = serde_json::json!({
-            "bot_user_id": 777001,
-            "owner_user_id": 0,
-            "username": "BotFather",
-            "display_name": "BotFather"
-        });
-        let bot: BotRegistryEntry =
-            serde_json::from_value(legacy_bot_json).expect("legacy BotRegistryEntry");
-        assert_eq!(bot.menu_button_type, "");
-        assert!(!bot.has_main_app);
-        assert_eq!(bot.main_app_short_name, "");
-        assert_eq!(bot.privacy_policy_url, "");
-        assert!(!bot.has_settings);
-        assert!(!bot.can_join_groups);
-        assert_eq!(bot.mau_count, 0);
-        assert!(!bot.allows_write_to_pm);
-        assert!(!bot.app_tos_accepted);
-        assert!(!bot.is_blocked_by_viewer);
-
-        // Legacy MiniAppEntry without any new fields must deserialize cleanly
-        let legacy_app_json = serde_json::json!({
-            "app_id": "app_1",
-            "bot_user_id": 800001,
-            "bot_username": "SampleBot",
-            "bot_display_name": "Sample Bot",
-            "short_name": "main",
-            "title": "Sample App"
-        });
-        let app: MiniAppEntry =
-            serde_json::from_value(legacy_app_json).expect("legacy MiniAppEntry");
-        assert_eq!(app.mau_count, 0);
-        assert!(!app.is_main_app);
-        assert!(!app.is_recent_used);
-        assert_eq!(app.last_launched_at, 0);
-        assert_eq!(app.privacy_policy_url, "");
-        assert!(!app.app_tos_accepted);
-        assert_eq!(app.header_color, None);
-        assert_eq!(app.background_color, None);
-
-        // MiniAppLaunchMode::MainMiniApp supports both PascalCase and snake_case alias
-        let mode_snake: MiniAppLaunchMode =
-            serde_json::from_str(r#""main_mini_app""#).expect("snake_case MainMiniApp");
-        assert_eq!(mode_snake, MiniAppLaunchMode::MainMiniApp);
-        let mode_roundtrip: MiniAppLaunchMode =
-            serde_json::from_str(&serde_json::to_string(&MiniAppLaunchMode::MainMiniApp).unwrap())
-                .expect("roundtrip MainMiniApp");
-        assert_eq!(mode_roundtrip, MiniAppLaunchMode::MainMiniApp);
-
-        // New DTO roundtrips
-        let profile = BotPublicProfileDto {
-            bot: BotRegistryEntry {
-                bot_user_id: 800001,
-                owner_user_id: 100001,
-                username: "SampleBot".to_string(),
-                display_name: "Sample Bot".to_string(),
-                menu_button_type: "web_app".to_string(),
-                has_main_app: true,
-                main_app_short_name: "main".to_string(),
-                privacy_policy_url: "https://example.com/privacy".to_string(),
-                has_settings: true,
-                can_join_groups: true,
-                mau_count: 12_345,
-                allows_write_to_pm: true,
-                app_tos_accepted: true,
-                is_blocked_by_viewer: false,
-                ..Default::default()
-            },
-            main_app: Some(MiniAppEntry {
-                app_id: "app_1".to_string(),
-                bot_user_id: 800001,
-                bot_username: "SampleBot".to_string(),
-                bot_display_name: "Sample Bot".to_string(),
-                short_name: "main".to_string(),
-                title: "Sample App".to_string(),
-                mau_count: 12_345,
-                is_main_app: true,
-                is_recent_used: true,
-                last_launched_at: 1_731_600_000,
-                privacy_policy_url: "https://example.com/privacy".to_string(),
-                app_tos_accepted: true,
-                header_color: Some("#2481cc".to_string()),
-                background_color: Some("#ffffff".to_string()),
-                ..Default::default()
-            }),
-            apps: vec![app],
-            existing_chat_id: Some(900001),
-            has_started_chat: true,
-            allows_write_to_pm: true,
-            app_tos_accepted: true,
-            is_blocked: false,
-            is_muted: true,
-        };
-        let profile_rt: BotPublicProfileDto =
-            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
-        assert_eq!(profile, profile_rt);
-
-        let can_send = CanSendMessageResponse {
-            can_send: true,
-            allows_write_to_pm: true,
-            has_started_chat: false,
-            is_blocked: false,
-        };
+    fn test_famap_v1_capability_manifest_roundtrip_and_defaults() {
+        let minimal_manifest: MiniAppCapabilityManifest = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_manifest, MiniAppCapabilityManifest::default());
+        assert_eq!(minimal_manifest.schema_version, FAMAP_MANIFEST_SCHEMA_VERSION);
         assert_eq!(
-            can_send,
-            serde_json::from_str(&serde_json::to_string(&can_send).unwrap()).unwrap()
+            minimal_manifest.routing_policy,
+            MiniAppRoutingPolicy::DomainAssist
         );
+        assert!(minimal_manifest.tools.is_empty());
+        assert!(minimal_manifest.resources.is_empty());
 
-        let allow_req = AllowSendMessageRequest {
-            app_id: Some("app_1".to_string()),
-            web_app_name: Some("main".to_string()),
-            from_attachment_menu: false,
-        };
-        assert_eq!(
-            allow_req,
-            serde_json::from_str(&serde_json::to_string(&allow_req).unwrap()).unwrap()
-        );
+        let minimal_resource: MiniAppResourceSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_resource, MiniAppResourceSpec::default());
+        assert!(minimal_resource.read_only);
 
-        let allow_resp = AllowSendMessageResponse {
-            ok: true,
-            chat_id: 900001,
-            service_message_id: Some(42),
-            service_text: "您已允许该机器人在其网页应用中向您发送消息。".to_string(),
-        };
-        assert_eq!(
-            allow_resp,
-            serde_json::from_str(&serde_json::to_string(&allow_resp).unwrap()).unwrap()
-        );
-
-        let tos_req = AcceptMiniAppTosRequest {
-            app_id: Some("app_1".to_string()),
-            allow_write_access: Some(true),
-        };
-        assert_eq!(
-            tos_req,
-            serde_json::from_str(&serde_json::to_string(&tos_req).unwrap()).unwrap()
-        );
-
-        let block_req = BlockBotRequest { blocked: true };
-        assert_eq!(
-            block_req,
-            serde_json::from_str(&serde_json::to_string(&block_req).unwrap()).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_agent_manifest_validation_and_execution() {
-        let m = AgentManifest {
-            app_id: "ops".into(),
-            version: "1.0.0".into(),
-            readable_state_schema: serde_json::json!({ "type": "object" }),
-            actions: vec![MiniAppActionSpec {
-                name: "deploy".into(),
-                description: "Deploy".into(),
-                input_schema: serde_json::json!({ "type": "object", "required": ["env"] }),
-                output_schema: serde_json::json!({ "type": "object" }),
-                risk_level: "high".into(),
-                requires_approval: true,
-            }],
-        };
-        assert!(m.validate_state(&serde_json::json!({})).is_ok());
-        assert!(m.validate_state(&serde_json::json!(123)).is_err());
-        assert!(m.execute_action("deploy", &serde_json::json!({ "env": "prod" }), false).is_err());
-        let ok = m.execute_action("deploy", &serde_json::json!({ "env": "prod" }), true).unwrap();
-        assert_eq!(ok["status"], "executed");
-    }
-
-    #[test]
-    fn test_agent_manifest_strict_schema_validation() {
-        // Non-object schemas rejected by from_json
-        assert!(AgentManifest::from_json(
-            r#"{
-                "app_id": "bad",
-                "version": "1.0.0",
-                "readable_state_schema": "not_an_object",
-                "actions": []
-            }"#
-        )
-        .is_err());
-        assert!(AgentManifest::from_json(
-            r#"{
-                "app_id": "bad",
-                "version": "1.0.0",
-                "readable_state_schema": { "type": "object" },
-                "actions": [{
-                    "name": "act",
-                    "description": "act",
-                    "input_schema": 12345,
-                    "output_schema": { "type": "object" },
-                    "risk_level": "low",
-                    "requires_approval": false
-                }]
-            }"#
-        )
-        .is_err());
-
-        let m = AgentManifest::from_json(
-            r#"{
-                "app_id": "pay_bot",
-                "version": "1.0.0",
-                "readable_state_schema": {
-                    "type": "object",
-                    "required": ["balance"],
-                    "properties": {
-                        "balance": { "type": "number" }
-                    },
-                    "additionalProperties": false
-                },
-                "actions": [{
-                    "name": "transfer",
-                    "description": "Transfer funds",
-                    "input_schema": {
-                        "type": "object",
-                        "required": ["amount", "recipient"],
-                        "properties": {
-                            "amount": { "type": "number" },
-                            "recipient": { "type": "string" }
-                        },
-                        "additionalProperties": false
-                    },
-                    "output_schema": { "type": "object" },
-                    "risk_level": "low",
-                    "requires_approval": false
-                }]
-            }"#,
+        let camel_resource: MiniAppResourceSpec = serde_json::from_str(
+            r#"{"uri":"miniapp://fabushi/sutras","name":"Sutras","mimeType":"application/json"}"#,
         )
         .unwrap();
+        assert_eq!(camel_resource.mime_type, "application/json");
+        assert!(camel_resource.read_only);
 
-        assert!(m.validate_state(&serde_json::json!({})).is_err());
-        assert!(m.validate_state(&serde_json::json!({ "balance": "nan" })).is_err());
-        assert!(m.validate_state(&serde_json::json!({ "balance": 100.5 })).is_ok());
+        let hinted_annotations: MiniAppToolAnnotations = serde_json::from_str(
+            r#"{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}"#,
+        )
+        .unwrap();
+        assert!(hinted_annotations.read_only);
+        assert!(!hinted_annotations.destructive);
+        assert!(hinted_annotations.idempotent);
+        assert!(hinted_annotations.open_world);
+        assert_eq!(
+            hinted_annotations.requires_approval,
+            MiniAppApprovalPolicy::Never
+        );
 
-        assert!(m.validate_action_call("transfer", &serde_json::json!(12345)).is_err());
-        assert!(m
-            .validate_action_call(
-                "transfer",
-                &serde_json::json!({ "amount": "not_a_num", "recipient": [1, 2] })
-            )
-            .is_err());
-        assert!(m
-            .validate_action_call(
-                "transfer",
-                &serde_json::json!({ "amount": null, "recipient": "alice" })
-            )
-            .is_err());
-        assert!(m
-            .execute_action(
-                "transfer",
-                &serde_json::json!({ "amount": 10, "recipient": "alice", "admin_bypass": true }),
-                false
-            )
-            .is_err());
-        assert!(m
-            .execute_action(
-                "transfer",
-                &serde_json::json!({ "amount": 10, "recipient": "alice" }),
-                false
-            )
-            .is_ok());
+        let manifest = MiniAppCapabilityManifest {
+            schema_version: 1,
+            app_id: Some("app_fabushi".to_string()),
+            short_name: Some("fabushi".to_string()),
+            title: Some("全球法布施".to_string()),
+            description: Some("向全球发送佛经与修持记录".to_string()),
+            routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+            server_action_url: Some(
+                "https://fabushi.example.com/api/v1/fabushi-miniapp/agent-action".to_string(),
+            ),
+            state_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "is_transferring": { "type": "boolean" } }
+            })),
+            tools: vec![MiniAppToolSpec {
+                name: "fabushi_send_dharma".to_string(),
+                title: "发送法布施".to_string(),
+                description: "向全球或指定国家发送经典法布施".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "sutra": { "type": "string", "enum": ["金刚经", "心经"] },
+                        "target_country": { "type": "string" }
+                    }
+                }),
+                output_schema: Some(serde_json::json!({ "type": "object" })),
+                annotations: MiniAppToolAnnotations {
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: true,
+                    requires_approval: MiniAppApprovalPolicy::Never,
+                },
+                execution_surface: MiniAppExecutionSurface::Hybrid,
+                ui_mode: MiniAppUiMode::Pip,
+                intents: vec!["发送金刚经".to_string(), "布施佛经".to_string()],
+                examples: vec!["帮我向全球发送金刚经".to_string()],
+                server_action_path: Some("/send-dharma".to_string()),
+            }],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "经典目录".to_string(),
+                description: "8部标准佛经列表".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: Some("金刚经, 心经".to_string()),
+            }],
+            domain_keywords: vec!["金刚经".to_string(), "法布施".to_string()],
+            prompt_guidance: Some("直接调用 fabushi_send_dharma".to_string()),
+        };
+
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        let decoded: MiniAppCapabilityManifest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn test_famap_v1_rich_result_update_request_and_sync_payload_roundtrip() {
+        let rich = MiniAppRichToolResult {
+            ok: true,
+            summary: "已开始向全球发送《金刚经》".to_string(),
+            data: serde_json::json!({ "sutra": "金刚经", "country": "GLOBAL" }),
+            state_summary: Some(serde_json::json!({ "is_transferring": true })),
+            buttons: vec![MiniAppRichActionButton {
+                text: "查看地球实时传输".to_string(),
+                action_type: "open_miniapp".to_string(),
+                payload: "gpui-miniapp://fabushi_bot/fabushi".to_string(),
+            }],
+            media_urls: vec!["https://fabushi.example.com/cards/lotus.png".to_string()],
+        };
+        let encoded = serde_json::to_string(&rich).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppRichToolResult>(&encoded).unwrap(),
+            rich
+        );
+        let minimal_rich: MiniAppRichToolResult = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_rich, MiniAppRichToolResult::default());
+
+        let update_req = UpdateMiniAppManifestRequest {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://fabushi.example.com/.well-known/fabushi-miniapp.json".into()),
+            refresh_from_origin: true,
+        };
+        let encoded_req = serde_json::to_string(&update_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UpdateMiniAppManifestRequest>(&encoded_req).unwrap(),
+            update_req
+        );
+        let minimal_req: UpdateMiniAppManifestRequest = serde_json::from_str("{}").unwrap();
+        assert!(!minimal_req.refresh_from_origin);
+        assert!(minimal_req.capability_manifest.is_none());
+        assert!(minimal_req.manifest_url.is_none());
+    }
+
+    #[test]
+    fn test_legacy_webmcp_payloads_deserialize_backward_compatibly() {
+        // Legacy WebMcpToolDescriptor missing all 8 FAMAP v1 fields.
+        let legacy_tool_json = r#"{
+            "name": "get_state",
+            "description": "Read current Mini App UI state",
+            "input_schema": { "type": "object" },
+            "read_only": true
+        }"#;
+        let tool: WebMcpToolDescriptor = serde_json::from_str(legacy_tool_json).unwrap();
+        assert_eq!(tool.name, "get_state");
+        assert!(tool.read_only);
+        assert_eq!(tool.title, None);
+        assert!(!tool.destructive);
+        assert!(!tool.idempotent);
+        assert_eq!(tool.requires_approval, MiniAppApprovalPolicy::Never);
+        assert!(tool.intents.is_empty());
+        assert!(tool.examples.is_empty());
+        assert_eq!(tool.execution_surface, MiniAppExecutionSurface::WebMcp);
+        assert_eq!(tool.ui_mode, MiniAppUiMode::Pip);
+
+        // Legacy MiniAppWebMcpCommand missing resource_uri and app_id.
+        let legacy_cmd_json = r#"{
+            "request_id": "req_1",
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "chat_id": 42,
+            "bot_user_id": 777002,
+            "app_title": "全球法布施",
+            "operation": "discover",
+            "arguments": {}
+        }"#;
+        let cmd: MiniAppWebMcpCommand = serde_json::from_str(legacy_cmd_json).unwrap();
+        assert_eq!(cmd.operation, "discover");
+        assert_eq!(cmd.resource_uri, None);
+        assert_eq!(cmd.app_id, None);
+        let legacy_reencoded = serde_json::to_string(&cmd).unwrap();
+        assert!(
+            !legacy_reencoded.contains("\"app_id\""),
+            "None app_id must be skipped in serialized JSON"
+        );
+
+        // New read_resource command roundtrip with app_id.
+        let read_res_cmd = MiniAppWebMcpCommand {
+            request_id: "req_2".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            app_id: Some("com.fabushi.global-dharma".to_string()),
+            operation: "read_resource".to_string(),
+            resource_uri: Some("miniapp://fabushi/sutras".to_string()),
+            ..Default::default()
+        };
+        let encoded_cmd = serde_json::to_string(&read_res_cmd).unwrap();
+        assert!(encoded_cmd.contains("\"app_id\":\"com.fabushi.global-dharma\""));
+        assert_eq!(
+            serde_json::from_str::<MiniAppWebMcpCommand>(&encoded_cmd).unwrap(),
+            read_res_cmd
+        );
+
+        // Legacy MiniAppWebMcpResponse missing resources, observed_origin, iframe_origin, app_ready.
+        let legacy_resp_json = r#"{
+            "request_id": "req_1",
+            "ok": true,
+            "result": { "ready": true },
+            "tools": [
+                { "name": "get_state", "description": "Read state", "input_schema": {}, "read_only": true }
+            ],
+            "state_summary": { "active_tab": "home" },
+            "control_mode": "ai_controlling"
+        }"#;
+        let resp: MiniAppWebMcpResponse = serde_json::from_str(legacy_resp_json).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.tools.len(), 1);
+        assert_eq!(resp.resources, None);
+        assert_eq!(resp.observed_origin, None);
+        assert_eq!(resp.iframe_origin, None);
+        assert!(!resp.app_ready);
+        assert_eq!(resp.execution_surface, None);
+
+        // Full FAMAP v1 MiniAppWebMcpResponse roundtrip.
+        let famap_resp = MiniAppWebMcpResponse {
+            request_id: "req_3".to_string(),
+            ok: true,
+            result: serde_json::json!({ "ok": true }),
+            error: None,
+            tools: vec![WebMcpToolDescriptor::basic(
+                "fabushi_send_dharma",
+                "Send sutra",
+                serde_json::json!({ "type": "object" }),
+                false,
+            )],
+            state_summary: Some(serde_json::json!({ "is_transferring": true })),
+            control_mode: MiniAppControlMode::AiControlling,
+            resources: Some(vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                description: "Sutra catalog".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: None,
+            }]),
+            observed_origin: Some("https://fabushi.example.com".to_string()),
+            iframe_origin: Some("https://fabushi.example.com".to_string()),
+            app_ready: true,
+            execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
+        };
+        let encoded_resp = serde_json::to_string(&famap_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppWebMcpResponse>(&encoded_resp).unwrap(),
+            famap_resp
+        );
+    }
+
+    #[test]
+    fn test_legacy_miniapp_entry_and_create_request_backward_compat() {
+        let legacy_entry_json = r#"{
+            "app_id": "app_legacy",
+            "bot_user_id": 100,
+            "bot_username": "demo_bot",
+            "bot_display_name": "Demo Bot",
+            "short_name": "demo",
+            "title": "Demo App",
+            "description": "Legacy app",
+            "web_url": "https://demo.example.com"
+        }"#;
+        let entry: MiniAppEntry = serde_json::from_str(legacy_entry_json).unwrap();
+        assert_eq!(entry.app_id, "app_legacy");
+        assert!(entry.capability_manifest.is_none());
+        assert!(entry.manifest_url.is_none());
+        assert!(entry.discovered_tools.is_empty());
+        assert!(entry.discovered_resources.is_empty());
+        assert_eq!(entry.capabilities_updated_at, 0);
+
+        let full_entry = MiniAppEntry {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://demo.example.com/.well-known/fabushi-miniapp.json".into()),
+            discovered_tools: vec![WebMcpToolDescriptor::basic(
+                "demo_action",
+                "Run demo",
+                serde_json::json!({ "type": "object" }),
+                false,
+            )],
+            discovered_resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://demo/items".to_string(),
+                name: "Items".to_string(),
+                ..Default::default()
+            }],
+            capabilities_updated_at: 1_765_000_000,
+            ..entry
+        };
+        let encoded_entry = serde_json::to_string(&full_entry).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppEntry>(&encoded_entry).unwrap(),
+            full_entry
+        );
+
+        let legacy_create_json = r#"{
+            "bot_username": "demo_bot",
+            "short_name": "demo",
+            "title": "Demo App"
+        }"#;
+        let create_req: CreateMiniAppRequest = serde_json::from_str(legacy_create_json).unwrap();
+        assert_eq!(create_req.short_name, "demo");
+        assert!(create_req.capability_manifest.is_none());
+        assert!(create_req.manifest_url.is_none());
+
+        let famap_create_req = CreateMiniAppRequest {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://demo.example.com/.well-known/fabushi-miniapp.json".into()),
+            ..create_req
+        };
+        let encoded_create = serde_json::to_string(&famap_create_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateMiniAppRequest>(&encoded_create).unwrap(),
+            famap_create_req
+        );
+    }
+
+    #[test]
+    fn test_ws_client_frame_miniapp_capabilities_sync_and_legacy_compat() {
+        let sync_payload = MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("https://fabushi.example.com".to_string()),
+            iframe_origin: Some("https://fabushi.example.com".to_string()),
+            tools: vec![WebMcpToolDescriptor {
+                name: "fabushi_send_dharma".to_string(),
+                description: "Send dharma".to_string(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                read_only: false,
+                title: Some("发送法布施".to_string()),
+                destructive: false,
+                idempotent: false,
+                requires_approval: MiniAppApprovalPolicy::Never,
+                intents: vec!["发送金刚经".to_string()],
+                examples: vec!["发送金刚经".to_string()],
+                execution_surface: MiniAppExecutionSurface::Hybrid,
+                ui_mode: MiniAppUiMode::Pip,
+            }],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                description: "8 sutras".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: Some("金刚经".to_string()),
+            }],
+            state_summary: Some(serde_json::json!({ "active_tab": "home" })),
+            manifest_version: Some(1),
+        };
+
+        let frame = WsClientFrame::MiniAppCapabilitiesSync(sync_payload);
+        let encoded = serde_json::to_string(&frame).unwrap();
+        assert!(encoded.contains(r#""type":"MiniAppCapabilitiesSync""#));
+        assert!(encoded.contains(r#""payload":"#));
+        assert_eq!(
+            serde_json::from_str::<WsClientFrame>(&encoded).unwrap(),
+            frame
+        );
+
+        // Verify legacy WsClientFrame::MiniAppWebMcpResult JSON still deserializes cleanly.
+        let legacy_frame_json = r#"{
+            "type": "MiniAppWebMcpResult",
+            "payload": {
+                "request_id": "req_legacy",
+                "ok": true,
+                "result": {},
+                "tools": [
+                    { "name": "get_state", "description": "Read", "input_schema": {}, "read_only": true }
+                ],
+                "control_mode": "idle"
+            }
+        }"#;
+        let decoded: WsClientFrame = serde_json::from_str(legacy_frame_json).unwrap();
+        match decoded {
+            WsClientFrame::MiniAppWebMcpResult(resp) => {
+                assert_eq!(resp.request_id, "req_legacy");
+                assert!(resp.ok);
+                assert_eq!(resp.tools.len(), 1);
+                assert!(resp.resources.is_none());
+                assert!(!resp.app_ready);
+            }
+            other => panic!("expected MiniAppWebMcpResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_webmcp_descriptor_and_tool_spec_conversion() {
+        let spec = MiniAppToolSpec {
+            name: "order_coffee".to_string(),
+            title: "Order Coffee".to_string(),
+            description: "Place a coffee order".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: MiniAppToolAnnotations {
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+                requires_approval: MiniAppApprovalPolicy::ConfirmOnce,
+            },
+            execution_surface: MiniAppExecutionSurface::ServerAction,
+            ui_mode: MiniAppUiMode::Expanded,
+            intents: vec!["buy coffee".to_string()],
+            examples: vec!["order an oat latte".to_string()],
+            server_action_path: Some("/orders".to_string()),
+        };
+
+        let desc = spec.to_webmcp_descriptor();
+        assert_eq!(desc.name, "order_coffee");
+        assert_eq!(desc.title.as_deref(), Some("Order Coffee"));
+        assert!(!desc.read_only);
+        assert_eq!(desc.requires_approval, MiniAppApprovalPolicy::ConfirmOnce);
+        assert_eq!(desc.execution_surface, MiniAppExecutionSurface::ServerAction);
+        assert_eq!(desc.ui_mode, MiniAppUiMode::Expanded);
+
+        let roundtrip_spec = desc.to_tool_spec();
+        assert_eq!(roundtrip_spec.name, spec.name);
+        assert_eq!(roundtrip_spec.title, spec.title);
+        assert_eq!(
+            roundtrip_spec.annotations.requires_approval,
+            MiniAppApprovalPolicy::ConfirmOnce
+        );
+        assert_eq!(roundtrip_spec.intents, spec.intents);
     }
 }

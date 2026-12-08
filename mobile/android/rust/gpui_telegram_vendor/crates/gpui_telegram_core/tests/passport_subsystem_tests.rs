@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use gpui_telegram_core::passport::*;
+use gpui_telegram_core::passport::ui::*;
 use gpui_telegram_core::passport::passport_form_controller::{FileType, FormRequest, Value, ValueType};
 use gpui_telegram_core::passport::passport_panel_controller::{ScopeErrorKey, ScopeErrorGeneral};
 

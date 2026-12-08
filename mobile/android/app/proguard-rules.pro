@@ -55,25 +55,13 @@
 -keep class org.commonmark.ext.gfm.** { *; }
 
 # ----------------------------------------------------------------------------
-# 3. Mika On-Device Phone Control (:mika-core, :mika-agent, app_process Helper & AIDL)
+# 3. Headless Phone Control (:phone-control AccessibilityService)
 # ----------------------------------------------------------------------------
--keep class * extends android.os.Binder { *; }
--keep interface * extends android.os.IInterface { *; }
-
-# Keep app_process privileged helper main(String[]) entrypoints across Mika packages
--keepclasseswithmembers public class * {
-    public static void main(java.lang.String[]);
-}
-
--keep class **.*HelperMain { *; }
--keep class **.*MikaShell* { *; }
--keep class com.wangzan101.mika.cap.phone.shell.** { *; }
--keep class com.ombhrum.fabushi.mika.** { *; }
--keep class com.mika.** { *; }
--keep class ai.mika.** { *; }
+-keep class com.wangzan101.mika.a11y.MikaAccessibilityService { *; }
+-keep class com.ombhrum.fabushi.phonecontrol.** { *; }
 
 # ----------------------------------------------------------------------------
-# 4. Telegram Android UI & ViewModels
+# 4. Fabushi Android UI & ViewModels
 # ----------------------------------------------------------------------------
 -keep class * extends androidx.lifecycle.ViewModel {
     public <init>();
@@ -84,38 +72,6 @@
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
-
-# ----------------------------------------------------------------------------
-# 5. kotlinx.serialization Reflection-Free Serializer Keep Rules
-# ----------------------------------------------------------------------------
--keepattributes RuntimeVisibleAnnotations,AnnotationDefault
-
--if @kotlinx.serialization.Serializable class **
--keepclassmembers class <1> {
-    static <1>$Companion Companion;
-}
-
--if @kotlinx.serialization.Serializable class ** {
-    static **$* *;
-}
--keepclassmembers class <2>$<3> {
-    kotlinx.serialization.KSerializer serializer(...);
-}
-
--if @kotlinx.serialization.Serializable class **
--keep,includedescriptorclasses class <1>$$serializer { *; }
-
--keepclassmembers class ** {
-    @kotlinx.serialization.SerialName <fields>;
-}
-
-# ----------------------------------------------------------------------------
-# 6. Protobuf / OpenTelemetry OTLP & Google MLKit OCR
-# ----------------------------------------------------------------------------
--keep class * extends com.google.protobuf.GeneratedMessageLite { *; }
--keep class io.opentelemetry.** { *; }
--keep class com.google.mlkit.** { *; }
--keep class com.google.android.odml.** { *; }
 
 # ----------------------------------------------------------------------------
 # 7. OkHttp / Commons-Compress Optional Codecs & Safe Platform Warnings

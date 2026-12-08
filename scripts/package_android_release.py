@@ -672,14 +672,22 @@ def verify_apk_contents(
             "AndroidManifest.xml",
             "classes.dex",
             "lib/arm64-v8a/libmahayana_app_host.so",
+        ]
+        missing = [entry for entry in required_entries if entry not in names]
+        if missing:
+            raise RuntimeError(f"{apk_path.name} is missing required entries: {missing}")
+
+        forbidden_legacy_entries = [
             "lib/arm64-v8a/libmikarun.so",
             "lib/arm64-v8a/libproot.so",
             "lib/arm64-v8a/libproot_loader.so",
             "assets/runtime/rootfs.tar.xz",
         ]
-        missing = [entry for entry in required_entries if entry not in names]
-        if missing:
-            raise RuntimeError(f"{apk_path.name} is missing required entries: {missing}")
+        found_legacy = [entry for entry in forbidden_legacy_entries if entry in names]
+        if found_legacy:
+            raise RuntimeError(
+                f"{apk_path.name} contains forbidden legacy Mika sandbox entries: {found_legacy}"
+            )
 
         for abi_entry, expected_machine in (
             ("lib/arm64-v8a/libmahayana_app_host.so", _ELF_EM_AARCH64),
@@ -692,15 +700,9 @@ def verify_apk_contents(
                     expected_machine=expected_machine,
                 )
 
-        rootfs_info = zf.getinfo("assets/runtime/rootfs.tar.xz")
-        if rootfs_info.compress_type != zipfile.ZIP_STORED:
-            raise RuntimeError(
-                f"{apk_path.name}: assets/runtime/rootfs.tar.xz must be ZIP_STORED (uncompressed), got {rootfs_info.compress_type}"
-            )
         stats: dict[str, object] = {
             "entries": len(names),
             "has_x86_64_host": "lib/x86_64/libmahayana_app_host.so" in names,
-            "rootfs_bytes": rootfs_info.file_size,
         }
 
     if expected_version is not None or expected_version_code is not None:
@@ -1343,19 +1345,19 @@ def main(argv: list[str] | None = None) -> int:
             (
                 "githubRelease",
                 outputs_root / "githubRelease",
-                f"Fabushi-Telegram-Mika-{resolved_tag}-githubRelease.apk",
+                f"Fabushi-Android-{resolved_tag}-githubRelease.apk",
                 True,
             ),
             (
                 "release",
                 outputs_root / "release",
-                f"Fabushi-Telegram-Mika-{resolved_tag}-release.apk",
+                f"Fabushi-Android-{resolved_tag}-release.apk",
                 False,
             ),
             (
                 "debug",
                 outputs_root / "debug",
-                f"Fabushi-Telegram-Mika-{resolved_tag}-debug.apk",
+                f"Fabushi-Android-{resolved_tag}-debug.apk",
                 False,
             ),
         ]

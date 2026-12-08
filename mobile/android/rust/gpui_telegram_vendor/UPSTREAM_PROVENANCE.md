@@ -1,21 +1,26 @@
-# Upstream `gpui-fabushi` (formerly `gpui-telegram`) Portable Rust Provenance
+# Upstream `gpui-fabushi` Canonical Single-Kernel Provenance
 
-- **Canonical Upstream Repository**: `bhrumom/gpui-fabushi` (renamed from `bhrumom/gpui-telegram` in `6568817277`)
-- **Desktop Parity Target**: `v2.7.1` @ `f4dbe5462d` (Android release `v2.8.0`, `versionCode = 20800`)
-- **Vendored Portable Crates Snapshot SHA**: `889246e4621e3e8e58022895a887c63ea3130bdd` (vendored crate names `gpui_telegram_core` / `gpui_telegram_proto` and HKDF/E2EE domain separators remain intentionally preserved for wire & crypto compatibility)
-- **Active Spec Reference**: `docs/specs/v2-8-0-telegram-ios-uiux-fast-sync-bot-fix.md` (§4 `R1`–`R15`) & predecessor `docs/specs/desktop-v2-7-1-fabushi-android-parity.md` (§4 `R1`–`R16`)
+- **Canonical Upstream Repository**: `bhrumom/gpui-fabushi`
+- **Desktop Release & Commit**: `v2.27.0` @ `4af5cec6dd` (`4af5cec6dd1d6f7a090c0a32a8d37da39a8519c4`)
+- **Sync Command**: `bash scripts/sync_desktop_kernel.sh /tmp/gpui-fabushi`
+- **Active Spec Reference**: `docs/specs/v3-0-0-single-kernel-unification-and-mobile-overhaul.md` (R1 & R2)
 
-## Included Portable Crates (`mobile/android/rust/gpui_telegram_vendor/crates/`)
+## Included 10-Crate Single-Kernel Closure (`mobile/android/rust/gpui_telegram_vendor/`)
 
-1. `fabushi_miniapp` — Shared pure-Rust Global Dharma Offering (`全球法布施`) & Zen Room core (`sutras`, `countries`, `achievements`, `scene_math`, `state`, `storage`) compiled with the lightweight `sqlite` feature flag (retaining `assets/concap.csv` and `assets/r2-files-list.json` while excluding desktop `.wasm` and `.webp`/`.jpg` assets).
-2. `magpie_gateway` — Shared pure-Rust Magpie multi-provider AI gateway core (`presets`, `protocol` 4-way Rosetta wire translators & SSE stream chunk parsers, `routing` 8 strategies + `CircuitBreaker`, `masking` runtime-salted `MaskingEngine` + `StreamingUnmasker`, `import` `magpie://import` & `.env` parsers, `subscriptions`, `usage` `UsageLedger`), compiled with `default-features = false` so `axum`/`tokio` server dependencies are excluded on Android (`ureq` + `rustls` drives live HTTPS/SSE transport).
-3. `gpui_telegram_core` — Portable core identifiers (`ChatId`, `PeerId`, `UserId`, `MessageId`, `TopicId`), `GenerationFence`, `SessionToken`, 5-tier `action_bus` risk schema, `mtproto`, and `passport`.
-4. `gpui_telegram_proto` — Portable Telegram wire contracts (`api/*`), 333-emoji `calls_emoji_fingerprint`, 5-bit `waveform` codecs, `miniapp_contracts` (`@BotFather`, `initData` HMAC, Grok/Fabushi avatar hashes, `MiniAppPermission`), `cards`, `payments`, `semantic_tree`, `sync`, `tailnet_contracts`, and `ws`.
+1. `crates/gpui_telegram_client` — Canonical HTTP/Split-Key V2 Auth/WS (`WsTransport`/`WsChannel`)/PTS `ClientSyncCoordinator`/SQLite `LocalStore`/`SessionPersistenceBridge`/E2EE/Vault/Bots/Workflows/Cron/Computers/Billing/Marketplace client kernel (`default-features = false`, `local-remote-engine` OFF).
+2. `crates/gpui_telegram_proto` — Canonical Telegram/Fabushi wire DTOs, `computer_contracts`, `remote_control_contracts`, `sync/events`, `ws/frames`, `user_vault`, `e2ee`, `miniapp_contracts`.
+3. `crates/gpui_telegram_core` — Canonical core IDs, errors, action bus, crypto primitives.
+4. `crates/gpui_telegram_community` — Community domain & SQLite cache (`sqlite` feature only; `tantivy` excluded).
+5. `crates/gpui_telegram_media` — Media/image decoding helpers.
+6. `crates/atproto_core` — ATProto core primitives.
+7. `crates/opencode_core` — `#![forbid(unsafe_code)]` resilience primitives (`Attempt`/`Ticket`, `QueueMachine`, `LineReveal`, `TurnTpsCalculator`, `WireError`, `DraftJournal`).
+8. `crates/fabushi_subscription` — `#![forbid(unsafe_code)]` subscription catalog, allowance math, budgets, scoped API keys.
+9. `inherited/mahayana-messaging` (`fabushi-messaging-core`) — Platform-neutral messaging domain.
+10. `inherited/node-agent-coordinator` (`mahayana-node-agent-coordinator`) — Node/tailnet coordinator (patched to ring-only `rustls`, zero `aws-lc-sys`).
 
-## Explicitly Excluded Desktop / Server Crates
+## Android NDK Compatibility Patches (Applied Deterministically by `scripts/sync_desktop_kernel.sh`)
 
-- `crates/gpui_telegram_desktop` (GPUI / Metal / Vulkan desktop windowing)
-- `crates/gpui_telegram_server` (Axum / Tantivy server binary)
-- `crates/gpui_telegram_test_harness` (Headless desktop shell test harness)
-- `crates/gpui_telegram_webrtc` (Desktop WebRTC C/audio stack)
-- `crates/fabushi_miniapp_wasm` (Browser WebAssembly target)
+1. **Feature-gate `fabushi_remote_engine` off**: Removes desktop-only `xcap`/`enigo` CUA dependencies while preserving ALL HTTP computer endpoints and `try_claim_local_command_execution` At-Most-Once dedupe.
+2. **Android-safe TLS root store**: Workspace configures `reqwest` and `tokio-tungstenite` with `rustls-tls-webpki-roots` (no `rustls-tls-native-roots` or `system-proxy`).
+3. **Eliminate `aws-lc-sys`**: `inherited/node-agent-coordinator/Cargo.toml` pins `rustls` to `default-features = false, features = ["ring", "std", "tls12"]`.
+4. **Lean `tokio` & 2-thread Android runtime**: Workspace uses `["rt-multi-thread", "net", "time", "sync", "macros", "io-util"]` and `client.rs` tunes `shared_client_runtime()` to 2 worker threads on `target_os = "android"`.

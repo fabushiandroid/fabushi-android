@@ -101,7 +101,11 @@ class MiniAppWebMcpSecurityContractTest {
     @Test
     fun nativeBridgeWithInjectableApprovalPromptEnforcesSecurityBoundariesOnPureJvm() {
         // AND-GD-04
-        val app = M3TestApplication()
+        val tmpDir = java.nio.file.Files.createTempDirectory("fabushi-miniapp-test").toFile()
+        val app = object : android.app.Application() {
+            override fun getFilesDir(): java.io.File = tmpDir
+            override fun getCacheDir(): java.io.File = tmpDir
+        }
         try {
             val plugin = samplePlugin(
                 listOf(
@@ -151,7 +155,7 @@ class MiniAppWebMcpSecurityContractTest {
             assertFalse(inactive.getBoolean("ok"))
             assertEquals(2, executed)
         } finally {
-            app.cleanup()
+            tmpDir.deleteRecursively()
         }
     }
 

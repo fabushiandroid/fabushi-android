@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_control_a11y_label">法布施手机控制</string>
+    <string name="phone_control_a11y_description">允许经您授权的法布施智能体在您的确认下查看屏幕控件结构、截屏，并执行点击、滑动、输入与返回等操作。</string>
+</resources>

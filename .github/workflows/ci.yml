@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Rust JNI Host + Mika Core/Agent + Telegram Android APK
+    name: Rust Single Kernel + Phone Control + Fabushi Android APK
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -40,7 +40,7 @@ jobs:
       - name: Cache Rust compilation
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: mobile/android/rust/mahayana_android_host
+          workspaces: mobile/android/rust
           cache-on-failure: true
 
       - name: Set up Gradle
@@ -56,16 +56,14 @@ jobs:
           ANDROID_API_LEVEL: "29"
         run: bash scripts/build_rust_android.sh
 
-      - name: Verify Mika Core, Mika Agent, App JVM JNI tests, UI test compile & Debug APK
+      - name: Verify Phone Control, App JVM JNI tests, UI test compile & Debug APK
         working-directory: mobile/android
         run: |
           ./gradlew \
             --max-workers=1 \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" \
             -Pkotlin.daemon.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=768m" \
-            :mika-core:test \
-            :mika-core:knowledgeIndex \
-            :mika-agent:testDebugUnitTest \
+            :phone-control:testDebugUnitTest \
             :app:testDebugUnitTest \
             :app:compileDebugAndroidTestKotlin \
             :app:assembleDebug \

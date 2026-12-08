@@ -3,7 +3,7 @@
 Status: active  
 Date: 2026-12-04  
 Repository: `fabushiandroid/fabushi-android` (formerly `fabu-android/fabushi-android` / `bhrumom/fabushi-android`)  
-Repository scope: native Android application, Android-specific UI/runtime integration, on-device Mika phone-control agent modules (`:mika-core`, `:mika-agent`), Android Rust JNI host bridge (`mobile/android/rust/mahayana_android_host`), packaging and Play/GitHub distribution
+Repository scope: native Android application, Android-specific UI/runtime integration, headless Android phone-control module (`:phone-control`), Android Rust JNI host bridge (`mobile/android/rust/mahayana_android_host`), packaging and Play/GitHub distribution
 
 ## Rule
 

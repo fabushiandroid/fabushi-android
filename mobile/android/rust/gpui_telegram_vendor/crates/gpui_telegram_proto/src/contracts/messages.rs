@@ -1,9 +1,13 @@
-use serde::{Deserialize, Serialize};
 use crate::cards::PollCard;
-pub use crate::message::InlineKeyboardButton;
+pub use crate::message::{InlineKeyboardButton, ReplyMarkup};
 use crate::message::{MessageContent, MessageEntity, ReactionCount};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SendMessageHttpRequest {
     pub chat_id: i64,
     #[serde(default)]
@@ -31,9 +35,23 @@ pub struct SendMessageHttpRequest {
     #[serde(default)]
     pub inline_keyboard: Option<Vec<Vec<InlineKeyboardButton>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<ReplyMarkup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_spoiler: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_caption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_as_peer_id: Option<u64>,
     #[serde(default)]
     pub skip_server_bot_reply: bool,
+    /// Optional structured context describing floating workspace/MiniApp/browser tabs
+    /// currently bound to this chat window on the sender's desktop client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_tabs_context: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,4 +217,30 @@ pub struct ReadChatHttpResponse {
     pub read_inbox_max_id: i64,
     pub read_outbox_max_id: i64,
     pub unread_count: u32,
+}
+
+#[cfg(test)]
+mod floating_tabs_contract_tests {
+    use super::*;
+
+    #[test]
+    fn send_message_request_floating_tabs_context_round_trip_and_backward_compat() {
+        let legacy_json = r#"{"chat_id":42,"text":"hello"}"#;
+        let legacy: SendMessageHttpRequest =
+            serde_json::from_str(legacy_json).expect("legacy payload should deserialize");
+        assert_eq!(legacy.chat_id, 42);
+        assert!(legacy.floating_tabs_context.is_none());
+
+        let with_ctx = SendMessageHttpRequest {
+            chat_id: 42,
+            text: Some("summarize this tab".to_string()),
+            floating_tabs_context: Some("Title: MiniApp\nBalance: 100".to_string()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&with_ctx).expect("serialize");
+        assert!(encoded.contains("floating_tabs_context"));
+        let decoded: SendMessageHttpRequest =
+            serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, with_ctx);
+    }
 }

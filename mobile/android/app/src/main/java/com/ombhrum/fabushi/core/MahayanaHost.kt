@@ -1,6 +1,7 @@
 package com.ombhrum.fabushi.core
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.util.ArrayDeque
@@ -9,21 +10,58 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
+/** Structured error mapped from the Section 18 Rust JNI `{ok:false, error:{...}}` envelope. */
+data class KernelError(
+    val code: String,
+    val message: String,
+    val retryable: Boolean = false,
+    val httpStatus: Int? = null,
+)
+
+class KernelException(val kernelError: KernelError) : RuntimeException(
+    "[${kernelError.code}] ${kernelError.message}",
+)
+
+/** Result of a single Section 18 JNI JSON-RPC invocation. */
+sealed class KernelResult {
+    data class Success(val data: Any?) : KernelResult() {
+        fun asObject(): JSONObject = when (data) {
+            is JSONObject -> data
+            null, JSONObject.NULL -> JSONObject()
+            else -> JSONObject().put("value", data)
+        }
+
+        fun asArray(): JSONArray = when (data) {
+            is JSONArray -> data
+            else -> JSONArray()
+        }
+    }
+
+    data class Failure(val error: KernelError) : KernelResult()
+
+    fun getOrThrow(): JSONObject = when (this) {
+        is Success -> asObject()
+        is Failure -> throw KernelException(error)
+    }
+}
+
+/** Narrow transport abstraction so [KernelClient] and ViewModels are trivially unit-testable. */
+interface KernelTransport {
+    fun invoke(method: String, params: JSONObject = JSONObject()): KernelResult
+}
+
 /**
- * Android process-owned Mahayana AppHost session.
+ * Android process-owned Mahayana AppHost JNI bridge.
  *
- * Production callers share one native AppHost handle for the same app-data root so Marketplace,
- * Messenger Bot and Mini App WebMCP operate on one auth/runtime/event truth. Each Kotlin caller has
- * an independent bounded feature-event cursor: whichever caller drains the native `feature.receive`
- * queue fans that event out to every other caller, preventing competing ViewModels from stealing
- * operation events from one another. Deterministic feature-host tests stay isolated by design.
- *
- * Concurrency: `nativeDispatch` acquires a shared read lock so multiple JNI calls (including
- * blocking HTTP RPCs where Rust releases its internal SQLite mutex) run concurrently without
- * stalling each other. `close()` acquires the exclusive write lock outside `registryLock` so
- * `nativeDestroy` waits cleanly for any in-flight dispatches without blocking unrelated hosts.
+ * Preserves the exact 4 JNI exports (`nativeCreate`, `nativeCreateTest`, `nativeDispatch`,
+ * `nativeDestroy`) and `ReentrantReadWriteLock` concurrency contract while exposing the
+ * canonical Section 18 `{ok, data, error}` envelope via [invoke] and maintaining backward
+ * compatibility with [MiniAppPlatformBridge] / [MiniAppWebMcpSurface].
  */
-class MahayanaHost(context: Context, private val featureHostTest: Boolean = false) : Closeable {
+class MahayanaHost(
+    context: Context,
+    private val featureHostTest: Boolean = false,
+) : Closeable, KernelTransport {
     private val appDataDir = context.filesDir.absolutePath
     private val consumerId = UUID.randomUUID().toString()
     private val ownedListenerIds = mutableSetOf<String>()
@@ -61,13 +99,46 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
         }
     }
 
+    /** Canonical Section 18 RPC invocation returning structured [KernelResult]. */
+    override fun invoke(method: String, params: JSONObject): KernelResult {
+        if (closed.get()) {
+            return KernelResult.Failure(KernelError("host_closed", "Mahayana host is closed"))
+        }
+        val payload = JSONObject().put("method", method).put("params", params).toString()
+        val raw = runCatching { dispatch(payload) }.getOrElse { err ->
+            return KernelResult.Failure(
+                KernelError("jni_error", err.message ?: "Native dispatch failed"),
+            )
+        }
+        return parseEnvelope(raw)
+    }
+
+    /** Raw JSON-in / JSON-out passthrough for tests and diagnostics. */
+    fun dispatch(requestJson: String): String {
+        check(!closed.get()) { "Mahayana host is closed" }
+        return if (featureHostTest) {
+            isolatedHandleLock.readLock().withLock {
+                val active = isolatedHandle
+                check(!closed.get() && active != 0L) { "Mahayana host is closed" }
+                nativeDispatch(active, requestJson)
+            }
+        } else {
+            val state = checkNotNull(shared)
+            state.handleLock.readLock().withLock {
+                val active = state.handle
+                check(!closed.get() && active != 0L) { "Mahayana host is closed" }
+                nativeDispatch(active, requestJson)
+            }
+        }
+    }
+
+    /** Compatibility helper used by [MiniAppPlatformBridge] and [MiniAppWebMcpSurface]. */
     fun request(method: String, params: JSONObject = JSONObject()): JSONObject {
         check(!closed.get()) { "Mahayana host is closed" }
         if (!featureHostTest && method == "feature.receive") {
             return receiveShared(params)
         }
-        val response = dispatch(method, params)
-        return response.optJSONObject("result") ?: JSONObject().put("value", response.opt("result"))
+        return invoke(method, params).getOrThrow()
     }
 
     fun requestResult(method: String, params: JSONObject = JSONObject()): Result<JSONObject> =
@@ -76,14 +147,13 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
     fun requestValue(method: String, params: JSONObject = JSONObject()): Any? {
         check(!closed.get()) { "Mahayana host is closed" }
         if (!featureHostTest && method == "feature.receive") return receiveShared(params)
-        return dispatch(method, params).opt("result")
+        return when (val res = invoke(method, params)) {
+            is KernelResult.Success -> res.data
+            is KernelResult.Failure -> throw KernelException(res.error)
+        }
     }
 
-    /**
-     * Publish an Android Host-adapter event into the same process-owned event truth as native
-     * FeatureHost events. This is used for transports such as official Streamable HTTP MCP whose
-     * work is still Host-owned but does not traverse the native FeatureHost queue itself.
-     */
+    /** Publishes an Android host-side MiniApp event to local WebView listeners (no credentials). */
     fun publishFeatureEvent(event: JSONObject) {
         check(!closed.get()) { "Mahayana host is closed" }
         if (featureHostTest || event.optString("type").isBlank()) return
@@ -98,16 +168,10 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
             }
             listeners = state.listeners.values.toList()
         }
-        listeners.forEach { listener ->
-            runCatching { listener(JSONObject(serialized)) }
-        }
+        listeners.forEach { listener -> runCatching { listener(JSONObject(serialized)) } }
     }
 
-    /**
-     * Observe the same FeatureHost events consumed by Messenger/Marketplace without starting a
-     * second native event pump. Listeners never receive credentials; they see only FeatureHost
-     * event envelopes already exposed to app surfaces.
-     */
+    /** Registers a local MiniApp/feature event listener without starting a second native pump. */
     fun addFeatureEventListener(listener: (JSONObject) -> Unit): AutoCloseable {
         check(!closed.get()) { "Mahayana host is closed" }
         val state = shared ?: return AutoCloseable { }
@@ -125,28 +189,6 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
         }
     }
 
-    private fun dispatch(method: String, params: JSONObject): JSONObject {
-        val request = JSONObject().put("method", method).put("params", params)
-        val response = if (featureHostTest) {
-            isolatedHandleLock.readLock().withLock {
-                val active = isolatedHandle
-                check(!closed.get() && active != 0L) { "Mahayana host is closed" }
-                JSONObject(nativeDispatch(active, request.toString()))
-            }
-        } else {
-            val state = checkNotNull(shared)
-            state.handleLock.readLock().withLock {
-                val active = state.handle
-                check(!closed.get() && active != 0L) { "Mahayana host is closed" }
-                JSONObject(nativeDispatch(active, request.toString()))
-            }
-        }
-        if (!response.optBoolean("ok", false)) {
-            error(response.optString("error", "Mahayana host request failed"))
-        }
-        return response
-    }
-
     private fun receiveShared(params: JSONObject): JSONObject {
         val state = checkNotNull(shared)
         val queued = synchronized(state.eventLock) {
@@ -155,19 +197,10 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
         }
         if (queued != null) return JSONObject(queued.toString())
 
-        val request = JSONObject().put("method", "feature.receive").put("params", params)
-        val response = state.handleLock.readLock().withLock {
-            val active = state.handle
-            check(!closed.get() && active != 0L) { "Mahayana host is closed" }
-            JSONObject(nativeDispatch(active, request.toString()))
-        }
-        if (!response.optBoolean("ok", false)) {
-            error(response.optString("error", "Mahayana host request failed"))
-        }
-        val event = response.optJSONObject("result") ?: JSONObject().put("value", response.opt("result"))
-        val listeners: List<(JSONObject) -> Unit> = if (event.optString("type").isNotBlank()) {
+        val event = invoke("feature.receive", params).getOrThrow()
+        if (event.optString("type").isNotBlank()) {
             val serialized = event.toString()
-            synchronized(state.eventLock) {
+            val listeners = synchronized(state.eventLock) {
                 state.eventQueues.forEach { (id, target) ->
                     if (id != consumerId) {
                         if (target.size >= MAX_REPLAY_EVENTS) target.pollFirst()
@@ -176,14 +209,7 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
                 }
                 state.listeners.values.toList()
             }
-        } else {
-            emptyList()
-        }
-        if (listeners.isNotEmpty()) {
-            val serialized = event.toString()
-            listeners.forEach { listener ->
-                runCatching { listener(JSONObject(serialized)) }
-            }
+            listeners.forEach { listener -> runCatching { listener(JSONObject(serialized)) } }
         }
         return event
     }
@@ -238,9 +264,44 @@ class MahayanaHost(context: Context, private val featureHostTest: Boolean = fals
     private external fun nativeDispatch(handle: Long, requestJson: String): String
     private external fun nativeDestroy(handle: Long)
 
-    private companion object {
-        const val MAX_REPLAY_EVENTS = 256
-        val registryLock = Any()
-        val sharedHosts = mutableMapOf<String, SharedHost>()
+    companion object {
+        private const val MAX_REPLAY_EVENTS = 256
+        private val registryLock = Any()
+        private val sharedHosts = mutableMapOf<String, SharedHost>()
+
+        internal fun parseEnvelope(rawJson: String): KernelResult {
+            val obj = runCatching { JSONObject(rawJson) }.getOrElse { err ->
+                return KernelResult.Failure(
+                    KernelError("invalid_json", err.message ?: "Malformed host response"),
+                )
+            }
+            if (obj.optBoolean("ok", false)) {
+                val payload = when {
+                    obj.has("data") -> obj.opt("data")
+                    obj.has("result") -> obj.opt("result")
+                    else -> JSONObject()
+                }
+                return KernelResult.Success(payload)
+            }
+            val errObj = obj.optJSONObject("error")
+            val error = if (errObj != null) {
+                KernelError(
+                    code = errObj.optString("code", "kernel_error").ifBlank { "kernel_error" },
+                    message = errObj.optString("message", "Request failed").ifBlank { "Request failed" },
+                    retryable = errObj.optBoolean("retryable", false),
+                    httpStatus = if (errObj.has("http_status") && !errObj.isNull("http_status")) {
+                        errObj.optInt("http_status")
+                    } else {
+                        null
+                    },
+                )
+            } else {
+                KernelError(
+                    code = "kernel_error",
+                    message = obj.optString("error", "Request failed").ifBlank { "Request failed" },
+                )
+            }
+            return KernelResult.Failure(error)
+        }
     }
 }

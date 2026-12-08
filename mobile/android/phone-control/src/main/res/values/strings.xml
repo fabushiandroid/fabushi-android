@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_control_a11y_label">Fabushi Phone Control</string>
+    <string name="phone_control_a11y_description">Allows your authorized Fabushi bots to inspect visible UI elements, capture screenshots, and perform tap, swipe, text input, and navigation actions with your approval.</string>
+</resources>
