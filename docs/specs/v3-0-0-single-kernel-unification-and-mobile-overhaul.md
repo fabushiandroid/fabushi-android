@@ -1,6 +1,6 @@
 # Fabushi Android v3.0.0 — Single Kernel Unification & Mobile Overhaul Specification
 
-Status: Approved — Ready for Implementation (active)
+Status: completed
 Owner: Fabushi Android Architecture & Engineering
 Last updated: 2026-12-08
 Related issue/task/PR: v3.0.0 Single-Kernel Unification & Mobile Overhaul (Upstream Desktop Anchor: `bhrumom/gpui-fabushi@4af5cec6`, v2.27.0)
@@ -418,7 +418,7 @@ Before closing the task, record in §17:
 | R9 | passed | Modularized 15,662L `TelegramViewModel.kt` into 4 focused ViewModels; `:app/src/main/java` = **14,730 LOC** (<= 22,000, -80.8%), `:phone-control/src/main/java` = **1,491 LOC** (<= 1,500), combined = **16,221 LOC** (<= 24,000, **-93.7%** vs 257,352 baseline), largest file 809 LOC << 2,000 (#39, #48, #51). |
 | R10 | passed | Bumped version to `3.0.0` / `30000`, set `useLegacyPackaging = false`, updated `scripts/package_android_release.py` (`Fabushi-Android-{tag}-{variant}.apk`, fails closed on legacy Mika entries, 4/4 `--self-test` pass), updated `.github/workflows/{ci,release}.yml`, `AGENTS.md`, `spec-first-ai-development.md`, and purged obsolete Mika E2E harnesses (#32, #35, #51). |
 | R11 | passed | All local verification passed: 7/7 Rust tests, `build_rust_android.sh` 16KB ELF OK (`arm64-v8a` 22M / `x86_64` 21M / host 21M), 29/29 Gradle+Real-JNI tests (9 suites) + `:app:compileDebugAndroidTestKotlin`, sequential `assembleDebug` (106.76 MiB) / `assembleRelease` (45.33 MiB) / `assembleGithubRelease` (45.34 MiB), signed `zipalign -P 16` + `apksigner v3` + OTA JSON dry-run, and mandatory `AGENTS.md` cleanup (`jps -l` 0 daemons, `free -h` 7.1Gi avail) (#49, #51). |
-| R12 | pending | Pending commit, push, `v3.0.0` tag, and GitHub Actions CI + Release verification. |
+| R12 | passed | Committed `4a4be83` to `origin/main` and pushed annotated tag `v3.0.0`; all 3 GitHub Actions runs succeeded: Mini App contract (`https://github.com/fabushiandroid/fabushi-android/actions/runs/48137718712`), Android & Rust CI (`https://github.com/fabushiandroid/fabushi-android/actions/runs/48137718766`), and Release Android APKs (`https://github.com/fabushiandroid/fabushi-android/actions/runs/48137763735`); published official Release `https://github.com/fabushiandroid/fabushi-android/releases/tag/v3.0.0` with all 5 verified assets. |
 | AC-1 | passed | `scripts/sync_desktop_kernel.sh` synced 10 crates @ `4af5cec6dd`; `Cargo.lock` verified clean; `build_rust_android.sh` exited 0 with `PT_LOAD p_align [#1..#4 = 0x4000]` on `arm64-v8a` & `x86_64` (#41, #49). |
 | AC-2 | passed | `mahayana_android_host/src/` = 3,975 LOC (<= 4,000), 133/133 RPCs matched 1:1 with Kotlin after #48/#49 wire-contract fixes, 7/7 Rust tests pass (#44, #49). |
 | AC-3 | passed | `:mika-core` & `:mika-agent` deleted; `:phone-control` = 1,491 LOC (0 `uses-permission`, preserves `MikaAccessibilityService`), 11/11 unit tests pass (#23, #32, #51). |
@@ -430,7 +430,7 @@ Before closing the task, record in §17:
 | AC-9 | passed | Combined Android main Kotlin = 16,221 LOC (<= 24,000, -93.7%); max file 809 LOC (<= 2,000) (#39, #48). |
 | AC-10 | passed | Signed `Fabushi-Android-v3.0.0-{githubRelease,release,debug}.apk` (3.0.0 / 30000, `STORED` 16KB `.so`, `legacy_mika_entries=[]`, valid `fabushi-android-update.json`) + `AndroidVersionTest` 5/5 pass (#32, #51). |
 | AC-11 | passed | Full local Rust + 16KB NDK + 29/29 Gradle/JNI + sequential R8 APK + packaging verification passed; post-test cleanup confirmed (`jps -l` clean, `free -h` 7.1Gi avail, 0 `.so` in tree) (#49, #51). |
-| AC-12 | pending | Pending GitHub push, `v3.0.0` tag, CI runs, and Release assets verification. |
+| AC-12 | passed | Clean commit `4a4be83` (0 committed `.so`/keystores), tag `v3.0.0`, CI runs `48137718712` / `48137718766` / `48137763735` all `success`, and GitHub Release `v3.0.0` (`https://github.com/fabushiandroid/fabushi-android/releases/tag/v3.0.0`) verified with `Fabushi-Android-v3.0.0-githubRelease.apk` (47,603,040 B), `Fabushi-Android-v3.0.0-release.apk` (47,586,656 B), `Fabushi-Android-v3.0.0-debug.apk` (112,007,567 B), `fabushi-android-update.json` (293 B), and `SHA256SUMS` (401 B). |
 
 Allowed final statuses: `passed`, `blocked`, `not-applicable`.
 
