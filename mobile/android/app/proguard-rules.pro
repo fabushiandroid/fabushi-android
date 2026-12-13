@@ -44,6 +44,14 @@
     *;
 }
 
+-keep class com.ombhrum.fabushi.ui.plugins.FabushiPluginJsBridge {
+    *;
+}
+
+-keep class com.ombhrum.fabushi.ui.swipe.SwipeLoopbackBridge {
+    *;
+}
+
 # ----------------------------------------------------------------------------
 # 2b. Google Play Billing 9.1.0 & CommonMark GFM Extensions
 # ----------------------------------------------------------------------------

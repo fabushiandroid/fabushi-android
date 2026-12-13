@@ -84,4 +84,43 @@ class AndroidVersionTest {
         )
         assertNull(untrusted)
     }
+
+    @Test
+    fun v310MonotonicallySupersedesV300AndPassesOtaValidator() {
+        assertTrue(AndroidVersion.isNewer("3.1.0", 30100L, "3.0.0", 30000L))
+        assertFalse(AndroidVersion.isNewer("3.0.0", 30000L, "3.1.0", 30100L))
+
+        val sha = "b".repeat(64)
+        val apkName = "Fabushi-Android-v3.1.0-githubRelease.apk"
+        val manifest = JSONObject()
+            .put("schemaVersion", 1)
+            .put("repository", "fabu-android/fabushi-android")
+            .put("tag", "v3.1.0")
+            .put("version", "3.1.0")
+            .put("versionCode", 30100)
+            .put("apk", apkName)
+            .put("sha256", sha)
+            .put("size", 28_000_000)
+        val assets = JSONArray().put(
+            JSONObject()
+                .put("name", apkName)
+                .put("size", 28_000_000)
+                .put(
+                    "browser_download_url",
+                    "https://github.com/fabu-android/fabushi-android/releases/download/v3.1.0/$apkName",
+                ),
+        )
+        val candidate = AndroidUpdateValidator.parseReleaseManifest(
+            manifest = manifest,
+            expectedTag = "v3.1.0",
+            currentVersion = "3.0.0",
+            currentVersionCode = 30000L,
+            assets = assets,
+            notes = "v3.1.0 Desktop v2.60.2 Plugin System & Full Parity",
+            maxApkBytes = 768L * 1024L * 1024L,
+        )
+        assertNotNull(candidate)
+        assertEquals("3.1.0", candidate!!.version)
+        assertEquals(30100L, candidate.versionCode)
+    }
 }

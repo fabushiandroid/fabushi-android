@@ -4,7 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Settings
@@ -17,30 +18,35 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ombhrum.fabushi.AndroidUpdateViewModel
-import com.ombhrum.fabushi.model.MainTab
-import com.ombhrum.fabushi.model.PendingPhoneCommand
+import com.ombhrum.fabushi.core.KernelClient
+import com.ombhrum.fabushi.model.*
 import com.ombhrum.fabushi.ui.auth.AuthScreen
 import com.ombhrum.fabushi.ui.auth.PasscodeScreen
 import com.ombhrum.fabushi.ui.chats.ChatDetailScreen
 import com.ombhrum.fabushi.ui.chats.ChatsListScreen
+import com.ombhrum.fabushi.ui.plugins.PluginRuntimeOverlay
+import com.ombhrum.fabushi.ui.plugins.PluginsHubScreen
 import com.ombhrum.fabushi.ui.settings.SettingsScreen
-import com.ombhrum.fabushi.ui.tasks.TasksScreen
+import com.ombhrum.fabushi.ui.swipe.SwipeFeedScreen
 import com.ombhrum.fabushi.ui.theme.FabushiTheme
 import com.ombhrum.fabushi.ui.theme.LocalFabushiColors
-import com.ombhrum.fabushi.viewmodel.AppViewModel
-import com.ombhrum.fabushi.viewmodel.ChatsViewModel
-import com.ombhrum.fabushi.viewmodel.SettingsViewModel
-import com.ombhrum.fabushi.viewmodel.TasksViewModel
+import com.ombhrum.fabushi.viewmodel.*
 import kotlinx.coroutines.delay
 
 /**
- * Root 3-tab Fabushi Android v3.0.0 Shell (`消息` / `任务` / `设置`).
- * Zero hamburger drawer, zero parallel agent tab, zero legacy ecosystem clutter.
+ * Root 4-tab Desktop-aligned Fabushi Android v3.1.0 Shell (`消息` / `刷一刷` / `插件` / `设置`).
+ * - Guest-first boot (Desktop v2.32.0): unauthenticated users directly explore offline Global Fabushi,
+ *   Swipe Feed, and local Plugins Hub; AuthScreen opens as a dismissible modal on demand.
+ * - Re-hydrates all ViewModels cleanly on account switch (`userId` keyed).
+ * - Hosts global [PluginRuntimeOverlay] for all 4 Desktop plugin/MiniApp runtime modes.
  */
 @Composable
 fun FabushiAppShell(
+    kernelClient: KernelClient,
     appViewModel: AppViewModel,
     chatsViewModel: ChatsViewModel,
+    swipeViewModel: SwipeViewModel,
+    pluginsViewModel: PluginsViewModel,
     tasksViewModel: TasksViewModel,
     settingsViewModel: SettingsViewModel,
     updateViewModel: AndroidUpdateViewModel,
@@ -51,10 +57,20 @@ fun FabushiAppShell(
     val pendingPhoneApprovals by appViewModel.phoneControl.pendingApprovals.collectAsState()
     val activePhoneExec by appViewModel.phoneControl.activeExecutionLabel.collectAsState()
 
-    LaunchedEffect(appState.isAuthenticated) {
+    // Account-switch safe hydration (also warms offline flagship & swipe feed in Guest mode)
+    LaunchedEffect(appState.isInitialized, appState.isAuthenticated, appState.activeUser?.userId) {
+        if (!appState.isInitialized) return@LaunchedEffect
+        pluginsViewModel.refresh()
+        swipeViewModel.refresh()
         if (appState.isAuthenticated) {
+            chatsViewModel.resetForAccountSwitch()
+            settingsViewModel.resetForAccountSwitch()
             chatsViewModel.hydrateAndRefresh()
             tasksViewModel.refresh()
+            settingsViewModel.refreshOverview()
+        } else {
+            chatsViewModel.resetForAccountSwitch()
+            settingsViewModel.resetForAccountSwitch()
             settingsViewModel.refreshOverview()
         }
     }
@@ -78,19 +94,6 @@ fun FabushiAppShell(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
-                }
-                !appState.isAuthenticated -> {
-                    AuthScreen(
-                        state = appState,
-                        onSetEndpoint = appViewModel::setEndpoint,
-                        onLogin = appViewModel::login,
-                        onRegister = appViewModel::register,
-                        onSendEmailCode = appViewModel::sendEmailCode,
-                        onEmailRegister = appViewModel::registerWithEmail,
-                        onStartAlipay = appViewModel::startAlipayLogin,
-                        onCancelAlipay = appViewModel::cancelAlipayLogin,
-                        onClearError = appViewModel::clearAuthError,
-                    )
                 }
                 appState.passcodeLocked -> {
                     PasscodeScreen(
@@ -154,8 +157,11 @@ fun FabushiAppShell(
                                     ShellTabContent(
                                         activeTab = appState.activeTab,
                                         isTablet = true,
+                                        kernelClient = kernelClient,
                                         appViewModel = appViewModel,
                                         chatsViewModel = chatsViewModel,
+                                        swipeViewModel = swipeViewModel,
+                                        pluginsViewModel = pluginsViewModel,
                                         tasksViewModel = tasksViewModel,
                                         settingsViewModel = settingsViewModel,
                                         updateViewModel = updateViewModel,
@@ -192,8 +198,11 @@ fun FabushiAppShell(
                                     ShellTabContent(
                                         activeTab = appState.activeTab,
                                         isTablet = false,
+                                        kernelClient = kernelClient,
                                         appViewModel = appViewModel,
                                         chatsViewModel = chatsViewModel,
+                                        swipeViewModel = swipeViewModel,
+                                        pluginsViewModel = pluginsViewModel,
                                         tasksViewModel = tasksViewModel,
                                         settingsViewModel = settingsViewModel,
                                         updateViewModel = updateViewModel,
@@ -203,6 +212,39 @@ fun FabushiAppShell(
                         }
                     }
                 }
+            }
+
+            // Dismissible Guest-Mode Auth Modal Overlay
+            if (appState.showAuthModal && !appState.isAuthenticated) {
+                AuthScreen(
+                    state = appState,
+                    onSetEndpoint = appViewModel::setEndpoint,
+                    onLogin = appViewModel::login,
+                    onRegister = appViewModel::register,
+                    onSendEmailCode = appViewModel::sendEmailCode,
+                    onEmailRegister = appViewModel::registerWithEmail,
+                    onStartAlipay = appViewModel::startAlipayLogin,
+                    onCancelAlipay = appViewModel::cancelAlipayLogin,
+                    onClearError = appViewModel::clearAuthError,
+                    onDismiss = appViewModel::dismissAuthModal,
+                    modalReason = appState.authModalReason,
+                )
+            }
+
+            // Global Desktop-aligned Plugin / Bot MiniApp / 3D Scene Runtime Overlay
+            appState.activePluginSession?.let { activeSession ->
+                PluginRuntimeOverlay(
+                    session = activeSession,
+                    kernelClient = kernelClient,
+                    keepAwakeWhenLocked = settingsState.preferences.keepAwakeWhenLocked,
+                    onClose = appViewModel::closePluginSession,
+                    onSendChatData = { _, data ->
+                        if (chatsState.activeChatId != null) {
+                            chatsViewModel.sendQuickText(data)
+                        }
+                    },
+                    onShowToast = appViewModel::showToast,
+                )
             }
 
             // Global floating toast pill
@@ -232,14 +274,69 @@ fun FabushiAppShell(
 private fun ShellTabContent(
     activeTab: MainTab,
     isTablet: Boolean,
+    kernelClient: KernelClient,
     appViewModel: AppViewModel,
     chatsViewModel: ChatsViewModel,
+    swipeViewModel: SwipeViewModel,
+    pluginsViewModel: PluginsViewModel,
     tasksViewModel: TasksViewModel,
     settingsViewModel: SettingsViewModel,
     updateViewModel: AndroidUpdateViewModel,
 ) {
     val chatsState by chatsViewModel.uiState.collectAsState()
     val appState by appViewModel.uiState.collectAsState()
+    val pluginsState by pluginsViewModel.uiState.collectAsState()
+    val settingsState by settingsViewModel.uiState.collectAsState()
+
+    val openBotApp: (ChatSummary, BotSummary?) -> Unit = { chat, bot ->
+        appViewModel.launchBotApp(
+            botUsername = bot?.username?.takeIf { it.isNotBlank() } ?: chat.username,
+            shortName = bot?.mainAppShortName ?: chat.botShortName,
+            chatId = chat.chatId,
+            fallbackUrl = bot?.menuButtonUrl ?: bot?.miniAppUrl ?: chat.menuButtonUrl,
+            linkedFappAppId = bot?.linkedFappAppId ?: chat.linkedFappAppId,
+            title = chat.title,
+        )
+    }
+
+    val openFlagshipOffline: () -> Unit = {
+        appViewModel.launchInstalledPlugin(
+            appId = "com.fabushi.global-dharma",
+            titleOverride = "全球法布施",
+        )
+    }
+
+    val openWebAppUrl: (String, String) -> Unit = { title, url ->
+        if (url.startsWith("fabushi://", ignoreCase = true) || url.startsWith("fabushi-app://", ignoreCase = true)) {
+            appViewModel.handleDeepLink(url)
+        } else {
+            appViewModel.launchBotApp(
+                botUsername = chatsState.activeBot?.username ?: chatsState.activeChat?.username,
+                chatId = chatsState.activeChatId,
+                fallbackUrl = url,
+                title = title,
+            )
+        }
+    }
+
+    val openScheduledTasks: () -> Unit = {
+        settingsViewModel.selectSection(SettingsSection.SCHEDULED_TASKS)
+        appViewModel.selectTab(MainTab.SETTINGS)
+    }
+
+    val openBotChatByTarget: (String) -> Unit = { target ->
+        if (!appState.isAuthenticated) {
+            appViewModel.openAuthModal("登录后可与机器人 @$target 对话")
+        } else {
+            val numericId = target.toLongOrNull()
+            if (numericId != null) {
+                chatsViewModel.openChat(numericId)
+            } else if (target.isNotBlank()) {
+                chatsViewModel.createDirectChat(target)
+            }
+            appViewModel.selectTab(MainTab.CHATS)
+        }
+    }
 
     when (activeTab) {
         MainTab.CHATS -> {
@@ -249,6 +346,10 @@ private fun ShellTabContent(
                         ChatsListScreen(
                             viewModel = chatsViewModel,
                             wsStatus = appState.wsStatus,
+                            isAuthenticated = appState.isAuthenticated,
+                            onRequestAuth = { appViewModel.openAuthModal() },
+                            onOpenBotApp = { chat -> openBotApp(chat, null) },
+                            onOpenFlagshipOffline = openFlagshipOffline,
                             onShowMessage = appViewModel::showToast,
                         )
                     }
@@ -259,6 +360,22 @@ private fun ShellTabContent(
                                 viewModel = chatsViewModel,
                                 showBackButton = false,
                                 onBack = chatsViewModel::closeChat,
+                                pluginSlashCommands = pluginsState.allSlashCommands,
+                                onOpenBotApp = openBotApp,
+                                onOpenOfflineFapp = { appId, title ->
+                                    appViewModel.launchInstalledPlugin(appId, titleOverride = title, chatId = chatsState.activeChatId)
+                                },
+                                onOpenBoundApp = { botUser, shortName, url, title ->
+                                    appViewModel.launchBotApp(
+                                        botUsername = botUser,
+                                        shortName = shortName,
+                                        chatId = chatsState.activeChatId,
+                                        fallbackUrl = url,
+                                        title = title,
+                                    )
+                                },
+                                onOpenWebAppUrl = openWebAppUrl,
+                                onOpenScheduledTasks = openScheduledTasks,
                                 onShowMessage = appViewModel::showToast,
                             )
                         } else {
@@ -271,44 +388,105 @@ private fun ShellTabContent(
                         }
                     }
                 }
-            } else if (chatsState.activeChatId != null) {
+            } else if (chatsState.activeChatId != null && appState.isAuthenticated) {
                 ChatDetailScreen(
                     viewModel = chatsViewModel,
                     showBackButton = true,
                     onBack = chatsViewModel::closeChat,
+                    pluginSlashCommands = pluginsState.allSlashCommands,
+                    onOpenBotApp = openBotApp,
+                    onOpenOfflineFapp = { appId, title ->
+                        appViewModel.launchInstalledPlugin(appId, titleOverride = title, chatId = chatsState.activeChatId)
+                    },
+                    onOpenBoundApp = { botUser, shortName, url, title ->
+                        appViewModel.launchBotApp(
+                            botUsername = botUser,
+                            shortName = shortName,
+                            chatId = chatsState.activeChatId,
+                            fallbackUrl = url,
+                            title = title,
+                        )
+                    },
+                    onOpenWebAppUrl = openWebAppUrl,
+                    onOpenScheduledTasks = openScheduledTasks,
                     onShowMessage = appViewModel::showToast,
                 )
             } else {
                 ChatsListScreen(
                     viewModel = chatsViewModel,
                     wsStatus = appState.wsStatus,
+                    isAuthenticated = appState.isAuthenticated,
+                    onRequestAuth = { appViewModel.openAuthModal() },
+                    onOpenBotApp = { chat -> openBotApp(chat, null) },
+                    onOpenFlagshipOffline = openFlagshipOffline,
                     onShowMessage = appViewModel::showToast,
                 )
             }
         }
-        MainTab.TASKS -> {
-            TasksScreen(
-                viewModel = tasksViewModel,
+
+        MainTab.SWIPE -> {
+            SwipeFeedScreen(
+                viewModel = swipeViewModel,
+                kernelClient = kernelClient,
+                keepAwakeWhenLocked = settingsState.preferences.keepAwakeWhenLocked,
+                onOpenFullscreen = { item ->
+                    when {
+                        !item.appId.isNullOrBlank() -> appViewModel.launchInstalledPlugin(
+                            appId = item.appId,
+                            titleOverride = item.title,
+                            autoTour = false,
+                        )
+                        !item.sceneId.isNullOrBlank() -> appViewModel.launchCodeScene(item.sceneId, item.title)
+                        !item.launchUrl.isNullOrBlank() -> appViewModel.openPluginSession(
+                            ActivePluginSession(
+                                title = item.title,
+                                url = item.launchUrl,
+                                mode = if (item.sourceKind == "hosted_web_game") {
+                                    PluginOverlayMode.HOSTED_WEB_GAME
+                                } else {
+                                    PluginOverlayMode.FAPP_LOOPBACK
+                                },
+                                bridgeMode = if (item.sourceKind == "hosted_web_game") "none" else "fabushi_host_v1",
+                                controlsHint = item.controlsHint,
+                            ),
+                        )
+                    }
+                },
+                onOpenCompanionBot = openBotChatByTarget,
                 onShowMessage = appViewModel::showToast,
             )
         }
+
+        MainTab.PLUGINS -> {
+            PluginsHubScreen(
+                viewModel = pluginsViewModel,
+                onOpenPlugin = { appId -> appViewModel.launchInstalledPlugin(appId) },
+                onOpenSwipeTab = { appViewModel.selectTab(MainTab.SWIPE) },
+                onOpenManagePlugins = {
+                    settingsViewModel.selectSection(SettingsSection.PLUGINS_MANAGER)
+                    appViewModel.selectTab(MainTab.SETTINGS)
+                },
+                onOpenBotChat = openBotChatByTarget,
+                onShowMessage = appViewModel::showToast,
+            )
+        }
+
         MainTab.SETTINGS -> {
             SettingsScreen(
                 appViewModel = appViewModel,
                 settingsViewModel = settingsViewModel,
+                pluginsViewModel = pluginsViewModel,
+                tasksViewModel = tasksViewModel,
                 updateViewModel = updateViewModel,
-                onOpenBotChat = { target ->
-                    val numericId = target.toLongOrNull()
-                    if (numericId != null) {
-                        chatsViewModel.openChat(numericId)
-                    } else if (target.isNotBlank()) {
-                        chatsViewModel.createDirectChat(target)
-                    }
-                    appViewModel.selectTab(MainTab.CHATS)
-                },
+                onOpenPlugin = { appId -> appViewModel.launchInstalledPlugin(appId) },
+                onOpenBotChat = openBotChatByTarget,
                 onCreateBotClick = {
-                    appViewModel.selectTab(MainTab.CHATS)
-                    chatsViewModel.requestCreateBotSheet()
+                    if (!appState.isAuthenticated) {
+                        appViewModel.openAuthModal("登录后即可创建专属 AI 机器人")
+                    } else {
+                        appViewModel.selectTab(MainTab.CHATS)
+                        chatsViewModel.requestCreateBotSheet()
+                    }
                 },
             )
         }
@@ -376,7 +554,8 @@ fun PendingPhoneControlApprovalBanner(
 private fun TabIcon(tab: MainTab, unreadTotal: Int) {
     val icon = when (tab) {
         MainTab.CHATS -> Icons.Rounded.MailOutline
-        MainTab.TASKS -> Icons.Rounded.DateRange
+        MainTab.SWIPE -> Icons.Rounded.Explore
+        MainTab.PLUGINS -> Icons.Rounded.Extension
         MainTab.SETTINGS -> Icons.Rounded.Settings
     }
     if (tab == MainTab.CHATS && unreadTotal > 0) {
@@ -392,6 +571,7 @@ private fun TabIcon(tab: MainTab, unreadTotal: Int) {
 
 private fun tabLabel(tab: MainTab): String = when (tab) {
     MainTab.CHATS -> "消息"
-    MainTab.TASKS -> "任务"
+    MainTab.SWIPE -> "刷一刷"
+    MainTab.PLUGINS -> "插件"
     MainTab.SETTINGS -> "设置"
 }

@@ -4,17 +4,21 @@
 
 use gpui_telegram_client::cache::sqlite_cache::{PersistedSideChatMessage, PersistedSideChatThread};
 use gpui_telegram_client::net::hermes_client::HermesTurnRequest;
-use gpui_telegram_client::net::http_client::AddContactHttpRequest;
-use gpui_telegram_client::net::m2_dtos::DeleteMessagesScopedRequest;
+use gpui_telegram_client::net::http_client::{AddContactHttpRequest, ChatSummary, HistoricalMessage};
+use gpui_telegram_client::net::m2_dtos::{DeleteMessagesScopedRequest, ForwardMessagesRequest};
 use gpui_telegram_proto::contracts::{
     ChatFolderDto, CreateChatRequest, CreatePollHttpRequest, DraftDto, EditMessageHttpRequest,
-    ReactionHttpRequest, SendMessageHttpRequest as ProtoSendMessageHttpRequest,
+    ReactionHttpRequest, ReadChatHttpRequest,
+    SendMessageHttpRequest as ProtoSendMessageHttpRequest,
 };
 use gpui_telegram_proto::message::{MessageContent, MessageEntity};
+use reqwest::Method;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::plugins::resolve_installed_fapp_for_bot;
 use crate::state::{AndroidHost, HostError, HostResult, opt_bool, opt_i64, opt_str, opt_u64};
 
 fn parse_u64_vec(params: &Value, key: &str) -> Vec<u64> {
@@ -94,12 +98,204 @@ pub fn handle_chats_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostRe
 
     match sub {
         "list" => {
-            let chats = host
-                .runtime
-                .block_on(client.http_client.get_chats(&token))
-                .map_err(HostError::from_http)?;
-            client.local_store.replace_cached_dialog_summaries(&chats);
-            Ok(json!({ "chats": chats }))
+            // Fetch rich chat DTOs (preserving peer_user_id, peer_username, menu_button_*,
+            // has_mini_app, bot_short_name, is_pinned/muted/archived) alongside bot registries
+            // and installed miniapps so every bot (especially 全球法布施 @fabushi_bot) gets its
+            // exact Desktop-aligned "打开应用" entry point!
+            let (rich_res, bots_res, my_bots_res, miniapps_res) = host.runtime.block_on(async {
+                tokio::join!(
+                    client.hermes.list_chats_rich(&token),
+                    client.http_client.list_fabushi_bots(&token),
+                    client.http_client.list_my_bots(&token),
+                    client.http_client.list_installed_mini_apps(&token),
+                )
+            });
+
+            let rich_chats = match rich_res {
+                Ok(list) => list,
+                Err(_) => {
+                    let basic = host
+                        .runtime
+                        .block_on(client.http_client.get_chats(&token))
+                        .map_err(HostError::from_http)?;
+                    client.local_store.replace_cached_dialog_summaries(&basic);
+                    return Ok(json!({ "chats": basic }));
+                }
+            };
+
+            let fabushi_bots = bots_res.unwrap_or_default();
+            let my_bots = my_bots_res.unwrap_or_default();
+            let installed_miniapps = miniapps_res.unwrap_or_default();
+
+            let mut bot_by_username: HashMap<String, &gpui_telegram_proto::miniapp_contracts::BotRegistryEntry> =
+                HashMap::new();
+            let mut bot_by_id: HashMap<u64, &gpui_telegram_proto::miniapp_contracts::BotRegistryEntry> =
+                HashMap::new();
+            for b in &my_bots {
+                let u = b.username.trim().trim_start_matches('@').to_ascii_lowercase();
+                if !u.is_empty() {
+                    bot_by_username.insert(u, b);
+                }
+                if b.bot_user_id > 0 {
+                    bot_by_id.insert(b.bot_user_id as u64, b);
+                }
+            }
+            let mut fab_by_chat: HashMap<i64, &gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto> =
+                HashMap::new();
+            for fb in &fabushi_bots {
+                if let Some(cid) = fb.companion_chat_id {
+                    fab_by_chat.insert(cid, fb);
+                }
+            }
+
+            // Persist basic dialog summary cache for instant cold-start hydration
+            let cache_summaries: Vec<ChatSummary> = rich_chats
+                .iter()
+                .map(|rc| ChatSummary {
+                    chat_id: rc.chat_id.max(0) as u64,
+                    title: rc.title.clone(),
+                    chat_type: rc.chat_type as u8,
+                    unread_count: rc.unread_count,
+                    last_message: rc.last_message.clone(),
+                    is_group: Some(rc.is_group),
+                    is_bot: Some(rc.is_bot || rc.chat_type == 4),
+                    avatar_color: None,
+                    updated_at: None,
+                })
+                .collect();
+            client.local_store.replace_cached_dialog_summaries(&cache_summaries);
+
+            let enriched: Vec<Value> = rich_chats
+                .into_iter()
+                .map(|rc| {
+                    let mut val = serde_json::to_value(&rc).unwrap_or_else(|_| json!({}));
+                    let fab_match = fab_by_chat.get(&rc.chat_id).copied();
+                    let raw_username = rc
+                        .peer_username
+                        .as_deref()
+                        .or(rc.username.as_deref())
+                        .or_else(|| fab_match.map(|f| f.username.as_str()))
+                        .map(|s| s.trim().trim_start_matches('@').to_string())
+                        .filter(|s| !s.is_empty());
+                    let peer_uid = rc
+                        .peer_user_id
+                        .or_else(|| fab_match.map(|f| f.bot_user_id.max(0) as u64));
+                    let reg_match = raw_username
+                        .as_deref()
+                        .and_then(|u| bot_by_username.get(&u.to_ascii_lowercase()).copied())
+                        .or_else(|| peer_uid.and_then(|id| bot_by_id.get(&id).copied()));
+
+                    let is_bot = rc.is_bot
+                        || rc.chat_type == 4
+                        || fab_match.is_some()
+                        || reg_match.is_some()
+                        || raw_username
+                            .as_deref()
+                            .is_some_and(|u| u.to_ascii_lowercase().ends_with("bot"));
+
+                    let title_lower = rc.title.to_ascii_lowercase();
+                    let is_global_dharma_title = rc.title.contains("全球法布施")
+                        || title_lower.contains("global dharma")
+                        || raw_username
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case("fabushi_bot"));
+
+                    let effective_username = raw_username.clone().or_else(|| {
+                        if is_global_dharma_title {
+                            Some("fabushi_bot".to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let matched_miniapp = effective_username.as_deref().and_then(|u| {
+                        installed_miniapps
+                            .iter()
+                            .find(|a| a.bot_username.trim().trim_start_matches('@').eq_ignore_ascii_case(u))
+                    });
+
+                    let menu_button_type = reg_match
+                        .map(|b| b.menu_button_type.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            if rc.menu_button_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                                || rc.has_mini_app
+                                || is_global_dharma_title
+                            {
+                                Some("web_app".to_string())
+                            } else {
+                                None
+                            }
+                        });
+                    let menu_button_text = rc
+                        .menu_button_text
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| reg_match.map(|b| b.menu_button_text.clone()).filter(|s| !s.trim().is_empty()))
+                        .or_else(|| matched_miniapp.map(|a| a.title.clone()).filter(|s| !s.trim().is_empty()));
+                    let menu_button_url = rc
+                        .menu_button_url
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| reg_match.map(|b| b.menu_button_url.clone()).filter(|s| !s.trim().is_empty()))
+                        .or_else(|| matched_miniapp.map(|a| a.web_url.clone()).filter(|s| !s.trim().is_empty()));
+                    let short_name = rc
+                        .bot_short_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| reg_match.map(|b| b.main_app_short_name.clone()).filter(|s| !s.trim().is_empty()))
+                        .or_else(|| matched_miniapp.map(|a| a.short_name.clone()).filter(|s| !s.trim().is_empty()))
+                        .or_else(|| if is_global_dharma_title { Some("fabushi".to_string()) } else { None });
+
+                    let linked_fapp = resolve_installed_fapp_for_bot(
+                        host,
+                        effective_username.as_deref(),
+                        short_name.as_deref(),
+                    );
+                    let linked_fapp_app_id = linked_fapp.as_ref().map(|r| r.app_id.clone());
+
+                    let has_mini_app = rc.has_mini_app
+                        || reg_match.is_some_and(|b| b.has_main_app)
+                        || menu_button_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("web_app"))
+                        || menu_button_url.is_some()
+                        || matched_miniapp.is_some()
+                        || linked_fapp_app_id.is_some();
+
+                    let main_app_uri = if let (Some(u), Some(s)) = (&effective_username, &short_name) {
+                        Some(format!("gpui-miniapp://{u}/{s}"))
+                    } else if let Some(ref fapp_id) = linked_fapp_app_id {
+                        Some(format!("fabushi-app://{fapp_id}/ui/web/index.html"))
+                    } else {
+                        menu_button_url.clone()
+                    };
+
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("is_bot".to_string(), json!(is_bot));
+                        if let Some(uid) = peer_uid {
+                            obj.insert("peer_user_id".to_string(), json!(uid));
+                        }
+                        if let Some(ref u) = effective_username {
+                            obj.insert("username".to_string(), json!(u));
+                            obj.insert("peer_username".to_string(), json!(u));
+                        }
+                        if let Some(ref fb) = fab_match {
+                            obj.insert("peer_agent_id".to_string(), json!(fb.agent_id));
+                            obj.insert("peer_avatar_shape".to_string(), json!(fb.avatar_shape));
+                            obj.insert("peer_avatar_color".to_string(), json!(fb.avatar_color));
+                        }
+                        obj.insert("has_mini_app".to_string(), json!(has_mini_app));
+                        obj.insert("menu_button_type".to_string(), json!(menu_button_type));
+                        obj.insert("menu_button_text".to_string(), json!(menu_button_text));
+                        obj.insert("menu_button_url".to_string(), json!(menu_button_url));
+                        obj.insert("bot_short_name".to_string(), json!(short_name));
+                        obj.insert("main_app_uri".to_string(), json!(main_app_uri));
+                        obj.insert("linked_fapp_app_id".to_string(), json!(linked_fapp_app_id));
+                    }
+                    val
+                })
+                .collect();
+
+            Ok(json!({ "chats": enriched }))
         }
         "get" => {
             let chat_id = opt_i64(params, &["chat_id", "chatId"])
@@ -439,6 +635,18 @@ pub fn handle_chats_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostRe
             }
             Ok(json!({ "user_id": user_id, "blocked": blocked }))
         }
+        "markRead" => {
+            let chat_id = opt_i64(params, &["chat_id", "chatId"])
+                .ok_or_else(|| HostError::invalid_params("chats.markRead requires 'chat_id'"))?;
+            let max_id = opt_i64(params, &["max_id", "maxId"]).unwrap_or(0);
+            let topic_id = opt_i64(params, &["topic_id", "topicId"]);
+            let req = ReadChatHttpRequest { max_id, topic_id };
+            let resp = host
+                .runtime
+                .block_on(client.http_client.mark_chat_read(&token, chat_id, &req))
+                .map_err(HostError::from_http)?;
+            serde_json::to_value(resp).map_err(|e| HostError::internal(e.to_string()))
+        }
         other => Err(HostError::invalid_params(format!(
             "Unsupported chats method: chats.{other}"
         ))),
@@ -479,7 +687,43 @@ pub fn handle_messages_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
             }
 
             let token = host.require_token()?;
-            let mut msgs = if let Some(tid) = topic_id {
+            let mut msgs: Vec<HistoricalMessage> = if let Some(bid) = before_id {
+                // True server-side pagination with `?limit=...&before_id=...`
+                let mut path = format!("/api/v1/chats/{chat_id}/messages?limit={limit}&before_id={bid}");
+                if let Some(tid) = topic_id.filter(|&t| t > 0) {
+                    path.push_str(&format!("&topic_id={tid}"));
+                }
+                let fc = gpui_telegram_client::net::fabushi_client::FabushiClient::new(
+                    client.http_client.clone(),
+                )
+                .with_token(token.clone());
+                match host
+                    .runtime
+                    .block_on(fc.send_json::<Value, Value>(Method::GET, &path, None))
+                {
+                    Ok(v) => {
+                        let arr = v
+                            .as_array()
+                            .or_else(|| v.get("messages").and_then(Value::as_array))
+                            .cloned()
+                            .unwrap_or_default();
+                        arr.into_iter()
+                            .filter_map(|item| serde_json::from_value::<HistoricalMessage>(item).ok())
+                            .collect()
+                    }
+                    Err(_) => {
+                        let fallback = host
+                            .runtime
+                            .block_on(client.http_client.get_chat_messages(
+                                &token,
+                                chat_id.max(0) as u64,
+                                Some(limit),
+                            ))
+                            .map_err(HostError::from_http)?;
+                        fallback.into_iter().filter(|m| m.message_id < bid).collect()
+                    }
+                }
+            } else if let Some(tid) = topic_id {
                 host.runtime
                     .block_on(client.http_client.get_chat_messages_in_topic(
                         &token,
@@ -512,6 +756,33 @@ pub fn handle_messages_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
                 "has_more": has_more,
                 "from_cache": false,
             }))
+        }
+
+        "forward" => {
+            let token = host.require_token()?;
+            let from_chat_id = opt_i64(params, &["from_chat_id", "fromChatId"])
+                .ok_or_else(|| HostError::invalid_params("messages.forward requires 'from_chat_id'"))?;
+            let to_chat_id = opt_i64(params, &["to_chat_id", "toChatId"])
+                .ok_or_else(|| HostError::invalid_params("messages.forward requires 'to_chat_id'"))?;
+            let message_ids = parse_i64_vec(params, "message_ids");
+            if message_ids.is_empty() {
+                return Err(HostError::invalid_params("messages.forward requires non-empty 'message_ids'"));
+            }
+            let req = ForwardMessagesRequest {
+                from_chat_id,
+                to_chat_id,
+                message_ids,
+                drop_author: opt_bool(params, &["drop_author"]).unwrap_or(false),
+                drop_captions: opt_bool(params, &["drop_captions"]).unwrap_or(false),
+                silent: opt_bool(params, &["silent"]).unwrap_or(false),
+                topic_id: opt_i64(params, &["topic_id", "topicId"]),
+                scheduled_at_ms: opt_i64(params, &["scheduled_at_ms"]),
+            };
+            let forwarded = host
+                .runtime
+                .block_on(client.http_client.forward_messages(&token, &req))
+                .map_err(HostError::from_http)?;
+            Ok(json!({ "messages": forwarded }))
         }
 
         "send" => {
@@ -875,6 +1146,45 @@ pub fn handle_messages_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
             Ok(json!({ "threads": threads }))
         }
 
+        "listSideChatMessages" => {
+            let chat_id = opt_u64(params, &["chat_id", "chatId"])
+                .ok_or_else(|| HostError::invalid_params("messages.listSideChatMessages requires 'chat_id'"))?;
+            let thread_id = opt_str(params, &["thread_id", "threadId"])
+                .ok_or_else(|| HostError::invalid_params("messages.listSideChatMessages requires 'thread_id'"))?;
+            let persisted = client.local_store.get_side_chat_messages(chat_id, thread_id);
+            let messages: Vec<Value> = persisted
+                .into_iter()
+                .map(|m| {
+                    serde_json::from_str::<Value>(&m.payload_json).unwrap_or_else(|_| {
+                        json!({
+                            "message_id": m.msg_id,
+                            "chat_id": m.chat_id,
+                            "text": "",
+                            "date_ms": m.created_at_ms,
+                            "is_outgoing": false,
+                        })
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "messages": messages,
+            }))
+        }
+
+        "deleteSideChat" => {
+            let chat_id = opt_u64(params, &["chat_id", "chatId"])
+                .ok_or_else(|| HostError::invalid_params("messages.deleteSideChat requires 'chat_id'"))?;
+            let thread_id = opt_str(params, &["thread_id", "threadId"])
+                .ok_or_else(|| HostError::invalid_params("messages.deleteSideChat requires 'thread_id'"))?;
+            let mut threads = client.local_store.get_side_chat_threads(chat_id);
+            threads.retain(|t| t.thread_id != thread_id);
+            client.local_store.replace_side_chat_threads(chat_id, threads);
+            client.local_store.replace_side_chat_messages(chat_id, thread_id, Vec::new());
+            Ok(json!({ "deleted": true, "thread_id": thread_id }))
+        }
+
         "createSideChat" => {
             let chat_id = opt_u64(params, &["chat_id", "chatId"])
                 .ok_or_else(|| HostError::invalid_params("messages.createSideChat requires 'chat_id'"))?;
@@ -939,7 +1249,7 @@ pub fn handle_messages_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
             existing.push(user_msg.clone());
             client
                 .local_store
-                .replace_side_chat_messages(chat_id, &thread_id, existing);
+                .replace_side_chat_messages(chat_id, &thread_id, existing.clone());
 
             let reply = if let Ok(token) = host.require_token() {
                 let turn_req: Result<HermesTurnRequest, _> = serde_json::from_value(json!({
@@ -959,9 +1269,49 @@ pub fn handle_messages_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
                 None
             };
 
+            let mut reply_msg_json: Option<Value> = None;
+            if let Some(ref rep_val) = reply {
+                let reply_text = rep_val
+                    .get("reply")
+                    .or_else(|| rep_val.get("response"))
+                    .or_else(|| rep_val.get("output"))
+                    .or_else(|| rep_val.get("text"))
+                    .or_else(|| rep_val.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(rt) = reply_text {
+                    let reply_now = chrono::Utc::now().timestamp_millis();
+                    let reply_id = host.next_positive_nonce(None) as u64;
+                    let payload = json!({
+                        "message_id": reply_id,
+                        "chat_id": chat_id,
+                        "sender_id": 0,
+                        "text": rt,
+                        "date_ms": reply_now,
+                        "is_outgoing": false,
+                    });
+                    let persisted_reply = PersistedSideChatMessage {
+                        chat_id,
+                        thread_id: thread_id.clone(),
+                        msg_id: reply_id,
+                        sort_seq: existing.len() as i64,
+                        created_at_ms: reply_now,
+                        updated_at_ms: reply_now,
+                        payload_json: payload.to_string(),
+                    };
+                    existing.push(persisted_reply);
+                    client
+                        .local_store
+                        .replace_side_chat_messages(chat_id, &thread_id, existing);
+                    reply_msg_json = Some(payload);
+                }
+            }
+
             Ok(json!({
                 "user_message": user_msg,
                 "reply": reply,
+                "reply_message": reply_msg_json,
             }))
         }
 

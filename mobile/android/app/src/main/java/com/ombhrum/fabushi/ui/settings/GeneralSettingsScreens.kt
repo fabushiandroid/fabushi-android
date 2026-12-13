@@ -305,6 +305,7 @@ internal fun NotificationsStorageSubPage(
     state: SettingsUiState,
     onBack: () -> Unit,
     onNotificationsChange: (Boolean) -> Unit,
+    onKeepAwakeChange: (Boolean) -> Unit,
     onClearCache: () -> Unit,
     onSetEndpoint: (String) -> Unit,
     onUpdateProxy: (ProxyConfig?) -> Unit,
@@ -316,7 +317,7 @@ internal fun NotificationsStorageSubPage(
     var proxyPort by remember(curProxy) { mutableStateOf(curProxy?.port?.takeIf { it > 0 }?.toString().orEmpty()) }
 
     SettingsSubPageScaffold(title = "通知与存储", onBack = onBack) {
-        SettingsGroupCard(title = "消息通知") {
+        SettingsGroupCard(title = "消息通知与运行") {
             SettingsToggleRow(
                 icon = Icons.Rounded.Notifications,
                 iconTint = Color(0xFFFF9500),
@@ -325,13 +326,22 @@ internal fun NotificationsStorageSubPage(
                 checked = state.preferences.notificationsEnabled,
                 onCheckedChange = onNotificationsChange,
             )
+            SettingsDivider()
+            SettingsToggleRow(
+                icon = Icons.Rounded.Lock,
+                iconTint = Color(0xFF0A84FF),
+                title = "锁屏保持应用运行",
+                subtitle = "运行 3D 插件、刷一刷或实时会话时保持唤醒（对齐桌面端）",
+                checked = state.preferences.keepAwakeWhenLocked,
+                onCheckedChange = onKeepAwakeChange,
+            )
         }
         SettingsGroupCard(title = "本地存储与缓存") {
             val stats = state.storageStats
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("总占用：${formatBytes(stats?.totalBytes ?: 0L)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "数据库 ${formatBytes(stats?.dbBytes ?: 0L)} · 媒体缓存 ${formatBytes(stats?.mediaCacheBytes ?: 0L)} · 已缓存 ${stats?.cachedChats ?: 0} 个会话",
+                    text = "数据库 ${formatBytes(stats?.dbBytes ?: 0L)} · 插件包 ${formatBytes(stats?.appsBytes ?: 0L)} · 媒体缓存 ${formatBytes(stats?.mediaCacheBytes ?: 0L)} · 已缓存 ${stats?.cachedChats ?: 0} 个会话",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

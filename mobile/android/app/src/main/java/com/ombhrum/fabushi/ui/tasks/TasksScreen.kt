@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.Delete
@@ -39,6 +40,7 @@ private data class PendingCheckpointBannerItem(
 @Composable
 fun TasksScreen(
     viewModel: TasksViewModel,
+    onBack: (() -> Unit)? = null,
     onShowMessage: (String) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -86,6 +88,13 @@ fun TasksScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                        }
+                    }
+                },
                 title = {
                     Column {
                         Text("定时任务", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)

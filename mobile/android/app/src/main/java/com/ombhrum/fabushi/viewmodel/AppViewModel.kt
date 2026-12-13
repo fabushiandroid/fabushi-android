@@ -3,9 +3,7 @@ package com.ombhrum.fabushi.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ombhrum.fabushi.core.*
-import com.ombhrum.fabushi.model.AuthUiState
-import com.ombhrum.fabushi.model.MainTab
-import com.ombhrum.fabushi.model.WsConnectionStatus
+import com.ombhrum.fabushi.model.*
 import com.ombhrum.fabushi.phonecontrol.PhoneControlBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -113,7 +111,9 @@ class AppViewModel(
     }
 
     fun onAppBackground() {
-        // Keep Rust WS alive briefly for in-flight sends; stop polling if not authenticated.
+        scope.launch {
+            client.checkpointWal()
+        }
         if (!_uiState.value.isAuthenticated) {
             client.stopEventPump()
         }
@@ -121,6 +121,219 @@ class AppViewModel(
 
     fun selectTab(tab: MainTab) {
         _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun openAuthModal(reason: String? = null) {
+        _uiState.update {
+            it.copy(
+                showAuthModal = true,
+                authModalReason = reason,
+                authError = null,
+            )
+        }
+    }
+
+    fun dismissAuthModal() {
+        _uiState.update {
+            it.copy(
+                showAuthModal = false,
+                authModalReason = null,
+                authError = null,
+            )
+        }
+    }
+
+    fun openPluginSession(session: ActivePluginSession) {
+        _uiState.update { it.copy(activePluginSession = session) }
+    }
+
+    fun closePluginSession() {
+        _uiState.update { it.copy(activePluginSession = null) }
+    }
+
+    /**
+     * Unified Desktop-aligned Bot MiniApp / `.fapp` launcher (used by Global Fabushi `@fabushi_bot`
+     * and every app-bound bot across Chat List, Top Bar, Composer Menu Button, Info Sheet, and Inline web_app).
+     */
+    fun launchBotApp(
+        botUsername: String?,
+        shortName: String? = null,
+        chatId: Long? = null,
+        fallbackUrl: String? = null,
+        linkedFappAppId: String? = null,
+        title: String? = null,
+        startParam: String? = null,
+    ) {
+        scope.launch {
+            val cleanBot = botUsername?.trim()?.removePrefix("@").orEmpty()
+            // 1. Try canonical miniapps.launch (automatically handles online signed launch + offline `.fapp` fallback)
+            if (cleanBot.isNotBlank()) {
+                val res = client.miniAppsLaunch(
+                    botUsername = cleanBot,
+                    shortName = shortName,
+                    chatId = chatId,
+                    startParam = startParam,
+                )
+                if (res.isSuccess) {
+                    val launch = res.getOrThrow()
+                    val isLoopback = launch.offlineFallback ||
+                        launch.webAppUrl?.startsWith("http://127.0.0.1:") == true
+                    openPluginSession(
+                        ActivePluginSession(
+                            title = title?.takeIf { it.isNotBlank() } ?: launch.appTitle.ifBlank { cleanBot },
+                            url = launch.webAppUrl ?: fallbackUrl,
+                            mode = if (isLoopback) PluginOverlayMode.FAPP_LOOPBACK else PluginOverlayMode.MINIAPP_ONLINE,
+                            appId = launch.appId ?: linkedFappAppId,
+                            botUsername = launch.botUsername.ifBlank { cleanBot },
+                            shortName = launch.shortName.ifBlank { shortName.orEmpty() },
+                            chatId = launch.chatId ?: chatId,
+                            bridgeMode = if (isLoopback) "fabushi_host_v1" else "telegram_webapp",
+                            initData = launch.initData,
+                            uiSchemaJson = launch.uiSchemaJson,
+                            webMcpBridgeJs = launch.webMcpBridgeJs,
+                            offlineFallback = launch.offlineFallback,
+                            fallbackReason = launch.fallbackReason,
+                        ),
+                    )
+                    return@launch
+                }
+            }
+
+            // 2. Fall back to locally installed `.fapp` bundle (e.g. Global Fabushi offline v1.6.5)
+            val resolvedFapp = linkedFappAppId
+                ?: if (cleanBot.equals("fabushi_bot", ignoreCase = true) ||
+                    cleanBot.equals("global_dharma_bot", ignoreCase = true)
+                ) {
+                    "com.fabushi.global-dharma"
+                } else {
+                    null
+                }
+            if (!resolvedFapp.isNullOrBlank()) {
+                launchInstalledPlugin(
+                    appId = resolvedFapp,
+                    titleOverride = title,
+                    chatId = chatId,
+                )
+                return@launch
+            }
+
+            // 3. Direct web_app_url / menu_button_url fallback
+            if (!fallbackUrl.isNullOrBlank()) {
+                val webMcp = client.miniAppsGetWebMcpBridgeJs().getOrNull()
+                openPluginSession(
+                    ActivePluginSession(
+                        title = title?.takeIf { it.isNotBlank() } ?: cleanBot.ifBlank { "应用" },
+                        url = fallbackUrl,
+                        mode = PluginOverlayMode.MINIAPP_ONLINE,
+                        botUsername = cleanBot.takeIf { it.isNotBlank() },
+                        shortName = shortName,
+                        chatId = chatId,
+                        bridgeMode = "telegram_webapp",
+                        webMcpBridgeJs = webMcp,
+                    ),
+                )
+                return@launch
+            }
+
+            showToast("未找到可打开的应用入口")
+        }
+    }
+
+    fun launchInstalledPlugin(
+        appId: String,
+        titleOverride: String? = null,
+        chatId: Long? = null,
+        autoTour: Boolean = false,
+    ) {
+        scope.launch {
+            client.pluginsEnsureFlagship(force = false)
+            client.pluginsLaunchInfo(
+                appId = appId,
+                interactiveMode = "interactive",
+                autoTour = autoTour,
+                muted = false,
+            ).onSuccess { info ->
+                val isHosted = info.distributionKind.equals("hostedUrl", ignoreCase = true) ||
+                    info.distributionKind.equals("hosted_url", ignoreCase = true)
+                openPluginSession(
+                    ActivePluginSession(
+                        title = titleOverride?.takeIf { it.isNotBlank() } ?: info.name,
+                        url = info.launchUrl,
+                        mode = if (isHosted) PluginOverlayMode.HOSTED_WEB_GAME else PluginOverlayMode.FAPP_LOOPBACK,
+                        appId = info.appId,
+                        botUsername = info.companionBotUsername,
+                        chatId = chatId,
+                        bridgeMode = info.bridgeMode,
+                        uiSchemaJson = info.uiSchemaJson,
+                        webMcpBridgeJs = info.webMcpBridgeJs,
+                        controlsHint = info.controlsHint,
+                        tourSupported = info.tourSupported,
+                        autoPlayTour = info.autoPlayTour,
+                    ),
+                )
+            }.onFailure { err ->
+                showToast(err.message ?: "启动插件失败: $appId")
+            }
+        }
+    }
+
+    fun launchCodeScene(sceneId: String, title: String) {
+        scope.launch {
+            client.scenesGetBundle(sceneId, autoTour = false, muted = false)
+                .onSuccess { url ->
+                    if (url.isNotBlank()) {
+                        openPluginSession(
+                            ActivePluginSession(
+                                title = title,
+                                url = url,
+                                mode = PluginOverlayMode.CODE_SCENE,
+                                sceneId = sceneId,
+                                bridgeMode = "fabushi_host_v1",
+                                tourSupported = true,
+                            ),
+                        )
+                    } else {
+                        showToast("场景地址不可用")
+                    }
+                }
+                .onFailure { err -> showToast(err.message ?: "无法加载 3D 场景") }
+        }
+    }
+
+    /** Routes `fabushi://` and `fabushi-app://` deep links to plugins, bot apps, or tabs. */
+    fun handleDeepLink(rawUri: String?) {
+        val raw = rawUri?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val lower = raw.lowercase()
+        when {
+            lower.startsWith("fabushi-app://") -> {
+                val appId = raw.substringAfter("://").substringBefore("?").trim('/')
+                if (appId.isNotBlank()) launchInstalledPlugin(appId)
+            }
+            lower.startsWith("fabushi://app/") -> {
+                val appId = raw.substringAfter("fabushi://app/").substringBefore("?").trim('/')
+                if (appId.isNotBlank()) launchInstalledPlugin(appId)
+            }
+            lower.startsWith("fabushi://bot/") -> {
+                val after = raw.substringAfter("fabushi://bot/")
+                val botUser = after.substringBefore("?").trim('/')
+                val query = after.substringAfter("?", "")
+                val params = query.split("&").mapNotNull {
+                    val kv = it.split("=", limit = 2)
+                    if (kv.size == 2) kv[0] to kv[1] else null
+                }.toMap()
+                if (botUser.isNotBlank()) {
+                    launchBotApp(
+                        botUsername = botUser,
+                        shortName = params["app"] ?: params["short_name"],
+                        startParam = params["startapp"],
+                    )
+                }
+            }
+            lower.startsWith("fabushi://swipe") -> selectTab(MainTab.SWIPE)
+            lower.startsWith("fabushi://plugin") || lower.startsWith("fabushi://plugins") -> {
+                selectTab(MainTab.PLUGINS)
+            }
+        }
     }
 
     fun setEndpoint(serverUrl: String) {
@@ -399,6 +612,8 @@ class AppViewModel(
             it.copy(
                 isInitialized = true,
                 isAuthenticated = true,
+                showAuthModal = false,
+                authModalReason = null,
                 passcodeEnabled = status?.passcodeEnabled ?: it.passcodeEnabled,
                 passcodeLocked = false,
                 deviceId = deviceId,
@@ -409,7 +624,6 @@ class AppViewModel(
                 twoFaRequired = false,
                 twoFaHint = null,
                 alipayChallenge = null,
-                activeTab = MainTab.CHATS,
             )
         }
         startAuthenticatedServices(deviceId)

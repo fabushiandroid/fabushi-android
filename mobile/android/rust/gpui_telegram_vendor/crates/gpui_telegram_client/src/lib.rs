@@ -42,7 +42,8 @@ pub use outbox::{
 };
 pub use net::{
     derive_peer_cipher_keys, detect_local_host_info, detect_local_hostname, detect_real_lan_ips,
-    execute_local_computer_op, AddContactHttpRequest, AddContactHttpResponse, AgentRunRequest,
+    execute_desktop_local_ai_op, execute_desktop_local_cli_op, execute_local_computer_op,
+    LocalOpOrigin, AddContactHttpRequest, AddContactHttpResponse, AgentRunRequest,
     AgentRunResponse, AlipayPollResponse, AlipayStartResponse, AlipayUserDto,
     ActionTarget, AgentCursorPresenceDto, AppInfoDto, ApproveComputerCommandRequest, AuthResponse,
     AuthStepOutcome, AuthorizedControllerEntry, AuthorizedControllerKind, BlockedUserDto,
@@ -132,6 +133,14 @@ pub use net::{
     UpsertByokProviderRequest, UsageCostEnvelope, UsageExportJsonResponse, UsageLimitsInfo,
     UsageWorkspaceInfo, VerifyIapRequest, VerifyIapResponse, WorkspaceByokProvider,
     DEFAULT_API_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_REQUESTS, HEADER_OPENCODE_ORG_ID,
+    ContentReportDto, ContentReportsListResponse, ContentVisibility,
+    FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USER_ID,
+    FABUSHI_MODERATION_BOT_USERNAME, MODERATION_RUBRIC_VERSION_V1, ModerationAuditDto,
+    ModerationAuditsListResponse, ModerationContentDomain, ModerationDimensionScoreDto,
+    ModerationOutcomeStatus, ModerationVerdictDto, ModerationViolationDto,
+    OfficialModerationDomainPolicyDto, OfficialModerationModelDescriptorDto,
+    OfficialModerationModelsResponse, ReportReasonCategory, SubmitContentReportRequest,
+    SubmitContentReportResponse, UpdateContentVisibilityRequest, UpdateContentVisibilityResponse,
 };
 pub use net::m2_dtos::*;
 pub use session_persistence::{

@@ -1,5 +1,6 @@
 package com.ombhrum.fabushi
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -15,13 +16,16 @@ import com.ombhrum.fabushi.phonecontrol.PhoneControlBridge
 import com.ombhrum.fabushi.ui.shell.FabushiAppShell
 import com.ombhrum.fabushi.viewmodel.AppViewModel
 import com.ombhrum.fabushi.viewmodel.ChatsViewModel
+import com.ombhrum.fabushi.viewmodel.PluginsViewModel
 import com.ombhrum.fabushi.viewmodel.SettingsViewModel
+import com.ombhrum.fabushi.viewmodel.SwipeViewModel
 import com.ombhrum.fabushi.viewmodel.TasksViewModel
 
 /**
- * Single root Activity for Fabushi Android v3.0.0.
+ * Single root Activity for Fabushi Android v3.1.0 (Desktop v2.60.2 parity).
  * Wires the unified Rust [MahayanaHost] + [KernelClient], headless [AndroidPhoneControlDriver]
- * + [PhoneControlBridge], modular ViewModels, and the 3-tab [FabushiAppShell].
+ * + [PhoneControlBridge], deep-link routing (`fabushi://`, `fabushi-app://`), modular ViewModels,
+ * and the guest-first 4-tab [FabushiAppShell].
  */
 class MainActivity : ComponentActivity() {
     private lateinit var host: MahayanaHost
@@ -30,6 +34,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var appViewModel: AppViewModel
     private lateinit var chatsViewModel: ChatsViewModel
+    private lateinit var swipeViewModel: SwipeViewModel
+    private lateinit var pluginsViewModel: PluginsViewModel
     private lateinit var tasksViewModel: TasksViewModel
     private lateinit var settingsViewModel: SettingsViewModel
     private lateinit var updateViewModel: AndroidUpdateViewModel
@@ -53,6 +59,8 @@ class MainActivity : ComponentActivity() {
         )
         appViewModel = ViewModelProvider(this, factory)[AppViewModel::class.java]
         chatsViewModel = ViewModelProvider(this, factory)[ChatsViewModel::class.java]
+        swipeViewModel = ViewModelProvider(this, factory)[SwipeViewModel::class.java]
+        pluginsViewModel = ViewModelProvider(this, factory)[PluginsViewModel::class.java]
         tasksViewModel = ViewModelProvider(this, factory)[TasksViewModel::class.java]
         settingsViewModel = ViewModelProvider(this, factory)[SettingsViewModel::class.java]
         updateViewModel = ViewModelProvider(this)[AndroidUpdateViewModel::class.java]
@@ -64,16 +72,26 @@ class MainActivity : ComponentActivity() {
             resolution = "${dm.widthPixels}x${dm.heightPixels}",
         )
         appViewModel.bootstrap()
+        intent?.dataString?.let { appViewModel.handleDeepLink(it) }
 
         setContent {
             FabushiAppShell(
+                kernelClient = kernelClient,
                 appViewModel = appViewModel,
                 chatsViewModel = chatsViewModel,
+                swipeViewModel = swipeViewModel,
+                pluginsViewModel = pluginsViewModel,
                 tasksViewModel = tasksViewModel,
                 settingsViewModel = settingsViewModel,
                 updateViewModel = updateViewModel,
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let { appViewModel.handleDeepLink(it) }
     }
 
     override fun onStart() {
@@ -104,6 +122,8 @@ private class FabushiViewModelFactory(
     override fun <T : ViewModel> create(modelClass: Class<T>): T = when {
         modelClass.isAssignableFrom(AppViewModel::class.java) -> AppViewModel(client, phoneControl) as T
         modelClass.isAssignableFrom(ChatsViewModel::class.java) -> ChatsViewModel(client) as T
+        modelClass.isAssignableFrom(SwipeViewModel::class.java) -> SwipeViewModel(client) as T
+        modelClass.isAssignableFrom(PluginsViewModel::class.java) -> PluginsViewModel(client) as T
         modelClass.isAssignableFrom(TasksViewModel::class.java) -> TasksViewModel(client) as T
         modelClass.isAssignableFrom(SettingsViewModel::class.java) -> SettingsViewModel(client, phoneControl) as T
         else -> error("Unknown ViewModel class: ${modelClass.name}")

@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::miniapp_contracts::{
     AgentManifest, MiniAppActionSpec, MiniAppManifestDto, MiniAppPermission, MiniAppUiSchema,
 };
+use crate::moderation_contracts::{ContentVisibility, ModerationVerdictDto};
 
 /// Canonical manifest schema identifier.
 pub const FABUSHI_APP_SCHEMA_V1: &str = "fabushi.app/v1";
@@ -28,8 +29,11 @@ pub const FABUSHI_HOST_PROTOCOL_V1: &str = "fabushi.host.v1";
 /// Current Host API SemVer supported by this workspace.
 pub const FABUSHI_HOST_API_VERSION: &str = "1.0.0";
 
-/// Canonical MIME type for `.fapp` archive downloads and uploads.
-pub const FABUSHI_FAPP_MIME_TYPE: &str = "application/vnd.fabushi.app+zip";
+/// Canonical MIME type for Fabushi standard plugin ZIP archive downloads and uploads.
+pub const FABUSHI_FAPP_MIME_TYPE: &str = "application/zip";
+
+/// Legacy `.fapp` MIME type still accepted for backward compatibility.
+pub const FABUSHI_LEGACY_FAPP_MIME_TYPE: &str = "application/vnd.fabushi.app+zip";
 
 /// Canonical custom URI scheme for verified offline `.fapp` asset serving.
 pub const FABUSHI_APP_URI_SCHEME: &str = "fabushi-app";
@@ -65,6 +69,83 @@ pub const CANONICAL_APP_CAPABILITIES: &[&str] = &[
     "device.location",
     "payments",
 ];
+
+/// Default canonical MiniApp category slug when omitted or blank.
+pub const DEFAULT_MINIAPP_CATEGORY: &str = "productivity";
+
+/// Canonical `(slug, Chinese display label)` pairs for Fabushi MiniApps (unifying Games as `"game"`).
+pub const CANONICAL_MINIAPP_CATEGORIES: &[(&str, &str)] = &[
+    ("game", "游戏"),
+    ("tool", "工具"),
+    ("productivity", "效率"),
+    ("ai", "AI 助手"),
+    ("entertainment", "娱乐"),
+    ("education", "教育"),
+    ("reference", "参考"),
+    ("social", "社交"),
+    ("finance", "金融"),
+    ("commerce", "商业"),
+    ("lifestyle", "生活"),
+    ("developer", "开发"),
+];
+
+/// Normalizes a raw MiniApp category string (EN/CN aliases, casing, whitespace) to its canonical slug.
+///
+/// - Empty input falls back to `"productivity"` (preserving existing defaults).
+/// - Game aliases (`game`, `games`, `gaming`, `arcade`, `puzzle`, `minigame`, `mini-game`,
+///   `mini_game`, `游戏`, `小游戏`) normalize to `"game"`.
+/// - Tool aliases (`tool`, `tools`, `utility`, `utilities`, `工具`, `实用工具`) normalize to `"tool"`.
+/// - Unknown non-empty slugs are returned trimmed & lowercased (preserving custom categories such as
+///   `__bot_inline_webapp__` or `wellness`).
+pub fn normalize_miniapp_category(raw: &str) -> String {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return DEFAULT_MINIAPP_CATEGORY.to_string();
+    }
+    match trimmed.as_str() {
+        "game" | "games" | "gaming" | "arcade" | "puzzle" | "minigame" | "mini-game"
+        | "mini_game" | "游戏" | "小游戏" => "game".to_string(),
+        "tool" | "tools" | "utility" | "utilities" | "工具" | "实用工具" => "tool".to_string(),
+        "productivity" | "效率" => "productivity".to_string(),
+        "ai" | "ai 助手" | "ai助手" => "ai".to_string(),
+        "entertainment" | "娱乐" => "entertainment".to_string(),
+        "education" | "教育" => "education".to_string(),
+        "reference" | "参考" => "reference".to_string(),
+        "social" | "社交" => "social".to_string(),
+        "finance" | "金融" => "finance".to_string(),
+        "commerce" | "商业" | "电商" => "commerce".to_string(),
+        "lifestyle" | "生活" => "lifestyle".to_string(),
+        "developer" | "开发" => "developer".to_string(),
+        _ => trimmed,
+    }
+}
+
+/// Returns `true` when `raw` normalizes to the canonical `"game"` MiniApp category.
+pub fn is_game_miniapp_category(raw: &str) -> bool {
+    normalize_miniapp_category(raw) == "game"
+}
+
+/// Returns `true` when `item_category` matches `filter_category` under canonical normalization.
+///
+/// Blank, `"all"`, or `"全部"` filters match every category.
+pub fn miniapp_category_matches_filter(item_category: &str, filter_category: &str) -> bool {
+    let filter_trimmed = filter_category.trim().to_lowercase();
+    if filter_trimmed.is_empty() || matches!(filter_trimmed.as_str(), "all" | "全部") {
+        return true;
+    }
+    normalize_miniapp_category(item_category) == normalize_miniapp_category(&filter_trimmed)
+}
+
+/// Returns the Chinese storefront display label for a MiniApp category, defaulting to `"应用"`.
+pub fn miniapp_category_display_label(raw: &str) -> &'static str {
+    let normalized = normalize_miniapp_category(raw);
+    for &(slug, label) in CANONICAL_MINIAPP_CATEGORIES {
+        if slug == normalized {
+            return label;
+        }
+    }
+    "应用"
+}
 
 /// Canonical `fabushi.host.v1` JSON-RPC error codes.
 pub const RPC_ERR_INVALID_REQUEST: i32 = -32600;
@@ -350,6 +431,8 @@ pub struct AppAuthorSpec {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_user_id: Option<i64>,
 }
 
 /// Per-locale display name and description overrides (`manifest.i18n[locale]`).
@@ -537,6 +620,296 @@ pub struct AppCompatSpec {
     pub peer_types: Vec<String>,
 }
 
+/// Machine-readable source-code visibility posture declared in `manifest.sourcePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceVisibility {
+    /// Closed / proprietary source: installed files are protected from AI inspection & derivation.
+    #[default]
+    Closed,
+    /// Human/AI inspection permitted for auditing/learning, but derivation/cloning is forbidden.
+    InspectOnly,
+    /// Open for inspection and Remix/derivative creation subject to license & attribution.
+    Open,
+}
+
+impl AppSourceVisibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::InspectOnly => "inspectOnly",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// Machine-readable source protection & AI access policy (`manifest.sourcePolicy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSourcePolicySpec {
+    #[serde(default)]
+    pub visibility: AppSourceVisibility,
+    #[serde(default)]
+    pub allow_ai_read: bool,
+    #[serde(default)]
+    pub allow_ai_derive: bool,
+    #[serde(default = "default_true")]
+    pub require_attribution: bool,
+}
+
+impl Default for AppSourcePolicySpec {
+    fn default() -> Self {
+        Self {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        }
+    }
+}
+
+/// Commercial pricing model declared by a Fabushi MiniApp (`manifest.monetization.pricingModel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppPricingModel {
+    #[default]
+    Free,
+    OneTime,
+    Subscription,
+    Freemium,
+}
+
+impl AppPricingModel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::OneTime => "oneTime",
+            Self::Subscription => "subscription",
+            Self::Freemium => "freemium",
+        }
+    }
+}
+
+/// Monetization, gated-download, and offline entitlement-lease contract (`manifest.monetization`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppMonetizationSpec {
+    #[serde(default)]
+    pub pricing_model: AppPricingModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_minor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_period_secs: Option<i64>,
+    #[serde(default)]
+    pub require_entitlement_for_download: bool,
+    #[serde(default)]
+    pub require_entitlement_for_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement_lease_secs: Option<i64>,
+}
+
+/// High-level interactive asset taxonomy for Fabushi UI plugins, 3D worlds, games, and animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveAssetKind {
+    #[default]
+    UiPlugin,
+    #[serde(alias = "scene_3d")]
+    Scene3d,
+    #[serde(alias = "game_3d")]
+    Game3d,
+    #[serde(alias = "game_2d")]
+    Game2d,
+    #[serde(alias = "animation_2d")]
+    Animation2d,
+    WebGame,
+}
+
+impl InteractiveAssetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UiPlugin => "ui_plugin",
+            Self::Scene3d => "scene3d",
+            Self::Game3d => "game3d",
+            Self::Game2d => "game2d",
+            Self::Animation2d => "animation2d",
+            Self::WebGame => "web_game",
+        }
+    }
+
+    pub const fn display_label_zh(self) -> &'static str {
+        match self {
+            Self::UiPlugin => "UI 插件",
+            Self::Scene3d => "3D 场景",
+            Self::Game3d => "3D 游戏",
+            Self::Game2d => "2D 游戏",
+            Self::Animation2d => "2D 动画",
+            Self::WebGame => "在线 Web 游戏",
+        }
+    }
+
+    pub const fn is_3d(self) -> bool {
+        matches!(self, Self::Scene3d | Self::Game3d)
+    }
+
+    pub const fn is_game(self) -> bool {
+        matches!(self, Self::Game3d | Self::Game2d | Self::WebGame)
+    }
+}
+
+/// Primary rendering engine used by an interactive Fabushi plugin or 3D asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveRenderEngine {
+    #[default]
+    Dom,
+    #[serde(alias = "threejs")]
+    ThreeJs,
+    #[serde(alias = "webgl2", alias = "web_gl_2")]
+    WebGl2,
+    #[serde(alias = "webgpu")]
+    WebGpu,
+    #[serde(alias = "canvas_2d")]
+    Canvas2d,
+    WasmUi,
+}
+
+impl InteractiveRenderEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dom => "dom",
+            Self::ThreeJs => "three_js",
+            Self::WebGl2 => "web_gl2",
+            Self::WebGpu => "web_gpu",
+            Self::Canvas2d => "canvas2d",
+            Self::WasmUi => "wasm_ui",
+        }
+    }
+
+    pub const fn is_3d(self) -> bool {
+        matches!(self, Self::ThreeJs | Self::WebGl2 | Self::WebGpu)
+    }
+}
+
+/// Strategy used by the Fabushi runtime to start, loop, pause, and hand off camera tours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraTourMode {
+    #[default]
+    None,
+    AutoDetect,
+    DirectorApi,
+    Hotkey,
+    PlayButton,
+    AutoLoop,
+    CustomHook,
+}
+
+impl CameraTourMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AutoDetect => "auto_detect",
+            Self::DirectorApi => "director_api",
+            Self::Hotkey => "hotkey",
+            Self::PlayButton => "play_button",
+            Self::AutoLoop => "auto_loop",
+            Self::CustomHook => "custom_hook",
+        }
+    }
+}
+
+/// Guided camera trajectory / automated flythrough declaration (`manifest.interactive.tour`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraTourSpec {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub auto_play_on_feed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f32>,
+    #[serde(default)]
+    pub loops: bool,
+    #[serde(default)]
+    pub mode: CameraTourMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_selector: Option<String>,
+    #[serde(default = "default_true")]
+    pub stops_on_user_input: bool,
+}
+
+impl Default for CameraTourSpec {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            auto_play_on_feed: false,
+            duration_secs: None,
+            loops: false,
+            mode: CameraTourMode::None,
+            hotkey: None,
+            trigger_selector: None,
+            pause_selector: None,
+            stops_on_user_input: true,
+        }
+    }
+}
+
+/// Interactive UI plugin, game, and 3D/2D asset metadata (`manifest.interactive`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractivePluginSpec {
+    #[serde(default = "default_true")]
+    pub has_ui: bool,
+    #[serde(default = "default_true")]
+    pub swipe_feed_eligible: bool,
+    #[serde(default)]
+    pub asset_kind: InteractiveAssetKind,
+    #[serde(default)]
+    pub render_engine: InteractiveRenderEngine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_aspect: Option<String>,
+    #[serde(default)]
+    pub offline_ready: bool,
+    #[serde(default)]
+    pub requires_pointer_lock: bool,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tour: Option<CameraTourSpec>,
+}
+
+impl Default for InteractivePluginSpec {
+    fn default() -> Self {
+        Self {
+            has_ui: true,
+            swipe_feed_eligible: true,
+            asset_kind: InteractiveAssetKind::UiPlugin,
+            render_engine: InteractiveRenderEngine::Dom,
+            recommended_aspect: None,
+            offline_ready: false,
+            requires_pointer_lock: false,
+            has_audio: false,
+            cover_asset: None,
+            controls_hint: None,
+            source_attribution: None,
+            tour: None,
+        }
+    }
+}
+
 /// Canonical `fabushi.app/v1` manifest embedded as `manifest.json` inside every `.fapp` package.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -585,6 +958,12 @@ pub struct FabushiAppManifestV1 {
     pub hosted_web: Option<HostedWebAppSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<AppStoreListingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<AppMonetizationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<InteractivePluginSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -620,6 +999,9 @@ impl Default for FabushiAppManifestV1 {
             distribution_kind: AppDistributionKind::FappBundle,
             hosted_web: None,
             listing: None,
+            source_policy: None,
+            monetization: None,
+            interactive: None,
         }
     }
 }
@@ -668,6 +1050,37 @@ pub fn capability_to_miniapp_permission(cap: &str) -> Option<MiniAppPermission> 
 }
 
 impl FabushiAppManifestV1 {
+    /// Returns `true` when this manifest exposes a renderable UI surface (backwards-compatible
+    /// with legacy manifests lacking `manifest.interactive`).
+    pub fn has_ui(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui;
+        }
+        self.entry
+            .web_index
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .entry
+                .web_dir
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.distribution_kind == AppDistributionKind::HostedUrl
+            || self
+                .entry
+                .fallback_web_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Returns `true` when this manifest is eligible for the direct "刷一刷" swipe feed.
+    pub fn is_swipe_feed_eligible(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui && spec.swipe_feed_eligible;
+        }
+        self.has_ui()
+    }
+
     /// Projects this `.fapp` manifest into the legacy [`MiniAppManifestDto`] for backward-compatible
     /// launchers, BotFather directories, and existing Desktop/Server surfaces.
     pub fn to_miniapp_manifest_dto(&self, ui_schema: Option<MiniAppUiSchema>) -> MiniAppManifestDto {
@@ -775,6 +1188,7 @@ impl FabushiAppManifestV1 {
                 name: dto.bot_username.clone(),
                 url: None,
                 public_key_id: None,
+                creator_bot_user_id: None,
             },
             license: None,
             icon: None,
@@ -817,6 +1231,9 @@ impl FabushiAppManifestV1 {
             distribution_kind: AppDistributionKind::FappBundle,
             hosted_web: None,
             listing: None,
+            source_policy: None,
+            monetization: None,
+            interactive: None,
         }
     }
 
@@ -1287,6 +1704,20 @@ pub struct AppCatalogItemDto {
     pub review_badge: Option<AppReviewBadgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_user_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_display_name: Option<String>,
+    #[serde(default)]
+    pub domain_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_verification_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverify_due_at: Option<String>,
     #[serde(default = "default_catalog_status_published")]
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1301,6 +1732,37 @@ pub struct AppCatalogItemDto {
     pub forked_from: Option<AppForkSourceSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
+    #[serde(default)]
+    pub visibility: ContentVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_verdict: Option<ModerationVerdictDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<AppSourcePolicySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monetization: Option<AppMonetizationSpec>,
+    #[serde(default)]
+    pub has_ui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<InteractivePluginSpec>,
+}
+
+impl AppCatalogItemDto {
+    /// Returns `true` when this catalog listing is eligible for direct playback in the "刷一刷" feed.
+    pub fn is_swipe_feed_eligible(&self) -> bool {
+        if let Some(spec) = &self.interactive {
+            return spec.has_ui && spec.swipe_feed_eligible;
+        }
+        self.has_ui
+            || self.distribution_kind == AppDistributionKind::HostedUrl
+            || self
+                .manifest
+                .as_ref()
+                .is_some_and(FabushiAppManifestV1::is_swipe_feed_eligible)
+    }
 }
 
 impl Default for AppCatalogItemDto {
@@ -1325,6 +1787,13 @@ impl Default for AppCatalogItemDto {
             listing: None,
             review_badge: None,
             publisher_user_id: None,
+            publisher_username: None,
+            publisher_display_name: None,
+            domain_verified: false,
+            verified_domain: None,
+            domain_verified_at: None,
+            domain_verification_method: None,
+            reverify_due_at: None,
             status: default_catalog_status_published(),
             active_channel: None,
             beta_version: None,
@@ -1332,8 +1801,69 @@ impl Default for AppCatalogItemDto {
             allow_remix: false,
             forked_from: None,
             release_notes: None,
+            visibility: ContentVisibility::Public,
+            moderation_status: None,
+            moderation_summary: None,
+            moderation_verdict: None,
+            source_policy: None,
+            monetization: None,
+            has_ui: false,
+            interactive: None,
         }
     }
+}
+
+/// Private per-user web shortcut (bookmark) synced across the user's own devices without
+/// entering the public Fabushi App Store catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalWebShortcutDto {
+    pub shortcut_id: String,
+    pub title: String,
+    pub url: String,
+    pub canonical_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Request body for `PUT /api/v1/fabushi/apps/shortcuts` (create or update a personal private web shortcut).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertPersonalWebShortcutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut_id: Option<String>,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/shortcuts` and mutation endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalWebShortcutsResponse {
+    #[serde(default)]
+    pub shortcuts: Vec<PersonalWebShortcutDto>,
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/catalog`.
@@ -1624,4 +2154,292 @@ mod tests {
         assert_eq!(diff.added_hosts, vec!["evil.example.org".to_string()]);
         assert!(diff.trust_tier_changed.as_ref().is_some_and(|c| c.downgraded));
     }
+
+    #[test]
+    fn source_policy_and_monetization_round_trip() {
+        let sp = AppSourcePolicySpec {
+            visibility: AppSourceVisibility::Closed,
+            allow_ai_read: false,
+            allow_ai_derive: false,
+            require_attribution: true,
+        };
+        let mon = AppMonetizationSpec {
+            pricing_model: AppPricingModel::Subscription,
+            price_minor: Some(999),
+            currency: Some("USD".to_string()),
+            subscription_period_secs: Some(2_592_000),
+            require_entitlement_for_download: true,
+            require_entitlement_for_launch: true,
+            entitlement_lease_secs: Some(604_800),
+        };
+        let manifest = FabushiAppManifestV1 {
+            id: "com.acme.paid-pro".to_string(),
+            slug: "paid-pro".to_string(),
+            name: "Paid Pro".to_string(),
+            version: "2.0.0".to_string(),
+            license: Some("LicenseRef-Proprietary".to_string()),
+            source_policy: Some(sp.clone()),
+            monetization: Some(mon.clone()),
+            ..FabushiAppManifestV1::default()
+        };
+        let wire = serde_json::to_value(&manifest).expect("serialize");
+        assert_eq!(wire["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(wire["sourcePolicy"]["allowAiRead"], false);
+        assert_eq!(wire["sourcePolicy"]["allowAiDerive"], false);
+        assert_eq!(wire["monetization"]["pricingModel"], "subscription");
+        assert_eq!(wire["monetization"]["priceMinor"], 999);
+        assert_eq!(wire["monetization"]["subscriptionPeriodSecs"], 2_592_000);
+        assert_eq!(wire["monetization"]["requireEntitlementForDownload"], true);
+        assert_eq!(wire["monetization"]["requireEntitlementForLaunch"], true);
+        assert_eq!(wire["monetization"]["entitlementLeaseSecs"], 604_800);
+        let decoded: FabushiAppManifestV1 = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, manifest);
+
+        let item = AppCatalogItemDto {
+            id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            source_policy: Some(sp),
+            monetization: Some(mon),
+            ..AppCatalogItemDto::default()
+        };
+        let item_wire = serde_json::to_value(&item).expect("serialize item");
+        assert_eq!(item_wire["sourcePolicy"]["visibility"], "closed");
+        assert_eq!(item_wire["monetization"]["pricingModel"], "subscription");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(item_wire).expect("roundtrip"),
+            item
+        );
+    }
+
+    #[test]
+    fn canonical_miniapp_category_normalization_and_matching() {
+        assert_eq!(normalize_miniapp_category(""), "productivity");
+        assert_eq!(normalize_miniapp_category("   "), "productivity");
+
+        for alias in [
+            "game",
+            "GAMES",
+            "gaming",
+            "Arcade",
+            "puzzle",
+            "minigame",
+            "mini-game",
+            "mini_game",
+            "游戏",
+            "小游戏",
+        ] {
+            assert_eq!(normalize_miniapp_category(alias), "game", "alias={alias}");
+            assert!(is_game_miniapp_category(alias), "alias={alias}");
+            assert_eq!(miniapp_category_display_label(alias), "游戏");
+            assert!(miniapp_category_matches_filter(alias, "game"));
+            assert!(miniapp_category_matches_filter("游戏", alias));
+        }
+
+        for alias in ["tool", "Tools", "utility", "utilities", "工具", "实用工具"] {
+            assert_eq!(normalize_miniapp_category(alias), "tool");
+            assert!(!is_game_miniapp_category(alias));
+            assert_eq!(miniapp_category_display_label(alias), "工具");
+            assert!(miniapp_category_matches_filter(alias, "tool"));
+        }
+
+        for (raw, expected_slug, expected_label) in [
+            ("效率", "productivity", "效率"),
+            ("AI", "ai", "AI 助手"),
+            ("娱乐", "entertainment", "娱乐"),
+            ("教育", "education", "教育"),
+            ("参考", "reference", "参考"),
+            ("社交", "social", "社交"),
+            ("金融", "finance", "金融"),
+            ("商业", "commerce", "商业"),
+            ("电商", "commerce", "商业"),
+            ("生活", "lifestyle", "生活"),
+            ("开发", "developer", "开发"),
+        ] {
+            assert_eq!(normalize_miniapp_category(raw), expected_slug);
+            assert_eq!(miniapp_category_display_label(raw), expected_label);
+        }
+
+        assert_eq!(
+            normalize_miniapp_category("__bot_inline_webapp__"),
+            "__bot_inline_webapp__"
+        );
+        assert_eq!(miniapp_category_display_label("wellness"), "应用");
+        assert!(miniapp_category_matches_filter("game", ""));
+        assert!(miniapp_category_matches_filter("game", "all"));
+        assert!(miniapp_category_matches_filter("game", "全部"));
+        assert!(!miniapp_category_matches_filter("game", "tool"));
+        assert_eq!(CANONICAL_MINIAPP_CATEGORIES.len(), 12);
+    }
+
+    #[test]
+    fn catalog_domain_verification_and_personal_shortcuts_roundtrip() {
+        let legacy_json = r#"{
+            "id": "web.thirdparty.com.sarvakosa",
+            "slug": "sarvakosa-com",
+            "name": "Sarvakosa",
+            "version": "1.0.0",
+            "sha256": "deadbeef",
+            "downloadUrl": ""
+        }"#;
+        let legacy: AppCatalogItemDto = serde_json::from_str(legacy_json).expect("legacy");
+        assert!(!legacy.domain_verified);
+        assert!(legacy.publisher_username.is_none());
+        assert!(legacy.verified_domain.is_none());
+
+        let verified = AppCatalogItemDto {
+            id: "web.thirdparty.com.sarvakosa".to_string(),
+            slug: "sarvakosa-com".to_string(),
+            name: "Sarvakosa".to_string(),
+            version: "1.0.0".to_string(),
+            sha256: "deadbeef".to_string(),
+            publisher_user_id: Some(42),
+            publisher_username: Some("dharma_dev".to_string()),
+            publisher_display_name: Some("Dharma Labs".to_string()),
+            domain_verified: true,
+            verified_domain: Some("sarvakosa.com".to_string()),
+            domain_verified_at: Some("2026-12-09T07:00:00Z".to_string()),
+            domain_verification_method: Some("well_known_file".to_string()),
+            reverify_due_at: Some("2027-03-09T07:00:00Z".to_string()),
+            ..AppCatalogItemDto::default()
+        };
+        let wire = serde_json::to_value(&verified).expect("serialize");
+        assert_eq!(wire["publisherUsername"], "dharma_dev");
+        assert_eq!(wire["domainVerified"], true);
+        assert_eq!(wire["verifiedDomain"], "sarvakosa.com");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(wire).expect("roundtrip"),
+            verified
+        );
+
+        let shortcut_req = UpsertPersonalWebShortcutRequest {
+            shortcut_id: None,
+            title: "Sarvakosa".to_string(),
+            url: "https://sarvakosa.com/".to_string(),
+            icon_url: Some("https://sarvakosa.com/favicon.ico".to_string()),
+            icon_emoji: Some("🌐".to_string()),
+            category: Some("reference".to_string()),
+            description: Some("Personal bookmark".to_string()),
+            pinned: Some(true),
+        };
+        let shortcuts = PersonalWebShortcutsResponse {
+            shortcuts: vec![PersonalWebShortcutDto {
+                shortcut_id: "sc_01".to_string(),
+                title: shortcut_req.title.clone(),
+                url: shortcut_req.url.clone(),
+                canonical_origin: "https://sarvakosa.com".to_string(),
+                icon_url: shortcut_req.icon_url.clone(),
+                icon_emoji: shortcut_req.icon_emoji.clone(),
+                category: "reference".to_string(),
+                description: "Personal bookmark".to_string(),
+                pinned: true,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<PersonalWebShortcutsResponse>(
+                &serde_json::to_string(&shortcuts).unwrap()
+            )
+            .unwrap(),
+            shortcuts
+        );
+    }
+
+    #[test]
+    fn interactive_plugin_spec_and_catalog_round_trip() {
+        let legacy = FabushiAppManifestV1 {
+            id: "com.fabushi.global-dharma".to_string(),
+            slug: "global-dharma".to_string(),
+            name: "Global Dharma".to_string(),
+            entry: AppEntrypointsSpec {
+                web_index: Some("ui/web/index.html".to_string()),
+                ..AppEntrypointsSpec::default()
+            },
+            ..FabushiAppManifestV1::default()
+        };
+        assert!(legacy.has_ui());
+        assert!(legacy.is_swipe_feed_eligible());
+
+        let headless = FabushiAppManifestV1::default();
+        assert!(!headless.has_ui());
+        assert!(!headless.is_swipe_feed_eligible());
+
+        let hosted = FabushiAppManifestV1 {
+            distribution_kind: AppDistributionKind::HostedUrl,
+            ..FabushiAppManifestV1::default()
+        };
+        assert!(hosted.has_ui());
+        assert!(hosted.is_swipe_feed_eligible());
+
+        let spec = InteractivePluginSpec {
+            has_ui: true,
+            swipe_feed_eligible: true,
+            asset_kind: InteractiveAssetKind::Scene3d,
+            render_engine: InteractiveRenderEngine::ThreeJs,
+            recommended_aspect: Some("16:9".to_string()),
+            offline_ready: true,
+            requires_pointer_lock: false,
+            has_audio: true,
+            cover_asset: Some("assets/cover.png".to_string()),
+            controls_hint: Some("Drag to orbit".to_string()),
+            source_attribution: Some("RezAIT00/agent-demos".to_string()),
+            tour: Some(CameraTourSpec {
+                supported: true,
+                auto_play_on_feed: true,
+                duration_secs: Some(100.0),
+                loops: true,
+                mode: CameraTourMode::DirectorApi,
+                hotkey: Some("KeyT".to_string()),
+                trigger_selector: None,
+                pause_selector: None,
+                stops_on_user_input: true,
+            }),
+        };
+        let manifest = FabushiAppManifestV1 {
+            id: "io.fabushi.showcase.world-slices-xl".to_string(),
+            slug: "world-slices-xl".to_string(),
+            name: "World Slices XL".to_string(),
+            interactive: Some(spec.clone()),
+            ..FabushiAppManifestV1::default()
+        };
+        let wire = serde_json::to_value(&manifest).expect("serialize interactive manifest");
+        assert_eq!(wire["interactive"]["hasUi"], true);
+        assert_eq!(wire["interactive"]["assetKind"], "scene3d");
+        assert_eq!(wire["interactive"]["renderEngine"], "three_js");
+        assert_eq!(wire["interactive"]["tour"]["durationSecs"], 100.0);
+        assert_eq!(wire["interactive"]["tour"]["mode"], "director_api");
+        assert_eq!(wire["interactive"]["tour"]["stopsOnUserInput"], true);
+        let decoded: FabushiAppManifestV1 = serde_json::from_value(wire).expect("decode");
+        assert_eq!(decoded, manifest);
+
+        // Compact aliases (`threejs`, `webgl2`, `webgpu`) deserialize cleanly.
+        let compact: InteractivePluginSpec = serde_json::from_str(
+            r#"{"assetKind":"game3d","renderEngine":"webgl2","tour":{"supported":true,"mode":"hotkey"}}"#,
+        )
+        .expect("compact alias");
+        assert_eq!(compact.asset_kind, InteractiveAssetKind::Game3d);
+        assert_eq!(compact.render_engine, InteractiveRenderEngine::WebGl2);
+        assert!(compact.has_ui && compact.swipe_feed_eligible);
+        assert!(compact.tour.as_ref().unwrap().stops_on_user_input);
+
+        let catalog_item = AppCatalogItemDto {
+            id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            name: manifest.name.clone(),
+            has_ui: true,
+            interactive: Some(spec),
+            ..AppCatalogItemDto::default()
+        };
+        assert!(catalog_item.is_swipe_feed_eligible());
+        let item_wire = serde_json::to_value(&catalog_item).expect("serialize catalog item");
+        assert_eq!(item_wire["hasUi"], true);
+        assert_eq!(item_wire["interactive"]["assetKind"], "scene3d");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(item_wire).expect("roundtrip catalog item"),
+            catalog_item
+        );
+    }
 }
+

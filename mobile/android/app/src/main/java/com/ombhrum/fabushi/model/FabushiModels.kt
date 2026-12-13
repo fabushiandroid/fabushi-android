@@ -2,14 +2,15 @@ package com.ombhrum.fabushi.model
 
 import org.json.JSONObject
 
-/** Strictly 3 primary top-level navigation tabs matching Desktop triad + Telegram iOS simplicity. */
+/** 4 Desktop-aligned top-level navigation tabs (`消息` / `刷一刷` / `插件` / `设置`). */
 enum class MainTab {
     CHATS,
-    TASKS,
+    SWIPE,
+    PLUGINS,
     SETTINGS,
 }
 
-/** Consolidated single-entry Settings sections (zero duplicate entries). */
+/** Consolidated single-entry Settings sections (Desktop v2.60.2 parity). */
 enum class SettingsSection {
     OVERVIEW,
     PROFILE_ACCOUNTS,
@@ -18,6 +19,8 @@ enum class SettingsSection {
     NOTIFICATIONS_STORAGE,
     AI_PROVIDERS_BILLING,
     PHONE_CONTROL,
+    PLUGINS_MANAGER,
+    SCHEDULED_TASKS,
     DISCOVER_CONNECTORS,
     ABOUT_UPDATE,
 }
@@ -116,6 +119,8 @@ data class AlipayLoginChallenge(
 data class AuthUiState(
     val isInitialized: Boolean = false,
     val isAuthenticated: Boolean = false,
+    val showAuthModal: Boolean = false,
+    val authModalReason: String? = null,
     val passcodeLocked: Boolean = false,
     val passcodeEnabled: Boolean = false,
     val serverUrl: String = "",
@@ -132,6 +137,7 @@ data class AuthUiState(
     val twoFaHint: String? = null,
     val emailCodeSent: Boolean = false,
     val alipayChallenge: AlipayLoginChallenge? = null,
+    val activePluginSession: ActivePluginSession? = null,
     val toastMessage: String? = null,
 )
 
@@ -149,7 +155,7 @@ enum class ChatFilter {
 data class ChatSummary(
     val chatId: Long,
     val title: String,
-    val chatType: Int = 0, // 0=direct, 1=group, 2=channel
+    val chatType: Int = 0, // 0=direct, 1=group, 2=channel, 4=bot_dm
     val unreadCount: Int = 0,
     val lastMessage: String = "",
     val isGroup: Boolean = false,
@@ -165,7 +171,26 @@ data class ChatSummary(
     val ttlSeconds: Int = 0,
     val draftText: String? = null,
     val preferredModel: String? = null,
-)
+    val hasMiniApp: Boolean = false,
+    val menuButtonType: String? = null,
+    val menuButtonText: String? = null,
+    val menuButtonUrl: String? = null,
+    val botShortName: String? = null,
+    val mainAppUri: String? = null,
+    val linkedFappAppId: String? = null,
+    val peerAvatarShape: String? = null,
+    val peerAvatarColor: String? = null,
+) {
+    val canOpenApp: Boolean
+        get() = hasMiniApp ||
+            !menuButtonUrl.isNullOrBlank() ||
+            !botShortName.isNullOrBlank() ||
+            !linkedFappAppId.isNullOrBlank() ||
+            !mainAppUri.isNullOrBlank()
+
+    val openAppLabel: String
+        get() = menuButtonText?.takeIf { it.isNotBlank() } ?: "打开应用"
+}
 
 data class ChatFolder(
     val folderId: Long,
@@ -242,6 +267,9 @@ data class InlineButton(
     val text: String,
     val callbackData: String? = null,
     val url: String? = null,
+    val webAppUrl: String? = null,
+    val switchInlineQuery: String? = null,
+    val copyText: String? = null,
 )
 
 data class PollOption(
@@ -282,6 +310,7 @@ data class MessageRecord(
     val voiceDurationSec: Int? = null,
     val poll: PollInfo? = null,
     val inlineKeyboard: List<List<InlineButton>> = emptyList(),
+    val replyKeyboard: List<List<String>> = emptyList(),
     val reactions: List<MessageReaction> = emptyList(),
     val clientNonce: Long? = null,
     val sendState: MessageSendState = MessageSendState.SENT,
@@ -376,6 +405,19 @@ data class InlineQueryItem(
 // Bots & Models
 // ============================================================================
 
+data class BotCommandItem(
+    val command: String,
+    val description: String = "",
+    val appId: String? = null,
+)
+
+data class BotBoundApp(
+    val shortName: String,
+    val title: String,
+    val url: String? = null,
+    val isMain: Boolean = false,
+)
+
 data class BotSummary(
     val botId: Long,
     val username: String,
@@ -387,7 +429,28 @@ data class BotSummary(
     val isOfficial: Boolean = false,
     val ownerUserId: Long? = null,
     val miniAppUrl: String? = null,
-)
+    val agentId: String? = null,
+    val companionChatId: Long? = null,
+    val menuButtonType: String? = null,
+    val menuButtonText: String? = null,
+    val menuButtonUrl: String? = null,
+    val hasMainApp: Boolean = false,
+    val mainAppShortName: String? = null,
+    val commands: List<BotCommandItem> = emptyList(),
+    val boundApps: List<BotBoundApp> = emptyList(),
+    val linkedFappAppId: String? = null,
+) {
+    val canOpenApp: Boolean
+        get() = hasMainApp ||
+            !miniAppUrl.isNullOrBlank() ||
+            !menuButtonUrl.isNullOrBlank() ||
+            !mainAppShortName.isNullOrBlank() ||
+            boundApps.isNotEmpty() ||
+            !linkedFappAppId.isNullOrBlank()
+
+    val openAppLabel: String
+        get() = menuButtonText?.takeIf { it.isNotBlank() } ?: "打开应用"
+}
 
 data class ModelOption(
     val id: String,
@@ -574,6 +637,11 @@ data class MarketplaceItem(
     val verified: Boolean = false,
     val connected: Boolean = false,
     val authType: String = "none",
+    val kind: String = "connector", // "connector" | "plugin" | "agent" | "skill"
+    val slug: String = "",
+    val tagline: String = "",
+    val installs: Long = 0L,
+    val brandHex: String? = null,
 )
 
 data class MarketplaceConnection(
@@ -582,6 +650,17 @@ data class MarketplaceConnection(
     val name: String,
     val status: String = "connected",
 )
+
+data class MarketplaceCatalogBundle(
+    val apps: List<MarketplaceItem> = emptyList(),
+    val agents: List<MarketplaceItem> = emptyList(),
+    val skills: List<MarketplaceItem> = emptyList(),
+    val connections: List<MarketplaceConnection> = emptyList(),
+    val isOfflineBundled: Boolean = false,
+) {
+    val allItems: List<MarketplaceItem>
+        get() = apps + agents + skills
+}
 
 data class OAuthStartResult(
     val attemptId: String,
@@ -612,18 +691,277 @@ data class AppPreferences(
     val notificationsEnabled: Boolean = true,
     val phoneControlEnabled: Boolean = false,
     val phoneControlPolicy: PhoneRunPolicy = PhoneRunPolicy.ASK_EVERY_TIME,
+    val keepAwakeWhenLocked: Boolean = true,
     val proxy: ProxyConfig? = null,
 )
 
 data class StorageStats(
     val dbBytes: Long = 0L,
     val mediaCacheBytes: Long = 0L,
+    val appsBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val cachedChats: Int = 0,
 )
 
 // ============================================================================
-// Realtime Host Events (Section 18.2)
+// Desktop-Aligned Plugin System, MiniApps & Swipe Feed (v2.60.2 Parity)
+// ============================================================================
+
+enum class PluginOverlayMode {
+    FAPP_LOOPBACK,
+    MINIAPP_ONLINE,
+    HOSTED_WEB_GAME,
+    CODE_SCENE,
+}
+
+data class ActivePluginSession(
+    val title: String,
+    val url: String?,
+    val mode: PluginOverlayMode,
+    val appId: String? = null,
+    val sceneId: String? = null,
+    val botUsername: String? = null,
+    val shortName: String? = null,
+    val chatId: Long? = null,
+    val bridgeMode: String = "fabushi_host_v1", // "fabushi_host_v1" | "telegram_webapp" | "none"
+    val initData: String = "",
+    val uiSchemaJson: String? = null,
+    val webMcpBridgeJs: String? = null,
+    val controlsHint: String? = null,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val offlineFallback: Boolean = false,
+    val fallbackReason: String? = null,
+)
+
+data class InstalledPlugin(
+    val appId: String,
+    val slug: String,
+    val name: String,
+    val version: String,
+    val previousVersion: String? = null,
+    val description: String = "",
+    val category: String = "utilities",
+    val trustTier: String = "community",
+    val distributionKind: String = "fapp",
+    val status: String = "active",
+    val enabled: Boolean = true,
+    val hasRollback: Boolean = false,
+    val hasUi: Boolean = true,
+    val swipeFeedEligible: Boolean = false,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val controlsHint: String? = null,
+    val capabilities: List<String> = emptyList(),
+    val slashCommands: List<BotCommandItem> = emptyList(),
+    val aiToolNames: List<String> = emptyList(),
+    val sourceProtected: Boolean = false,
+    val paid: Boolean = false,
+    val priceSummary: String? = null,
+    val companionBotUsername: String? = null,
+    val isFlagship: Boolean = false,
+    val crashCount: Int = 0,
+    val quarantineReason: String? = null,
+    val hostedLaunchUrl: String? = null,
+    val bridgeMode: String = "fabushi_host_v1",
+)
+
+data class PluginCatalogItem(
+    val appId: String,
+    val slug: String,
+    val name: String,
+    val version: String,
+    val description: String = "",
+    val category: String = "utilities",
+    val trustTier: String = "community",
+    val distributionKind: String = "fapp",
+    val installCount: Long = 0L,
+    val isInstalled: Boolean = false,
+    val installedVersion: String? = null,
+    val hasUi: Boolean = true,
+    val swipeFeedEligible: Boolean = false,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val controlsHint: String? = null,
+    val hostedLaunchUrl: String? = null,
+    val coverUrl: String? = null,
+    val publisherName: String? = null,
+    val domainVerified: Boolean = false,
+    val sourceProtected: Boolean = false,
+    val paid: Boolean = false,
+    val priceSummary: String? = null,
+)
+
+data class PluginArchivePreview(
+    val appId: String,
+    val slug: String,
+    val name: String,
+    val version: String,
+    val description: String = "",
+    val packageKind: String = "fapp",
+    val sourceFormat: String = "zip",
+    val trustTier: String = "community",
+    val isUpgrade: Boolean = false,
+    val previousVersion: String? = null,
+    val requiresPermissionApproval: Boolean = false,
+    val requestedCapabilities: List<String> = emptyList(),
+    val addedCapabilities: List<String> = emptyList(),
+    val removedCapabilities: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
+    val skillsCount: Int = 0,
+    val mcpCount: Int = 0,
+    val automationsCount: Int = 0,
+    val hasUi: Boolean = true,
+)
+
+data class PluginLaunchInfo(
+    val appId: String,
+    val name: String,
+    val version: String,
+    val distributionKind: String = "fapp",
+    val launchUrl: String? = null,
+    val baseOrigin: String? = null,
+    val bridgeMode: String = "fabushi_host_v1",
+    val hasUi: Boolean = true,
+    val uiSchemaJson: String? = null,
+    val controlsHint: String? = null,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val sourceProtected: Boolean = false,
+    val companionBotUsername: String? = null,
+    val webMcpBridgeJs: String? = null,
+)
+
+data class MiniAppLaunchResult(
+    val launchMode: String = "web_view",
+    val webAppUrl: String? = null,
+    val appTitle: String = "",
+    val botUsername: String = "",
+    val shortName: String = "",
+    val appId: String? = null,
+    val chatId: Long? = null,
+    val initData: String = "",
+    val uiSchemaJson: String? = null,
+    val offlineFallback: Boolean = false,
+    val fallbackReason: String? = null,
+    val webMcpBridgeJs: String? = null,
+)
+
+data class SwipeFeedItem(
+    val id: String,
+    val sourceKind: String, // "installed_plugin" | "catalog_plugin" | "hosted_web_game" | "code_scene"
+    val appId: String? = null,
+    val sceneId: String? = null,
+    val slug: String = "",
+    val title: String,
+    val description: String = "",
+    val version: String = "",
+    val category: String = "scene3d",
+    val distributionKind: String = "fapp",
+    val installed: Boolean = false,
+    val launchUrl: String? = null,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val controlsHint: String? = null,
+    val coverUrl: String? = null,
+    val likeCount: Long = 0L,
+    val bookmarkCount: Long = 0L,
+    val viewerLiked: Boolean = false,
+    val viewerBookmarked: Boolean = false,
+    val authorName: String? = null,
+    val authorBotId: Long? = null,
+    val companionBotUsername: String? = null,
+)
+
+data class SceneComment(
+    val commentId: String,
+    val authorName: String,
+    val content: String,
+    val createdAtMs: Long = 0L,
+)
+
+// ============================================================================
+// Hermes Bot Inspector (SOUL.md / MEMORY.md / Skills / Toolsets / Approvals / Activity)
+// ============================================================================
+
+data class BotSoulDoc(
+    val botId: Long? = null,
+    val personaName: String = "",
+    val content: String = "",
+    val systemPrompt: String? = null,
+    val welcomeMessage: String? = null,
+    val model: String? = null,
+)
+
+data class BotMemoryDoc(
+    val memoryMarkdown: String = "",
+    val userMarkdown: String = "",
+    val entriesCount: Int = 0,
+)
+
+data class BotSkillItem(
+    val name: String,
+    val description: String = "",
+    val category: String = "",
+    val content: String = "",
+    val enabled: Boolean = true,
+    val approved: Boolean = true,
+)
+
+data class BotToolsetItem(
+    val name: String,
+    val label: String = name,
+    val description: String = "",
+    val enabled: Boolean = true,
+    val toolCount: Int = 0,
+)
+
+data class HermesApprovalItem(
+    val approvalId: String,
+    val sessionId: String = "",
+    val toolName: String = "",
+    val commandPreview: String = "",
+    val reason: String = "",
+    val riskLevel: String = "medium",
+    val status: String = "pending",
+    val createdAtMs: Long = 0L,
+)
+
+data class ActivityStepItem(
+    val eventId: String,
+    val kind: String,
+    val title: String,
+    val detail: String = "",
+    val status: String = "completed",
+    val statusTone: String = "completed",
+    val statusLabel: String = "",
+    val sourceRef: String? = null,
+    val createdAtMs: Long = 0L,
+    val timestampLabel: String = "",
+)
+
+data class ActivityTopicSummary(
+    val topicId: String,
+    val botId: String,
+    val kind: String = "chat",
+    val title: String,
+    val summary: String = "",
+    val preview: String = "",
+    val status: String = "completed",
+    val statusTone: String = "completed",
+    val statusLabel: String = "",
+    val icon: String = "general",
+    val dayBucket: String = "",
+    val isScheduled: Boolean = false,
+    val isSynthetic: Boolean = false,
+    val stepCount: Int = 0,
+    val steps: List<ActivityStepItem> = emptyList(),
+    val clipboardText: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
+// ============================================================================
+// Realtime Host Events (Section 18.2 + Desktop v2.60.2 Events)
 // ============================================================================
 
 sealed class HostEvent {
@@ -698,6 +1036,58 @@ sealed class HostEvent {
     data class ComputerCommandCancelled(
         val commandId: String,
         val computerId: String,
+    ) : HostEvent()
+
+    data class BotActivityChanged(
+        val chatId: Long,
+        val botUserId: Long,
+        val state: String,
+        val detail: String? = null,
+    ) : HostEvent()
+
+    data class AgentFloorChanged(
+        val chatId: Long,
+        val currentSpeaker: String?,
+        val queuedCount: Int,
+        val loopHops: Int,
+    ) : HostEvent()
+
+    data class AgentHandoff(
+        val chatId: Long,
+        val fromAgent: String,
+        val toAgent: String,
+        val hop: Int,
+        val maxHops: Int,
+    ) : HostEvent()
+
+    data class MiniAppWebMcpCommand(
+        val commandJson: JSONObject,
+    ) : HostEvent()
+
+    data class MiniAppControlStatus(
+        val botUsername: String,
+        val shortName: String,
+        val chatId: Long,
+        val botUserId: Long,
+        val appTitle: String,
+        val mode: String,
+        val statusText: String,
+        val activeTool: String? = null,
+    ) : HostEvent()
+
+    data class CallbackQueryAnswered(
+        val queryId: String,
+        val chatId: Long,
+        val messageId: Long,
+        val text: String? = null,
+        val showAlert: Boolean = false,
+        val url: String? = null,
+    ) : HostEvent()
+
+    data class SceneBridgeEvent(
+        val sceneId: String,
+        val kind: String,
+        val payloadJson: JSONObject,
     ) : HostEvent()
 
     data class WsAck(

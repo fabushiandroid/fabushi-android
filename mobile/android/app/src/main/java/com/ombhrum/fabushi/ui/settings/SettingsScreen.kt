@@ -38,9 +38,12 @@ import com.ombhrum.fabushi.AndroidUpdateUiState
 import com.ombhrum.fabushi.AndroidUpdateViewModel
 import com.ombhrum.fabushi.model.AuthUiState
 import com.ombhrum.fabushi.model.SettingsSection
+import com.ombhrum.fabushi.ui.tasks.TasksScreen
 import com.ombhrum.fabushi.viewmodel.AppViewModel
+import com.ombhrum.fabushi.viewmodel.PluginsViewModel
 import com.ombhrum.fabushi.viewmodel.SettingsUiState
 import com.ombhrum.fabushi.viewmodel.SettingsViewModel
+import com.ombhrum.fabushi.viewmodel.TasksViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,12 +52,16 @@ import java.util.Locale
 fun SettingsScreen(
     appViewModel: AppViewModel,
     settingsViewModel: SettingsViewModel,
+    pluginsViewModel: PluginsViewModel,
+    tasksViewModel: TasksViewModel,
     updateViewModel: AndroidUpdateViewModel,
+    onOpenPlugin: (String) -> Unit,
     onOpenBotChat: (String) -> Unit,
     onCreateBotClick: () -> Unit,
 ) {
     val authState by appViewModel.uiState.collectAsState()
     val state by settingsViewModel.uiState.collectAsState()
+    val pluginsState by pluginsViewModel.uiState.collectAsState()
     val updateState by updateViewModel.state.collectAsState()
     val phoneEnabled by appViewModel.phoneControl.enabled.collectAsState()
     val driverStatus by appViewModel.phoneControl.driverStatus.collectAsState()
@@ -73,11 +80,13 @@ fun SettingsScreen(
         SettingsSection.OVERVIEW -> SettingsOverviewContent(
             authState = authState,
             state = state,
+            installedPluginCount = pluginsState.installedPlugins.size,
             updateState = updateState,
             phoneEnabled = phoneEnabled,
             phoneReady = driverStatus.accessibilityEnabled && driverStatus.serviceConnected,
             pendingPhoneCount = pendingPhoneApprovals.size,
             onSelectSection = settingsViewModel::selectSection,
+            onRequestAuth = { appViewModel.openAuthModal("登录 Fabushi 同步消息、插件与云端机器人") },
             onSwitchAccount = appViewModel::switchAccount,
             onRemoveAccount = appViewModel::removeAccount,
             onAddAccountLogin = { u, p, code -> appViewModel.login(u, p, code) },
@@ -115,6 +124,7 @@ fun SettingsScreen(
             state = state,
             onBack = backToOverview,
             onNotificationsChange = settingsViewModel::updateNotifications,
+            onKeepAwakeChange = settingsViewModel::updateKeepAwakeWhenLocked,
             onClearCache = { settingsViewModel.clearCache(includeMedia = true) },
             onSetEndpoint = appViewModel::setEndpoint,
             onUpdateProxy = settingsViewModel::updateProxy,
@@ -128,6 +138,18 @@ fun SettingsScreen(
             appViewModel = appViewModel,
             settingsViewModel = settingsViewModel,
             onBack = backToOverview,
+        )
+        SettingsSection.PLUGINS_MANAGER -> SettingsPluginsScreen(
+            pluginsViewModel = pluginsViewModel,
+            onBack = backToOverview,
+            onOpenPlugin = onOpenPlugin,
+            onOpenBotChat = onOpenBotChat,
+            onShowMessage = appViewModel::showToast,
+        )
+        SettingsSection.SCHEDULED_TASKS -> TasksScreen(
+            viewModel = tasksViewModel,
+            onBack = backToOverview,
+            onShowMessage = appViewModel::showToast,
         )
         SettingsSection.DISCOVER_CONNECTORS -> DiscoverConnectorsScreen(
             settingsViewModel = settingsViewModel,
@@ -151,11 +173,13 @@ fun SettingsScreen(
 private fun SettingsOverviewContent(
     authState: AuthUiState,
     state: SettingsUiState,
+    installedPluginCount: Int,
     updateState: AndroidUpdateUiState,
     phoneEnabled: Boolean,
     phoneReady: Boolean,
     pendingPhoneCount: Int,
     onSelectSection: (SettingsSection) -> Unit,
+    onRequestAuth: () -> Unit,
     onSwitchAccount: (String) -> Unit,
     onRemoveAccount: (String) -> Unit,
     onAddAccountLogin: (String, String, String?) -> Unit,
@@ -184,31 +208,57 @@ private fun SettingsOverviewContent(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 1.dp,
-                modifier = Modifier.fillMaxWidth().clickable { onSelectSection(SettingsSection.PROFILE_ACCOUNTS) },
-            ) {
-                Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val displayName = profile?.displayName ?: "Fabushi 用户"
-                    Box(
-                        modifier = Modifier.size(54.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(displayName.take(1).uppercase(Locale.ROOT), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        val handle = profile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: authState.serverUrl
-                        Text(handle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        profile?.bio?.takeIf { it.isNotBlank() }?.let { bio ->
-                            Text(bio, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!authState.isAuthenticated) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier.size(52.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("法", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("访客模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("登录后解锁云端消息、同步插件与机器人", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Button(onClick = onRequestAuth, shape = RoundedCornerShape(10.dp)) {
+                            Text("登录")
                         }
                     }
-                    TextButton(onClick = { showAccountSheet = true }, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("切换账号")
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth().clickable { onSelectSection(SettingsSection.PROFILE_ACCOUNTS) },
+                ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val displayName = profile?.displayName ?: "Fabushi 用户"
+                        Box(
+                            modifier = Modifier.size(54.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(displayName.take(1).uppercase(Locale.ROOT), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            val handle = profile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: authState.serverUrl
+                            Text(handle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            profile?.bio?.takeIf { it.isNotBlank() }?.let { bio ->
+                                Text(bio, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        TextButton(onClick = { showAccountSheet = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("切换账号")
+                        }
                     }
                 }
             }
@@ -239,7 +289,24 @@ private fun SettingsOverviewContent(
                 )
             }
 
-            SettingsGroupCard(title = "机器人与本机能力") {
+            SettingsGroupCard(title = "插件、机器人与本机能力") {
+                SettingsNavRow(
+                    icon = Icons.Rounded.Build,
+                    iconTint = Color(0xFF5856D6),
+                    title = "插件与扩展管理",
+                    subtitle = "导入 .zip/.tar.gz/.fapp、回滚、云同步与 MCP",
+                    trailingValue = if (installedPluginCount > 0) "$installedPluginCount 个已装" else null,
+                    onClick = { onSelectSection(SettingsSection.PLUGINS_MANAGER) },
+                )
+                SettingsDivider()
+                SettingsNavRow(
+                    icon = Icons.Rounded.Refresh,
+                    iconTint = Color(0xFF34C759),
+                    title = "定时任务与工作流",
+                    subtitle = "管理机器人定时任务、Dry-Run 预览与人工审批",
+                    onClick = { onSelectSection(SettingsSection.SCHEDULED_TASKS) },
+                )
+                SettingsDivider()
                 SettingsNavRow(
                     icon = Icons.Rounded.Star,
                     iconTint = Color(0xFFAF52DE),
@@ -290,14 +357,16 @@ private fun SettingsOverviewContent(
                     trailingValue = updatePhaseBadge(updateState),
                     onClick = onCheckOrInstallUpdate,
                 )
-                SettingsDivider()
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { showLogoutDialog = true }.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconBadge(Icons.AutoMirrored.Rounded.ExitToApp, MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.width(12.dp))
-                    Text("退出登录", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Medium)
+                if (authState.isAuthenticated) {
+                    SettingsDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { showLogoutDialog = true }.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconBadge(Icons.AutoMirrored.Rounded.ExitToApp, MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(12.dp))
+                        Text("退出登录", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Medium)
+                    }
                 }
             }
             Spacer(Modifier.height(20.dp))
@@ -348,7 +417,7 @@ private fun AboutUpdateSubPage(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Fabushi Android", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text("版本：v${updateState.currentVersion} (${updateState.currentVersionCode})", style = MaterialTheme.typography.bodyMedium)
-                Text("内核架构：Desktop Single Kernel (v3.0.0)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("内核架构：Desktop Single Kernel (v3.1.0 · Desktop v2.60.2)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (authState.serverUrl.isNotBlank()) {
                     Text("当前节点：${authState.serverUrl}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -363,8 +432,10 @@ private fun AboutUpdateSubPage(
                 Button(onClick = onCheckOrInstallUpdate, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp)) {
                     Text(if (updateState.phase == AndroidUpdatePhase.AVAILABLE) "下载并安装 v${updateState.availableVersion}" else "检查更新")
                 }
-                OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp)) {
-                    Text("退出登录", color = MaterialTheme.colorScheme.error)
+                if (authState.isAuthenticated) {
+                    OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp)) {
+                        Text("退出登录", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }

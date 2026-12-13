@@ -1,5 +1,7 @@
 package com.ombhrum.fabushi.ui.chats
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,8 +43,12 @@ import java.util.Locale
 private val QuickReactions = listOf("👍", "❤️", "🔥", "🎉", "🤔", "🙏")
 
 /**
- * Clean Telegram iOS unified conversation screen for humans, groups, channels, and Fabushi AI bots.
- * Driven 100% by Rust `WsTransport` + `ClientSyncCoordinator` via [ChatsViewModel].
+ * Clean Telegram/Desktop-aligned unified conversation screen for humans, groups, channels, and Fabushi AI bots.
+ * Includes:
+ * - Bot Open App entry in Top Bar + Composer Menu Button + Bot Inspector + Inline `web_app` buttons
+ * - Live Bot Activity header status + Inline Hermes Tool Approval cards + ReplyKeyboardMarkup
+ * - Full Inline Keyboard dispatch (`web_app`, `url`, `copy_text`, `switch_inline_query`, `callback_data`)
+ * - Message forwarding, Side-Chat history/delete, Voice Notes, and Desktop v2.48/v2.57 Bot Inspector.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -50,6 +56,12 @@ fun ChatDetailScreen(
     viewModel: ChatsViewModel,
     showBackButton: Boolean,
     onBack: () -> Unit,
+    pluginSlashCommands: List<BotCommandItem> = emptyList(),
+    onOpenBotApp: (ChatSummary, BotSummary?) -> Unit = { _, _ -> },
+    onOpenOfflineFapp: (appId: String, title: String) -> Unit = { _, _ -> },
+    onOpenBoundApp: (botUsername: String, shortName: String, url: String?, title: String) -> Unit = { _, _, _, _ -> },
+    onOpenWebAppUrl: (title: String, url: String) -> Unit = { _, _ -> },
+    onOpenScheduledTasks: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
 ) {
     BackHandler(enabled = showBackButton, onBack = onBack)
@@ -62,14 +74,20 @@ fun ChatDetailScreen(
 
     val chat = state.activeChat
     val chatId = state.activeChatId ?: return
-    val isBot = chat?.isBot == true
+    val isBot = chat?.isBot == true || state.activeBot != null
+    val canOpenApp = (chat?.canOpenApp == true) || (state.activeBot?.canOpenApp == true)
+    val openAppLabel = state.activeBot?.openAppLabel?.takeIf { it.isNotBlank() }
+        ?: chat?.openAppLabel
+        ?: "打开应用"
     val typingActive = state.typingUsers[chatId].orEmpty().isNotEmpty()
+    val liveBotStatus = state.botActivityStatus[chatId]
 
     var showSearchBar by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showPollCreator by remember { mutableStateOf(false) }
     var showSideChatsSheet by remember { mutableStateOf(false) }
     var contextMessage by remember { mutableStateOf<MessageRecord?>(null) }
+    var forwardingMessage by remember { mutableStateOf<MessageRecord?>(null) }
     var viewingMedia by remember { mutableStateOf<Triple<String, String, String>?>(null) } // title, mime, localPath
 
     val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -99,6 +117,37 @@ fun ChatDetailScreen(
         }
     }
 
+    val latestReplyKeyboard = remember(state.messages, state.activeSideChatId) {
+        if (state.activeSideChatId != null) emptyList()
+        else state.messages.lastOrNull { it.replyKeyboard.isNotEmpty() }?.replyKeyboard.orEmpty()
+    }
+
+    val handleInlineButton: (Long, InlineButton) -> Unit = { msgId, btn ->
+        when {
+            !btn.webAppUrl.isNullOrBlank() -> onOpenWebAppUrl(btn.text, btn.webAppUrl)
+            !btn.url.isNullOrBlank() -> {
+                val u = btn.url
+                if (u.startsWith("fabushi://", ignoreCase = true) || u.startsWith("fabushi-app://", ignoreCase = true)) {
+                    onOpenWebAppUrl(btn.text, u)
+                } else {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }.onFailure { onShowMessage("无法打开链接: $u") }
+                }
+            }
+            !btn.copyText.isNullOrBlank() -> {
+                clipboard.setText(AnnotatedString(btn.copyText))
+                onShowMessage("已复制: ${btn.copyText}")
+            }
+            !btn.switchInlineQuery.isNullOrBlank() -> {
+                val botUser = state.activeBot?.username?.takeIf { it.isNotBlank() } ?: chat?.username.orEmpty()
+                val prefill = if (botUser.isNotBlank()) "@$botUser ${btn.switchInlineQuery}" else btn.switchInlineQuery
+                viewModel.updateComposerText(prefill)
+            }
+            !btn.callbackData.isNullOrBlank() -> viewModel.sendInlineCallback(msgId, btn.callbackData)
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -106,7 +155,7 @@ fun ChatDetailScreen(
                 .background(ext.chatBackground)
                 .statusBarsPadding(),
         ) {
-            // Top Bar
+            // Top Bar (Dot-style bot activity header + 1-tap Open App button)
             Surface(color = ext.cardSurface, tonalElevation = 0.dp) {
                 Column {
                     Row(
@@ -153,6 +202,7 @@ fun ChatDetailScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 val subtitle = when {
+                                    !liveBotStatus.isNullOrBlank() -> liveBotStatus
                                     typingActive -> if (isBot) "正在思考回复..." else "正在输入..."
                                     state.activeSideChatId != null -> "子话题模式 · 点击切换"
                                     isBot -> "Fabushi 云端智能体"
@@ -162,11 +212,37 @@ fun ChatDetailScreen(
                                 Text(
                                     text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (typingActive) ext.accent else ext.secondaryText,
+                                    color = if (typingActive || !liveBotStatus.isNullOrBlank()) ext.accent else ext.secondaryText,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
+
+                        // Primary Bot App Launch Pill right in the Chat Top Bar!
+                        if (canOpenApp && chat != null) {
+                            Surface(
+                                onClick = { onOpenBotApp(chat, state.activeBot) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = ext.accent.copy(alpha = 0.14f),
+                                modifier = Modifier.padding(end = 4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = ext.accent, modifier = Modifier.size(14.dp))
+                                    Text(
+                                        text = if (openAppLabel.length <= 5) openAppLabel else "打开应用",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ext.accent,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+
                         if (isBot) {
                             IconButton(onClick = { showSideChatsSheet = true }) {
                                 Icon(Icons.Rounded.List, contentDescription = "子话题", tint = ext.accent)
@@ -316,7 +392,7 @@ fun ChatDetailScreen(
                             onLongClick = { contextMessage = msg },
                             onReactionClick = { emoji -> viewModel.toggleReaction(msg.messageId, emoji) },
                             onVotePoll = { msgId, optId -> viewModel.votePoll(msgId, listOf(optId)) },
-                            onInlineButtonClick = { msgId, data -> viewModel.sendInlineCallback(msgId, data) },
+                            onInlineButtonClick = handleInlineButton,
                             onOpenMedia = { m ->
                                 val fid = m.mediaFileId
                                 if (!fid.isNullOrBlank()) {
@@ -338,6 +414,98 @@ fun ChatDetailScreen(
                 }
             }
 
+            // Inline Hermes Tool Approval Cards (Desktop parity)
+            state.pendingApprovals.firstOrNull()?.let { approval ->
+                Surface(
+                    color = ext.cardSurface,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Security, contentDescription = null, tint = ext.warningOrange, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "工具调用审批 · ${approval.toolName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = ext.warningOrange.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    text = approval.riskLevel.uppercase(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.warningOrange,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (approval.commandPreview.isNotBlank()) {
+                            Text(
+                                text = approval.commandPreview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.secondaryText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.decideApproval(approval.approvalId, approved = false) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("拒绝", color = ext.dangerRed) }
+                            Button(
+                                onClick = { viewModel.decideApproval(approval.approvalId, approved = true) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("批准执行") }
+                        }
+                    }
+                }
+            }
+
+            // ReplyKeyboardMarkup quick-reply bar
+            if (latestReplyKeyboard.isNotEmpty()) {
+                Surface(color = ext.cardSurface, modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        latestReplyKeyboard.take(3).forEach { row ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                row.forEach { label ->
+                                    FilledTonalButton(
+                                        onClick = { viewModel.sendQuickText(label) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Composer
             ChatComposer(
                 text = state.composerText,
@@ -348,6 +516,9 @@ fun ChatDetailScreen(
                 editing = state.editingMessage,
                 inlineResults = state.inlineResults,
                 sending = state.sending,
+                canOpenApp = canOpenApp,
+                openAppLabel = openAppLabel,
+                pluginSlashCommands = pluginSlashCommands,
                 onTextChange = viewModel::updateComposerText,
                 onSend = { viewModel.sendCurrentComposer() },
                 onClearReplyOrEdit = viewModel::clearReplyOrEdit,
@@ -358,6 +529,15 @@ fun ChatDetailScreen(
                     if (botId != null) viewModel.setBotModel(botId, modelId)
                 },
                 onInlineQuery = viewModel::queryBotInline,
+                onOpenBotApp = {
+                    if (chat != null) onOpenBotApp(chat, state.activeBot)
+                },
+                onSendVoiceNote = { filePath, fileName ->
+                    viewModel.sendMedia(filePath, fileName, "audio/mp4")
+                },
+                onOpenBotInspector = { showInfoSheet = true },
+                onOpenScheduledTasks = onOpenScheduledTasks,
+                onShowMessage = onShowMessage,
             )
         }
 
@@ -373,7 +553,7 @@ fun ChatDetailScreen(
         }
     }
 
-    // Message context actions sheet
+    // Message context actions sheet (includes Forward)
     contextMessage?.let { msg ->
         ModalBottomSheet(onDismissRequest = { contextMessage = null }) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
@@ -400,6 +580,13 @@ fun ChatDetailScreen(
                     headlineContent = { Text("回复") },
                     modifier = Modifier.clickable {
                         viewModel.startReply(msg)
+                        contextMessage = null
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("转发") },
+                    modifier = Modifier.clickable {
+                        forwardingMessage = msg
                         contextMessage = null
                     },
                 )
@@ -438,6 +625,28 @@ fun ChatDetailScreen(
         }
     }
 
+    // Forward target chat picker
+    forwardingMessage?.let { msg ->
+        ModalBottomSheet(onDismissRequest = { forwardingMessage = null }) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("选择转发目标对话", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 6.dp))
+                state.chats.filter { it.chatId != chatId }.take(15).forEach { target ->
+                    ListItem(
+                        headlineContent = { Text(target.title, maxLines = 1) },
+                        supportingContent = { target.username?.let { Text("@$it") } },
+                        modifier = Modifier.clickable {
+                            viewModel.forwardMessage(msg.messageId, target.chatId)
+                            forwardingMessage = null
+                        },
+                    )
+                }
+            }
+        }
+    }
+
     // Poll Creator Sheet
     if (showPollCreator) {
         PollCreatorSheet(
@@ -449,7 +658,7 @@ fun ChatDetailScreen(
         )
     }
 
-    // Bot Side Chats Sheet
+    // Bot Side Chats Sheet (with delete support)
     if (showSideChatsSheet) {
         var newTopicTitle by remember { mutableStateOf("") }
         ModalBottomSheet(onDismissRequest = { showSideChatsSheet = false }) {
@@ -484,6 +693,11 @@ fun ChatDetailScreen(
                 state.sideChats.forEach { thread ->
                     ListItem(
                         headlineContent = { Text(thread.title) },
+                        trailingContent = {
+                            IconButton(onClick = { viewModel.deleteSideChat(thread.threadId) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "删除子话题", tint = ext.dangerRed)
+                            }
+                        },
                         modifier = Modifier.clickable {
                             viewModel.selectSideChat(thread.threadId)
                             showSideChatsSheet = false
@@ -494,61 +708,71 @@ fun ChatDetailScreen(
         }
     }
 
-    // Compact Chat/Bot Info Sheet
+    // Bot Inspector Sheet (for Bot chats) OR Standard Chat Info Sheet (for Humans/Groups)
     if (showInfoSheet && chat != null) {
-        ModalBottomSheet(onDismissRequest = { showInfoSheet = false }) {
-            Column(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(
-                        modifier = Modifier.size(52.dp).clip(CircleShape).background(avatarColorForId(chat.chatId)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(chat.title.take(1).uppercase(), color = Color.White, style = MaterialTheme.typography.titleLarge)
+        if (isBot) {
+            BotInspectorSheet(
+                chat = chat,
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showInfoSheet = false },
+                onOpenBotApp = onOpenBotApp,
+                onOpenOfflineFapp = onOpenOfflineFapp,
+                onOpenBoundApp = onOpenBoundApp,
+                onOpenScheduledTasks = onOpenScheduledTasks,
+                onShowMessage = onShowMessage,
+            )
+        } else {
+            ModalBottomSheet(onDismissRequest = { showInfoSheet = false }) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(
+                            modifier = Modifier.size(52.dp).clip(CircleShape).background(avatarColorForId(chat.chatId)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(chat.title.take(1).uppercase(), color = Color.White, style = MaterialTheme.typography.titleLarge)
+                        }
+                        Column {
+                            Text(chat.title, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = chat.username?.let { "@$it" } ?: "ID ${chat.chatId}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.secondaryText,
+                            )
+                        }
                     }
-                    Column {
-                        Text(chat.title, style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = if (isBot) "云端托管机器人 · ${state.activeBot?.preferredModel ?: "默认模型"}"
-                            else chat.username?.let { "@$it" } ?: "ID ${chat.chatId}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ext.secondaryText,
-                        )
+                    if (state.members.isNotEmpty()) {
+                        Text("成员 (${state.members.size})", style = MaterialTheme.typography.labelMedium, color = ext.secondaryText)
+                        state.members.take(8).forEach { member ->
+                            Text("• ${member.displayName} (${member.role})", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
+                    HorizontalDivider(color = ext.divider)
+                    ListItem(
+                        headlineContent = { Text(if (chat.isMuted) "取消静音" else "静音此对话") },
+                        modifier = Modifier.clickable {
+                            viewModel.toggleMuteChat(chat.chatId, !chat.isMuted)
+                            showInfoSheet = false
+                        },
+                    )
+                    ListItem(
+                        headlineContent = { Text("清空聊天记录") },
+                        modifier = Modifier.clickable {
+                            viewModel.clearHistory(chat.chatId)
+                            showInfoSheet = false
+                        },
+                    )
+                    ListItem(
+                        headlineContent = { Text("删除对话", color = ext.dangerRed) },
+                        modifier = Modifier.clickable {
+                            showInfoSheet = false
+                            viewModel.deleteChat(chat.chatId)
+                        },
+                    )
                 }
-                state.activeBot?.description?.takeIf { it.isNotBlank() }?.let { desc ->
-                    Text(desc, style = MaterialTheme.typography.bodySmall, color = ext.secondaryText)
-                }
-                if (state.members.isNotEmpty()) {
-                    Text("成员 (${state.members.size})", style = MaterialTheme.typography.labelMedium, color = ext.secondaryText)
-                    state.members.take(8).forEach { member ->
-                        Text("• ${member.displayName} (${member.role})", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                HorizontalDivider(color = ext.divider)
-                ListItem(
-                    headlineContent = { Text(if (chat.isMuted) "取消静音" else "静音此对话") },
-                    modifier = Modifier.clickable {
-                        viewModel.toggleMuteChat(chat.chatId, !chat.isMuted)
-                        showInfoSheet = false
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("清空聊天记录") },
-                    modifier = Modifier.clickable {
-                        viewModel.clearHistory(chat.chatId)
-                        showInfoSheet = false
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("删除对话", color = ext.dangerRed) },
-                    modifier = Modifier.clickable {
-                        showInfoSheet = false
-                        viewModel.deleteChat(chat.chatId)
-                    },
-                )
             }
         }
     }
@@ -562,7 +786,7 @@ private fun MessageBubble(
     onLongClick: () -> Unit,
     onReactionClick: (String) -> Unit,
     onVotePoll: (Long, Int) -> Unit,
-    onInlineButtonClick: (Long, String) -> Unit,
+    onInlineButtonClick: (Long, InlineButton) -> Unit,
     onOpenMedia: (MessageRecord) -> Unit,
 ) {
     val ext = LocalFabushiColors.current
@@ -625,8 +849,9 @@ private fun MessageBubble(
                         shape = RoundedCornerShape(10.dp),
                         color = ext.accent.copy(alpha = 0.12f),
                     ) {
+                        val icon = if (message.mediaType == "voice") "🎙" else "📎"
                         Text(
-                            text = "📎 ${message.fileName ?: message.mediaType}",
+                            text = "$icon ${message.fileName ?: message.mediaType}",
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.accent,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -703,7 +928,7 @@ private fun MessageBubble(
             }
         }
 
-        // Bot Inline Keyboard buttons
+        // Bot Inline Keyboard buttons (callback, web_app, url, copy_text, switch_inline_query)
         if (message.inlineKeyboard.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Column(
@@ -714,14 +939,17 @@ private fun MessageBubble(
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                         row.forEach { btn ->
                             FilledTonalButton(
-                                onClick = {
-                                    btn.callbackData?.let { data -> onInlineButtonClick(message.messageId, data) }
-                                },
+                                onClick = { onInlineButtonClick(message.messageId, btn) },
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             ) {
-                                Text(btn.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val suffix = when {
+                                    !btn.webAppUrl.isNullOrBlank() -> " ↗"
+                                    !btn.url.isNullOrBlank() -> " ↗"
+                                    else -> ""
+                                }
+                                Text("${btn.text}$suffix", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

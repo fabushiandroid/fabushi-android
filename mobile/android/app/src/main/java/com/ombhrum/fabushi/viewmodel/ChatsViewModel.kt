@@ -26,12 +26,14 @@ data class ChatsUiState(
     val isRefreshing: Boolean = false,
     // Active conversation state
     val activeChatId: Long? = null,
+    val activeBotProfile: BotSummary? = null,
     val messages: List<MessageRecord> = emptyList(),
     val hasMoreMessages: Boolean = false,
     val loadingMessages: Boolean = false,
     val pinnedMessages: List<PinnedMessage> = emptyList(),
     val members: List<ChatMember> = emptyList(),
     val typingUsers: Map<Long, Set<Long>> = emptyMap(),
+    val botActivityStatus: Map<Long, String> = emptyMap(),
     val replyToMessage: MessageRecord? = null,
     val editingMessage: MessageRecord? = null,
     val composerText: String = "",
@@ -43,6 +45,15 @@ data class ChatsUiState(
     val sideChats: List<SideChatThread> = emptyList(),
     val activeSideChatId: String? = null,
     val sideChatMessages: List<SideChatMessage> = emptyList(),
+    // Hermes Bot Inspector & Approvals & Activity Timeline (Desktop v2.48 / v2.57)
+    val botSoul: BotSoulDoc? = null,
+    val botMemory: BotMemoryDoc? = null,
+    val botSkills: List<BotSkillItem> = emptyList(),
+    val botToolsets: List<BotToolsetItem> = emptyList(),
+    val pendingApprovals: List<HermesApprovalItem> = emptyList(),
+    val activityTopics: List<ActivityTopicSummary> = emptyList(),
+    val activityFilter: String = "all",
+    val inspectorLoading: Boolean = false,
     val openCreateBotRequested: Boolean = false,
     val errorMessage: String? = null,
     val statusMessage: String? = null,
@@ -53,11 +64,58 @@ data class ChatsUiState(
     val activeBot: BotSummary?
         get() {
             val chat = activeChat ?: return null
-            if (!chat.isBot) return null
-            return bots.firstOrNull {
+            if (!chat.isBot && activeBotProfile == null) return null
+            val listed = bots.firstOrNull {
                 (chat.peerUserId != null && it.botId == chat.peerUserId) ||
+                    (it.companionChatId == chat.chatId) ||
                     (!chat.username.isNullOrBlank() && it.username.equals(chat.username, ignoreCase = true))
             }
+            val prof = activeBotProfile?.takeIf { it.botId != 0L || it.username.isNotBlank() }
+            val base = when {
+                prof != null && listed != null -> listed.copy(
+                    botId = if (prof.botId != 0L) prof.botId else listed.botId,
+                    username = prof.username.ifBlank { listed.username },
+                    displayName = prof.displayName.ifBlank { listed.displayName },
+                    description = prof.description.ifBlank { listed.description },
+                    preferredModel = prof.preferredModel ?: listed.preferredModel,
+                    miniAppUrl = prof.miniAppUrl ?: listed.miniAppUrl,
+                    menuButtonType = prof.menuButtonType ?: listed.menuButtonType,
+                    menuButtonText = prof.menuButtonText ?: listed.menuButtonText,
+                    menuButtonUrl = prof.menuButtonUrl ?: listed.menuButtonUrl,
+                    hasMainApp = prof.hasMainApp || listed.hasMainApp,
+                    mainAppShortName = prof.mainAppShortName ?: listed.mainAppShortName,
+                    commands = prof.commands.ifEmpty { listed.commands },
+                    boundApps = prof.boundApps.ifEmpty { listed.boundApps },
+                    linkedFappAppId = prof.linkedFappAppId ?: listed.linkedFappAppId,
+                )
+                prof != null -> prof
+                else -> listed
+            }
+            if (base != null) {
+                return base.copy(
+                    menuButtonType = base.menuButtonType ?: chat.menuButtonType,
+                    menuButtonText = base.menuButtonText ?: chat.menuButtonText,
+                    menuButtonUrl = base.menuButtonUrl ?: chat.menuButtonUrl,
+                    hasMainApp = base.hasMainApp || chat.hasMiniApp,
+                    mainAppShortName = base.mainAppShortName ?: chat.botShortName,
+                    miniAppUrl = base.miniAppUrl ?: chat.menuButtonUrl,
+                    linkedFappAppId = base.linkedFappAppId ?: chat.linkedFappAppId,
+                )
+            }
+            return BotSummary(
+                botId = chat.peerUserId ?: chat.chatId,
+                username = chat.username.orEmpty(),
+                displayName = chat.title,
+                preferredModel = chat.preferredModel,
+                miniAppUrl = chat.menuButtonUrl,
+                companionChatId = chat.chatId,
+                menuButtonType = chat.menuButtonType,
+                menuButtonText = chat.menuButtonText,
+                menuButtonUrl = chat.menuButtonUrl,
+                hasMainApp = chat.hasMiniApp,
+                mainAppShortName = chat.botShortName,
+                linkedFappAppId = chat.linkedFappAppId,
+            )
         }
 
     val filteredChats: List<ChatSummary>
@@ -88,7 +146,7 @@ data class ChatsUiState(
 
 /**
  * Unified Humans + Bots chat list and conversation ViewModel backed 100% by Rust [KernelClient]
- * (`sync.cachedSnapshot`, `chats.*`, `messages.*`, `bots.*`, `resilience.draft*`, and `HostEvent`s).
+ * (`sync.cachedSnapshot`, `chats.*`, `messages.*`, `bots.*`, `hermes.*`, `activity.*`, `resilience.draft*`).
  */
 class ChatsViewModel(
     private val client: KernelClient,
@@ -106,6 +164,12 @@ class ChatsViewModel(
         eventsJob = scope.launch {
             client.events.collect { handleHostEvent(it) }
         }
+    }
+
+    /** Clears conversation state on account switch / logout so stale account data never leaks. */
+    fun resetForAccountSwitch() {
+        draftSaveJob?.cancel()
+        _uiState.value = ChatsUiState()
     }
 
     /** Instant startup hydration from Rust `LocalStore`, then server refresh. */
@@ -174,9 +238,11 @@ class ChatsViewModel(
         draftSaveJob?.cancel()
         scope.launch {
             val savedDraft = client.draftLoad(chatId).getOrNull().orEmpty()
+            val targetChat = _uiState.value.chats.firstOrNull { it.chatId == chatId }
             _uiState.update {
                 it.copy(
                     activeChatId = chatId,
+                    activeBotProfile = null,
                     messages = emptyList(),
                     hasMoreMessages = false,
                     loadingMessages = true,
@@ -190,6 +256,12 @@ class ChatsViewModel(
                     sideChats = emptyList(),
                     activeSideChatId = null,
                     sideChatMessages = emptyList(),
+                    botSoul = null,
+                    botMemory = null,
+                    botSkills = emptyList(),
+                    botToolsets = emptyList(),
+                    pendingApprovals = emptyList(),
+                    activityTopics = emptyList(),
                     errorMessage = null,
                 )
             }
@@ -203,14 +275,36 @@ class ChatsViewModel(
             val liveRes = client.listMessages(chatId, cacheOnly = false)
             val pinned = client.listPinned(chatId).getOrDefault(emptyList())
             val sideChats = client.listSideChats(chatId).getOrDefault(emptyList())
+            val latestMsgId = liveRes.getOrNull()?.messages?.maxOfOrNull { it.messageId }
+            if (latestMsgId != null && latestMsgId > 0L) {
+                client.markChatRead(chatId, latestMsgId)
+            }
+
+            // Enrich Bot Profile, Approvals & Activity for bot chats (crucial for @fabushi_bot / public bots!)
+            val chat = _uiState.value.chats.firstOrNull { it.chatId == chatId } ?: targetChat
+            var resolvedProfile: BotSummary? = null
+            var approvals: List<HermesApprovalItem> = emptyList()
+            if (chat?.isBot == true) {
+                resolvedProfile = when {
+                    !chat.username.isNullOrBlank() -> client.botProfile(username = chat.username).getOrNull()
+                    chat.peerUserId != null -> client.botProfile(botId = chat.peerUserId).getOrNull()
+                    else -> null
+                }
+                val botId = resolvedProfile?.botId ?: chat.peerUserId
+                approvals = client.hermesListApprovals(botId).getOrDefault(emptyList())
+                    .filter { it.status.equals("pending", ignoreCase = true) }
+            }
+
             if (_uiState.value.activeChatId == chatId) {
                 _uiState.update { st ->
                     st.copy(
                         loadingMessages = false,
+                        activeBotProfile = resolvedProfile ?: st.activeBotProfile,
                         messages = liveRes.getOrNull()?.messages ?: st.messages,
                         hasMoreMessages = liveRes.getOrNull()?.hasMore ?: st.hasMoreMessages,
                         pinnedMessages = pinned,
                         sideChats = sideChats,
+                        pendingApprovals = approvals,
                         errorMessage = liveRes.exceptionOrNull()?.message,
                         chats = st.chats.map { c -> if (c.chatId == chatId) c.copy(unreadCount = 0) else c },
                     )
@@ -549,6 +643,11 @@ class ChatsViewModel(
                 _uiState.update { st ->
                     st.copy(
                         bots = st.bots.map { if (it.botId == botId) updated else it },
+                        activeBotProfile = if (st.activeBotProfile?.botId == botId) {
+                            st.activeBotProfile.copy(preferredModel = updated.preferredModel)
+                        } else {
+                            st.activeBotProfile
+                        },
                         statusMessage = "模型已切换为 $preferredModel",
                     )
                 }
@@ -635,15 +734,193 @@ class ChatsViewModel(
     }
 
     fun selectSideChat(threadId: String?) {
+        val chatId = _uiState.value.activeChatId
         _uiState.update { it.copy(activeSideChatId = threadId, sideChatMessages = emptyList()) }
+        if (chatId != null && !threadId.isNullOrBlank()) {
+            scope.launch {
+                val msgs = client.listSideChatMessages(chatId, threadId).getOrDefault(emptyList())
+                if (_uiState.value.activeChatId == chatId && _uiState.value.activeSideChatId == threadId) {
+                    _uiState.update { it.copy(sideChatMessages = msgs) }
+                }
+            }
+        }
+    }
+
+    fun deleteSideChat(threadId: String) {
+        val chatId = _uiState.value.activeChatId ?: return
+        scope.launch {
+            client.deleteSideChat(chatId, threadId).onSuccess {
+                _uiState.update { st ->
+                    st.copy(
+                        sideChats = st.sideChats.filterNot { it.threadId == threadId },
+                        activeSideChatId = if (st.activeSideChatId == threadId) null else st.activeSideChatId,
+                        sideChatMessages = if (st.activeSideChatId == threadId) emptyList() else st.sideChatMessages,
+                        statusMessage = "已删除子话题",
+                    )
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
     }
 
     private fun sendSideChatMessage(threadId: String, text: String) {
         val chatId = _uiState.value.activeChatId ?: return
         scope.launch {
-            client.sendSideChatMessage(chatId, threadId, text).onSuccess { msg ->
-                _uiState.update { st -> st.copy(sideChatMessages = st.sideChatMessages + msg) }
+            client.sendSideChatMessage(chatId, threadId, text).onSuccess { (userMsg, botReply) ->
+                _uiState.update { st ->
+                    val appended = if (botReply != null) listOf(userMsg, botReply) else listOf(userMsg)
+                    st.copy(sideChatMessages = st.sideChatMessages + appended)
+                }
             }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun forwardMessage(messageId: Long, toChatId: Long) {
+        val fromChatId = _uiState.value.activeChatId ?: return
+        scope.launch {
+            client.forwardMessage(fromChatId, toChatId, messageId)
+                .onSuccess { _uiState.update { it.copy(statusMessage = "消息已转发") } }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "转发失败") } }
+        }
+    }
+
+    fun sendQuickText(text: String) {
+        val chatId = _uiState.value.activeChatId ?: return
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return
+        scope.launch {
+            client.sendMessage(chatId = chatId, text = trimmed).onSuccess { sent ->
+                upsertMessage(
+                    chatId,
+                    MessageRecord(
+                        messageId = sent.messageId,
+                        chatId = chatId,
+                        senderId = sent.senderId,
+                        text = sent.text,
+                        dateMs = sent.dateMs,
+                        isOutgoing = true,
+                        clientNonce = sent.clientNonce,
+                    ),
+                )
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    // ========================================================================
+    // Hermes Bot Inspector (SOUL.md / MEMORY.md / Skills / Toolsets / Approvals / Activity)
+    // ========================================================================
+
+    fun loadBotInspector() {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val filter = _uiState.value.activityFilter
+        scope.launch {
+            _uiState.update { it.copy(inspectorLoading = true) }
+            val soul = client.hermesGetSoul(botId).getOrNull()
+            val memory = client.hermesGetMemory(botId).getOrNull()
+            val skills = client.hermesListSkills(botId).getOrDefault(emptyList())
+            val toolsets = client.hermesListToolsets(botId).getOrDefault(emptyList())
+            val approvals = client.hermesListApprovals(botId).getOrDefault(emptyList())
+                .filter { it.status.equals("pending", ignoreCase = true) }
+            val topics = client.activityListTopics(botId.toString(), filter = filter).getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    inspectorLoading = false,
+                    botSoul = soul ?: it.botSoul,
+                    botMemory = memory ?: it.botMemory,
+                    botSkills = skills,
+                    botToolsets = toolsets,
+                    pendingApprovals = approvals,
+                    activityTopics = topics,
+                )
+            }
+        }
+    }
+
+    fun saveBotSoul(personaName: String, content: String) {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            client.hermesSaveSoul(
+                botId = botId,
+                personaName = personaName,
+                content = content,
+                model = _uiState.value.activeBot?.preferredModel,
+            ).onSuccess { saved ->
+                _uiState.update { it.copy(botSoul = saved, statusMessage = "SOUL.md 已保存") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "保存 SOUL.md 失败") } }
+        }
+    }
+
+    fun saveBotMemory(memoryMarkdown: String, userMarkdown: String? = null) {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            client.hermesSaveMemory(botId, memoryMarkdown, userMarkdown).onSuccess { saved ->
+                _uiState.update { it.copy(botMemory = saved, statusMessage = "MEMORY.md 已保存") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "保存 MEMORY.md 失败") } }
+        }
+    }
+
+    fun toggleBotSkill(name: String, enabled: Boolean) {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            client.hermesToggleSkill(botId, name, enabled).onSuccess { updated ->
+                _uiState.update { st ->
+                    st.copy(
+                        botSkills = st.botSkills.map { if (it.name == name) updated else it },
+                        statusMessage = if (enabled) "技能已启用" else "技能已停用",
+                    )
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun toggleBotToolset(toolset: String, enabled: Boolean) {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            client.hermesUpdateToolset(botId, toolset, enabled).onSuccess { list ->
+                _uiState.update { it.copy(botToolsets = list, statusMessage = "工具集已更新") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun decideApproval(approvalId: String, approved: Boolean) {
+        scope.launch {
+            client.hermesDecideApproval(approvalId, approved).onSuccess {
+                _uiState.update { st ->
+                    st.copy(
+                        pendingApprovals = st.pendingApprovals.filterNot { it.approvalId == approvalId },
+                        statusMessage = if (approved) "已批准工具调用" else "已拒绝工具调用",
+                    )
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun setActivityFilter(filter: String) {
+        _uiState.update { it.copy(activityFilter = filter) }
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            val topics = client.activityListTopics(botId.toString(), filter = filter).getOrDefault(emptyList())
+            _uiState.update { it.copy(activityTopics = topics) }
+        }
+    }
+
+    fun deleteActivityTopic(topic: ActivityTopicSummary) {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            val eventIds = if (topic.isSynthetic) topic.steps.map { it.eventId } else emptyList()
+            client.activityDeleteTopic(botId.toString(), topic.topicId, eventIds).onSuccess {
+                _uiState.update { st ->
+                    st.copy(activityTopics = st.activityTopics.filterNot { it.topicId == topic.topicId })
+                }
+            }
+        }
+    }
+
+    fun clearBotActivity() {
+        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        scope.launch {
+            client.activityClearForBot(botId.toString()).onSuccess {
+                _uiState.update { it.copy(activityTopics = emptyList(), statusMessage = "已清空动态记录") }
+            }
         }
     }
 
@@ -695,6 +972,22 @@ class ChatsViewModel(
                         val next = st.typingUsers[event.chatId].orEmpty() - event.userId
                         st.copy(typingUsers = st.typingUsers + (event.chatId to next))
                     }
+                }
+            }
+            is HostEvent.BotActivityChanged -> {
+                val label = event.detail?.takeIf { it.isNotBlank() } ?: event.state
+                val cleared = event.state.equals("idle", ignoreCase = true) ||
+                    event.state.equals("done", ignoreCase = true) ||
+                    event.state.equals("completed", ignoreCase = true)
+                _uiState.update { st ->
+                    val nextMap = if (cleared) st.botActivityStatus - event.chatId
+                    else st.botActivityStatus + (event.chatId to label)
+                    st.copy(botActivityStatus = nextMap)
+                }
+            }
+            is HostEvent.CallbackQueryAnswered -> {
+                event.text?.takeIf { it.isNotBlank() }?.let { msg ->
+                    _uiState.update { it.copy(statusMessage = msg) }
                 }
             }
             is HostEvent.ReactionUpdated -> {

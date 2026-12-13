@@ -10,22 +10,27 @@ members = [
     "gpui_telegram_vendor/crates/atproto_core",
     "gpui_telegram_vendor/crates/opencode_core",
     "gpui_telegram_vendor/crates/fabushi_subscription",
+    "gpui_telegram_vendor/crates/fabushi_harness",
+    "gpui_telegram_vendor/crates/fabushi_miniapp",
+    "gpui_telegram_vendor/crates/browser-policy",
+    "gpui_telegram_vendor/crates/bot-browser",
+    "gpui_telegram_vendor/crates/fabushi_ui_specs",
     "gpui_telegram_vendor/inherited/mahayana-messaging",
     "gpui_telegram_vendor/inherited/node-agent-coordinator",
 ]
 
 # Desktop GPUI/Metal/Vulkan, Axum/Tantivy server, desktop CUA (`fabushi_remote_engine`/xcap),
-# browser (`bot-browser`), WASM, and retired `magpie_gateway` crates are strictly excluded.
+# CEF C++ browser-engine, and retired `magpie_gateway` crates are strictly excluded.
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Fabushi Android & GPUI Fabushi Contributors"]
 rust-version = "1.85"
 
 [workspace.dependencies]
-# --- Canonical Desktop 10-Crate Single-Kernel Closure ---
+# --- Canonical Desktop 15-Crate Single-Kernel + Plugin Closure (v2.60.2 @ 938bb75b) ---
 gpui_telegram_client = { path = "gpui_telegram_vendor/crates/gpui_telegram_client", default-features = false }
 gpui_telegram_proto = { path = "gpui_telegram_vendor/crates/gpui_telegram_proto" }
 gpui_telegram_core = { path = "gpui_telegram_vendor/crates/gpui_telegram_core" }
@@ -34,19 +39,27 @@ gpui_telegram_media = { path = "gpui_telegram_vendor/crates/gpui_telegram_media"
 atproto_core = { path = "gpui_telegram_vendor/crates/atproto_core" }
 opencode_core = { path = "gpui_telegram_vendor/crates/opencode_core" }
 fabushi_subscription = { path = "gpui_telegram_vendor/crates/fabushi_subscription" }
+fabushi_harness = { path = "gpui_telegram_vendor/crates/fabushi_harness" }
+fabushi_miniapp = { path = "gpui_telegram_vendor/crates/fabushi_miniapp" }
+browser-policy = { path = "gpui_telegram_vendor/crates/browser-policy" }
+bot-browser = { path = "gpui_telegram_vendor/crates/bot-browser" }
+fabushi_ui_specs = { path = "gpui_telegram_vendor/crates/fabushi_ui_specs" }
 fabushi-messaging-core = { path = "gpui_telegram_vendor/inherited/mahayana-messaging" }
 mahayana-node-agent-coordinator = { path = "gpui_telegram_vendor/inherited/node-agent-coordinator" }
 
-# --- Async, Networking & Android-Safe TLS (rustls + ring + webpki-roots; ZERO aws-lc-sys / native-roots / system-proxy) ---
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+# --- Async, Networking, Loopback HTTP & Android-Safe TLS (rustls + ring + webpki-roots; ZERO aws-lc-sys) ---
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "process", "signal"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-webpki-roots", "http2", "socks", "stream", "gzip"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures = "0.3"
+async-trait = "0.1"
 
 # --- Serialization & Formats ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
+hex = "0.4"
 
 # --- Storage (Bundled SQLite 3 compiled via NDK clang) ---
 rusqlite = { version = "0.39", features = ["bundled", "backup", "blob"] }
@@ -70,12 +83,13 @@ zstd = "0.13"
 # --- Media Processing ---
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
-# --- Utilities & Observability ---
+# --- Utilities, Observability & Zero-JIT WASM Sandbox ---
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2"
 tracing = "0.1"
 parking_lot = "0.12"
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "auto-dispatch"] }
 
 [profile.dev]
 opt-level = 0
@@ -90,9 +104,9 @@ strip = "debuginfo"
 incremental = false
 
 [profile.release]
-opt-level = "z"
-lto = "thin"
-codegen-units = 1
+opt-level = "s"
+lto = false
+codegen-units = 16
 panic = "abort"
 debug = 0
 strip = "debuginfo"

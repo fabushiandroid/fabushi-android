@@ -16,10 +16,10 @@ import org.junit.Test
 class FabushiV3AndroidSmokeTest {
 
     @Test
-    fun applicationIsLightweightAndExposesStrictlyThreeMainTabs() {
+    fun applicationIsLightweightAndExposesFourDesktopAlignedMainTabs() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
         assertTrue(app is Application)
-        assertEquals(listOf(MainTab.CHATS, MainTab.TASKS, MainTab.SETTINGS), MainTab.entries)
+        assertEquals(listOf(MainTab.CHATS, MainTab.SWIPE, MainTab.PLUGINS, MainTab.SETTINGS), MainTab.entries)
         assertEquals(MainActivity::class.java.simpleName, "MainActivity")
     }
 

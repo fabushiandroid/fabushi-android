@@ -701,20 +701,89 @@ class KernelClient(
         )
     }
 
-    suspend fun sendSideChatMessage(chatId: Long, threadId: String, text: String): Result<SideChatMessage> = call(
+    suspend fun listSideChatMessages(chatId: Long, threadId: String): Result<List<SideChatMessage>> = call(
+        "messages.listSideChatMessages",
+        JSONObject().put("chat_id", chatId).put("thread_id", threadId),
+    ) {
+        it.optJSONArray("messages").mapObjects { m ->
+            parseSideChatMessage(m, chatId, threadId, "")
+        }
+    }
+
+    suspend fun deleteSideChat(chatId: Long, threadId: String): Result<Unit> = callUnit(
+        "messages.deleteSideChat",
+        JSONObject().put("chat_id", chatId).put("thread_id", threadId),
+    )
+
+    suspend fun sendSideChatMessage(
+        chatId: Long,
+        threadId: String,
+        text: String,
+    ): Result<Pair<SideChatMessage, SideChatMessage?>> = call(
         "messages.sendSideChatMessage",
         JSONObject().put("chat_id", chatId).put("thread_id", threadId).put("text", text),
     ) {
-        val m = it.optJSONObject("user_message") ?: it
+        val userMsg = parseSideChatMessage(it.optJSONObject("user_message") ?: it, chatId, threadId, text)
+        val botReplyObj = it.optJSONObject("bot_reply")
+        val botReply = botReplyObj?.let { b ->
+            parseSideChatMessage(b, chatId, threadId, b.optString("text", ""))
+        } ?: it.optNonBlank("reply_text")?.let { reply ->
+            SideChatMessage(
+                messageId = System.currentTimeMillis() + 1L,
+                chatId = chatId,
+                threadId = threadId,
+                senderId = 0L,
+                text = reply,
+                isOutgoing = false,
+                dateMs = System.currentTimeMillis(),
+            )
+        }
+        Pair(userMsg, botReply)
+    }
+
+    suspend fun markChatRead(chatId: Long, maxId: Long? = null): Result<Unit> = callUnit(
+        "chats.markRead",
+        JSONObject().put("chat_id", chatId).apply { maxId?.let { put("max_id", it) } },
+    )
+
+    suspend fun forwardMessage(
+        fromChatId: Long,
+        toChatId: Long,
+        messageId: Long,
+    ): Result<SendMessageResult> = call(
+        "messages.forward",
+        JSONObject()
+            .put("from_chat_id", fromChatId)
+            .put("to_chat_id", toChatId)
+            .put("message_id", messageId),
+    ) {
+        SendMessageResult(
+            messageId = it.optLong("message_id", it.optLong("id", 0L)),
+            chatId = it.optLong("chat_id", toChatId),
+            pts = it.optLong("pts", 0L),
+            dateMs = it.optLong("date_ms", System.currentTimeMillis()),
+            senderId = it.optLong("sender_id", 0L),
+            text = it.optString("text", ""),
+            clientNonce = it.optLongOrNull("client_nonce"),
+            duplicate = it.optBoolean("duplicate", false),
+        )
+    }
+
+    private fun parseSideChatMessage(
+        m: JSONObject,
+        chatId: Long,
+        threadId: String,
+        fallbackText: String,
+    ): SideChatMessage {
         val payload = m.optNonBlank("payload_json")?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
-        SideChatMessage(
+        return SideChatMessage(
             messageId = m.optLongOrNull("msg_id")
                 ?: payload?.optLongOrNull("message_id")
                 ?: m.optLong("message_id", m.optLong("id", System.currentTimeMillis())),
             chatId = chatId,
             threadId = threadId,
             senderId = payload?.optLongOrNull("sender_id") ?: m.optLong("sender_id", 0L),
-            text = payload?.optNonBlank("text") ?: m.optNonBlank("text") ?: text,
+            text = payload?.optNonBlank("text") ?: m.optNonBlank("text") ?: fallbackText,
             isOutgoing = payload?.optBoolean("is_outgoing", true) ?: m.optBoolean("is_outgoing", true),
             dateMs = payload?.optLongOrNull("date_ms")
                 ?: m.optLongOrNull("created_at_ms")

@@ -40,6 +40,8 @@ fun AuthScreen(
     onStartAlipay: () -> Unit,
     onCancelAlipay: () -> Unit,
     onClearError: () -> Unit,
+    onDismiss: (() -> Unit)? = null,
+    modalReason: String? = null,
 ) {
     val ext = LocalFabushiColors.current
     val context = LocalContext.current
@@ -60,10 +62,20 @@ fun AuthScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 28.dp),
+            .padding(horizontal = 24.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(16.dp))
+        if (onDismiss != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("继续访客浏览", color = ext.accent)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Box(
             modifier = Modifier
                 .size(72.dp)
@@ -84,12 +96,12 @@ fun AuthScreen(
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "安全消息 · 统一智能体 · 定时任务",
+            text = modalReason?.takeIf { it.isNotBlank() } ?: "安全消息 · 插件生态 · 统一智能体",
             style = MaterialTheme.typography.bodySmall,
             color = ext.secondaryText,
         )
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
 
         // Mode selector
         Row(

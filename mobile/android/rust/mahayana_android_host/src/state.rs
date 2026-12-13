@@ -4,6 +4,14 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use fabushi_harness::activity::BotActivityStore;
+use fabushi_harness::apps::{
+    AppPlatform, AppStorageStore, FabushiAppInstaller, FabushiEntitlementStore,
+    FabushiHostedAppInstaller, FappVerificationPolicy, HostBridgeDispatcher,
+    verifying_key_from_hex,
+};
+use fabushi_harness::scenes::LocalSceneRuntimeServer;
+use fabushi_harness::storage::FabushiStateDb;
 use gpui_telegram_client::config::{ClientConfig, DEFAULT_SERVER_URL};
 use gpui_telegram_client::net::billing_client::BillingClientError;
 use gpui_telegram_client::net::fabushi_client::FabushiClientError;
@@ -21,7 +29,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +51,8 @@ pub struct HostError {
     pub retryable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl HostError {
@@ -57,7 +67,13 @@ impl HostError {
             message: redact_secrets(&message.into()),
             retryable,
             http_status,
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn invalid_params(msg: impl Into<String>) -> Self {
@@ -223,6 +239,8 @@ pub struct AppPreferences {
     pub phone_control_enabled: bool,
     #[serde(default)]
     pub phone_control_policy: ComputerRunPolicy,
+    #[serde(default = "default_true")]
+    pub keep_awake_when_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ClientProxyConfig>,
 }
@@ -245,6 +263,7 @@ impl Default for AppPreferences {
             notifications_enabled: true,
             phone_control_enabled: false,
             phone_control_policy: ComputerRunPolicy::AskEveryTime,
+            keep_awake_when_locked: true,
             proxy: None,
         }
     }
@@ -263,6 +282,8 @@ pub struct LocalHostState {
     #[serde(default)]
     pub passcode_hash_b64: Option<String>,
     #[serde(default)]
+    pub flagship_uninstalled: bool,
+    #[serde(default)]
     pub preferences: AppPreferences,
 }
 
@@ -275,6 +296,7 @@ impl LocalHostState {
             accounts: Vec::new(),
             passcode_salt_b64: None,
             passcode_hash_b64: None,
+            flagship_uninstalled: false,
             preferences: AppPreferences::default(),
         }
     }
@@ -341,6 +363,16 @@ pub struct AndroidHost {
     pub drafts: Mutex<DraftJournal>,
     pub nonce_counter: AtomicI64,
     pub ws_bridge_task: Mutex<Option<JoinHandle<()>>>,
+    pub plugin_installer: Arc<FabushiAppInstaller>,
+    pub hosted_installer: Arc<FabushiHostedAppInstaller>,
+    pub plugin_storage: Arc<AppStorageStore>,
+    pub plugin_bridge: Arc<HostBridgeDispatcher>,
+    pub plugin_policy: RwLock<FappVerificationPolicy>,
+    pub entitlement_store: Arc<FabushiEntitlementStore>,
+    pub activity_store: Arc<BotActivityStore>,
+    pub scene_server: Mutex<Option<Arc<LocalSceneRuntimeServer>>>,
+    pub scene_event_task: Mutex<Option<JoinHandle<()>>>,
+    pub scene_events: Arc<Mutex<VecDeque<Value>>>,
 }
 
 impl AndroidHost {
@@ -374,6 +406,41 @@ impl AndroidHost {
         let drafts = DraftJournal::open(&drafts_path)
             .unwrap_or_else(|_| DraftJournal::new(&drafts_path, 400));
 
+        let apps_dir = root.join("apps");
+        let plugin_installer = Arc::new(
+            FabushiAppInstaller::open(&apps_dir)
+                .map_err(|e| HostError::internal(format!("Failed opening FabushiAppInstaller: {e}")))?,
+        );
+        let hosted_installer = Arc::new(
+            FabushiHostedAppInstaller::open(&apps_dir)
+                .map_err(|e| HostError::internal(format!("Failed opening FabushiHostedAppInstaller: {e}")))?,
+        );
+        let plugin_storage = Arc::new(
+            AppStorageStore::open(root.join("app_storage.db"), state.device_id.clone())
+                .map_err(|e| HostError::internal(format!("Failed opening AppStorageStore: {e}")))?,
+        );
+        let plugin_bridge = Arc::new(HostBridgeDispatcher::new(
+            Arc::clone(&plugin_installer),
+            Arc::clone(&plugin_storage),
+            AppPlatform::Android,
+        ));
+        let mut plugin_policy = FappVerificationPolicy::default();
+        plugin_policy.allow_self_signed_community = true;
+        if let Ok(vk) = verifying_key_from_hex(&fabushi_miniapp::flagship_builtin_public_key_hex()) {
+            plugin_policy
+                .trusted_public_keys
+                .insert(fabushi_miniapp::flagship_fapp::FLAGSHIP_BUILTIN_KEY_ID.to_string(), vk);
+        }
+        let entitlement_store = Arc::new(
+            FabushiEntitlementStore::open(&apps_dir)
+                .map_err(|e| HostError::internal(format!("Failed opening FabushiEntitlementStore: {e}")))?,
+        );
+        let harness_db = Arc::new(
+            FabushiStateDb::open(root.join("harness_state.db"))
+                .map_err(|e| HostError::internal(format!("Failed opening FabushiStateDb: {e}")))?,
+        );
+        let activity_store = Arc::new(BotActivityStore::new(harness_db));
+
         let init_nonce = chrono::Utc::now().timestamp_micros().max(1);
         let host = Self {
             app_data_dir: root,
@@ -387,7 +454,18 @@ impl AndroidHost {
             drafts: Mutex::new(drafts),
             nonce_counter: AtomicI64::new(init_nonce),
             ws_bridge_task: Mutex::new(None),
+            plugin_installer,
+            hosted_installer,
+            plugin_storage,
+            plugin_bridge,
+            plugin_policy: RwLock::new(plugin_policy),
+            entitlement_store,
+            activity_store,
+            scene_server: Mutex::new(None),
+            scene_event_task: Mutex::new(None),
+            scene_events: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
         };
+        let _ = crate::plugins::ensure_flagship_installed(&host, false);
         host.spawn_ws_bridge();
         Ok(host)
     }
@@ -415,6 +493,7 @@ impl AndroidHost {
         {
             let old = self.client.read().clone();
             old.ws_transport.stop();
+            old.local_store.flush_and_checkpoint();
         }
         let next = Self::build_client(&self.app_data_dir, state)?;
         *self.client.write() = next.clone();
@@ -426,11 +505,12 @@ impl AndroidHost {
         self.client.read().clone()
     }
 
+    pub fn optional_token(&self) -> Option<String> {
+        self.state.lock().active_token().map(str::to_string)
+    }
+
     pub fn require_token(&self) -> Result<String, HostError> {
-        self.state
-            .lock()
-            .active_token()
-            .map(str::to_string)
+        self.optional_token()
             .ok_or_else(|| HostError::unauthenticated("Not authenticated"))
     }
 
@@ -463,11 +543,26 @@ impl AndroidHost {
         guard.save_atomic(&self.state_path)
     }
 
+    pub fn flush_and_checkpoint(&self) {
+        let client = self.client();
+        client.local_store.flush_and_checkpoint();
+        let _ = self
+            .drafts
+            .lock()
+            .flush_now(opencode_core::draft_journal::FlushReason::Explicit);
+    }
+
     pub fn shutdown(&self) {
         if let Some(handle) = self.ws_bridge_task.lock().take() {
             handle.abort();
         }
-        self.client().ws_transport.stop();
+        if let Some(handle) = self.scene_event_task.lock().take() {
+            handle.abort();
+        }
+        let _ = self.scene_server.lock().take();
+        let client = self.client();
+        client.ws_transport.stop();
+        client.local_store.flush_and_checkpoint();
         let _ = self
             .drafts
             .lock()

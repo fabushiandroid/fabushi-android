@@ -26,9 +26,10 @@ pub(crate) fn db_err(context: &str, err: rusqlite::Error) -> TelegramError {
 /// Low-level connection operations callable directly inside `ServerDatabase::pool().with_writer(...)` in M2.
 pub mod ops {
     pub use super::actors::{
-        follow_actor_tx, get_actor_conn, list_actors_conn, list_identities_for_user_conn,
-        list_mutes_blocks_conn, remove_mute_block_tx, set_mute_block_tx,
-        sync_telegram_identities_tx, unfollow_actor_tx, update_actor_tx, upsert_actor_conn,
+        follow_actor_tx, get_actor_conn, insert_notification_conn, list_actors_conn,
+        list_identities_for_user_conn, list_mutes_blocks_conn, remove_mute_block_tx,
+        set_mute_block_tx, sync_telegram_identities_tx, unfollow_actor_tx, update_actor_tx,
+        upsert_actor_conn,
     };
     pub use super::comments::{
         create_comment_tx, delete_comment_tx, list_comment_tree_conn, toggle_like_comment_tx,
@@ -46,9 +47,10 @@ pub mod ops {
         vote_post_tx,
     };
     pub use super::social::{
-        check_and_record_bot_cooldown_tx, create_list_tx, delete_list_tx, get_algo_prefs_conn,
-        get_feed_conn, get_trending_conn, list_lists_conn, list_notifications_conn,
-        mark_notifications_read_tx, put_algo_prefs_tx, record_signal_tx, update_list_tx,
+        check_and_record_bot_cooldown_tx, create_list_tx, delete_list_tx,
+        export_viewer_interest_snapshot_conn, get_algo_prefs_conn, get_feed_conn,
+        get_trending_conn, list_lists_conn, list_notifications_conn, mark_notifications_read_tx,
+        put_algo_prefs_tx, record_signal_tx, update_list_tx,
     };
     pub use super::{
         apply_migrations_conn, apply_pragmas_conn, purge_starter_seed_data_tx, seed_if_empty_tx,

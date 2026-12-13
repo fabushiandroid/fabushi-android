@@ -232,8 +232,8 @@ class V3ViewModelsTest {
     }
 
     @Test
-    fun appViewModelHandlesStrictlyThreeTabs2faLoginPasscodeAndLogout() = runTest {
-        assertEquals(listOf(MainTab.CHATS, MainTab.TASKS, MainTab.SETTINGS), MainTab.entries)
+    fun appViewModelHandlesFourDesktopAlignedTabs2faLoginPasscodeAndLogout() = runTest {
+        assertEquals(listOf(MainTab.CHATS, MainTab.SWIPE, MainTab.PLUGINS, MainTab.SETTINGS), MainTab.entries)
 
         val transport = FakeKernelTransport().apply { require2faOnce = true }
         val client = KernelClient(transport, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
@@ -258,8 +258,8 @@ class V3ViewModelsTest {
         assertEquals("alice", appVm.uiState.value.activeUser?.username)
 
         // Tab navigation + Passcode set/unlock
-        appVm.selectTab(MainTab.TASKS)
-        assertEquals(MainTab.TASKS, appVm.uiState.value.activeTab)
+        appVm.selectTab(MainTab.PLUGINS)
+        assertEquals(MainTab.PLUGINS, appVm.uiState.value.activeTab)
         appVm.setPasscode("1234")
         runCurrent()
         assertTrue(appVm.uiState.value.passcodeEnabled)

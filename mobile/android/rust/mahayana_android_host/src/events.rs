@@ -1,6 +1,9 @@
 //! Realtime WebSocket event bridge (`WsChannel` + `WsTransport` + `ClientSyncCoordinator` +
 //! `LocalStore`), bounded 512-event ring buffer, and `sync.*` Section 18 RPC handlers.
 
+use fabushi_harness::activity::{
+    BotActivityKind, BotActivityStatus, BotActivityStore, RecordBotActivityInput,
+};
 use gpui_telegram_client::net::fabushi_client::FabushiClient;
 use gpui_telegram_client::net::http_client::HistoricalMessage;
 use gpui_telegram_client::net::ws_transport::ConnectionStatus;
@@ -81,6 +84,7 @@ impl AndroidHost {
     pub fn spawn_ws_bridge(&self) {
         let client = self.client();
         let events = self.events.clone();
+        let activity_store = self.activity_store.clone();
         let mut frame_rx = client.ws_channel.subscribe();
         let mut status_rx = client.ws_transport.subscribe_status();
 
@@ -113,7 +117,12 @@ impl AndroidHost {
                     recv = frame_rx.recv() => {
                         match recv {
                             Ok(frame) => {
-                                process_ws_frame(&client, &events, frame);
+                                process_ws_frame_with_activity(
+                                    &client,
+                                    &events,
+                                    Some(&activity_store),
+                                    frame,
+                                );
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 events.push(json!({
@@ -141,6 +150,15 @@ pub fn process_ws_frame(
     events: &EventRingBuffer,
     frame: WsServerFrame,
 ) {
+    process_ws_frame_with_activity(client, events, None, frame);
+}
+
+pub fn process_ws_frame_with_activity(
+    client: &gpui_telegram_client::TelegramClient,
+    events: &EventRingBuffer,
+    activity_store: Option<&BotActivityStore>,
+    frame: WsServerFrame,
+) {
     match frame {
         WsServerFrame::Pong { .. } => {}
         WsServerFrame::Ack {
@@ -164,10 +182,10 @@ pub fn process_ws_frame(
             }));
         }
         WsServerFrame::PtsPush(update) => {
-            handle_pts_update(client, events, update);
+            handle_pts_update(client, events, activity_store, update);
         }
         WsServerFrame::Update(update_event) => {
-            emit_update_event(client, events, None, 0, update_event);
+            emit_update_event_with_activity(client, events, activity_store, None, 0, update_event);
         }
         WsServerFrame::SyncDiff(diff) => {
             let chat_id = diff.chat_id.0;
@@ -175,7 +193,14 @@ pub fn process_ws_frame(
                 .sync_coordinator
                 .set_pts(diff.chat_id, diff.pts.max(diff.current_pts));
             for upd in diff.updates {
-                emit_update_event(client, events, Some(chat_id), upd.pts, upd.event);
+                emit_update_event_with_activity(
+                    client,
+                    events,
+                    activity_store,
+                    Some(chat_id),
+                    upd.pts,
+                    upd.event,
+                );
             }
         }
     }
@@ -184,6 +209,7 @@ pub fn process_ws_frame(
 fn handle_pts_update(
     client: &gpui_telegram_client::TelegramClient,
     events: &EventRingBuffer,
+    activity_store: Option<&BotActivityStore>,
     update: PtsUpdate,
 ) {
     let chat_id = update.chat_id;
@@ -192,11 +218,25 @@ fn handle_pts_update(
         SyncOutcome::Contiguous => {
             let pts = update.pts;
             client.sync_coordinator.set_pts(chat_id, pts);
-            emit_update_event(client, events, Some(chat_id.0), pts, update.event);
+            emit_update_event_with_activity(
+                client,
+                events,
+                activity_store,
+                Some(chat_id.0),
+                pts,
+                update.event,
+            );
             for buffered in client.sync_coordinator.drain_contiguous_buffer(chat_id) {
                 let b_pts = buffered.pts;
                 client.sync_coordinator.set_pts(chat_id, b_pts);
-                emit_update_event(client, events, Some(chat_id.0), b_pts, buffered.event);
+                emit_update_event_with_activity(
+                    client,
+                    events,
+                    activity_store,
+                    Some(chat_id.0),
+                    b_pts,
+                    buffered.event,
+                );
             }
         }
         SyncOutcome::GapDetected {
@@ -227,6 +267,17 @@ fn peer_id_to_i64(peer: gpui_telegram_core::types::PeerId) -> i64 {
 pub fn emit_update_event(
     client: &gpui_telegram_client::TelegramClient,
     events: &EventRingBuffer,
+    chat_id_hint: Option<i64>,
+    pts: u64,
+    event: UpdateEvent,
+) {
+    emit_update_event_with_activity(client, events, None, chat_id_hint, pts, event);
+}
+
+pub fn emit_update_event_with_activity(
+    client: &gpui_telegram_client::TelegramClient,
+    events: &EventRingBuffer,
+    activity_store: Option<&BotActivityStore>,
     chat_id_hint: Option<i64>,
     pts: u64,
     event: UpdateEvent,
@@ -266,7 +317,10 @@ pub fn emit_update_event(
             let cid = peer_id_to_i64(tomb.chat_id);
             let ids: Vec<i64> = tomb.message_ids.iter().map(|m| m.0).collect();
             if cid > 0 {
-                let u64_ids: Vec<u64> = ids.iter().filter_map(|&v| (v > 0).then_some(v as u64)).collect();
+                let u64_ids: Vec<u64> = ids
+                    .iter()
+                    .filter_map(|&v| (v > 0).then_some(v as u64))
+                    .collect();
                 client
                     .local_store
                     .delete_cached_historical_messages(cid as u64, &u64_ids);
@@ -382,33 +436,167 @@ pub fn emit_update_event(
                 "computer_id": computer_id,
             }));
         }
+        UpdateEvent::BotActivityChanged {
+            chat_id,
+            bot_user_id,
+            state,
+            detail,
+        } => {
+            if let Some(store) = activity_store {
+                let st_low = state.to_ascii_lowercase();
+                let status = if st_low.contains("fail") || st_low.contains("error") {
+                    BotActivityStatus::Failed
+                } else if st_low.contains("pause") || st_low.contains("approval") {
+                    BotActivityStatus::Paused
+                } else if matches!(st_low.as_str(), "idle" | "done" | "completed" | "finished") {
+                    BotActivityStatus::Completed
+                } else {
+                    BotActivityStatus::Running
+                };
+                let title = detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&state)
+                    .to_string();
+                let _ = store.record(RecordBotActivityInput {
+                    bot_id: bot_user_id.0.to_string(),
+                    kind: BotActivityKind::Tool,
+                    title,
+                    detail: detail.clone().unwrap_or_default(),
+                    status,
+                    source_ref: Some(format!("chat:{}", chat_id.0)),
+                    topic_id: None,
+                    created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+                });
+            }
+            events.push(json!({
+                "type": "bot_activity_changed",
+                "chat_id": chat_id.0,
+                "bot_user_id": bot_user_id.0,
+                "state": state,
+                "detail": detail,
+            }));
+        }
+        UpdateEvent::AgentFloorChanged {
+            chat_id,
+            current_speaker,
+            queued_count,
+            loop_hops,
+        } => {
+            events.push(json!({
+                "type": "agent_floor_changed",
+                "chat_id": chat_id.0,
+                "current_speaker": current_speaker,
+                "queued_count": queued_count,
+                "loop_hops": loop_hops,
+            }));
+        }
+        UpdateEvent::AgentHandoffEvent {
+            chat_id,
+            from_agent,
+            to_agent,
+            hop,
+            max_hops,
+        } => {
+            events.push(json!({
+                "type": "agent_handoff",
+                "chat_id": chat_id.0,
+                "from_agent": from_agent,
+                "to_agent": to_agent,
+                "hop": hop,
+                "max_hops": max_hops,
+            }));
+        }
+        UpdateEvent::MiniAppWebMcpCommand(cmd) => {
+            events.push(json!({
+                "type": "miniapp_webmcp_command",
+                "command": cmd,
+            }));
+        }
+        UpdateEvent::MiniAppControlStatus {
+            bot_username,
+            short_name,
+            chat_id,
+            bot_user_id,
+            app_title,
+            mode,
+            status_text,
+            active_tool,
+        } => {
+            events.push(json!({
+                "type": "miniapp_control_status",
+                "bot_username": bot_username,
+                "short_name": short_name,
+                "chat_id": chat_id.0,
+                "bot_user_id": bot_user_id.0,
+                "app_title": app_title,
+                "mode": mode,
+                "status_text": status_text,
+                "active_tool": active_tool,
+            }));
+        }
+        UpdateEvent::CallbackQueryAnswered {
+            query_id,
+            chat_id,
+            message_id,
+            text,
+            show_alert,
+            url,
+        } => {
+            events.push(json!({
+                "type": "callback_query_answered",
+                "query_id": query_id,
+                "chat_id": chat_id.0,
+                "message_id": message_id.0,
+                "text": text,
+                "show_alert": show_alert,
+                "url": url,
+            }));
+        }
         _ => {}
     }
 }
 
 pub fn message_item_to_historical(item: &MessageItem) -> HistoricalMessage {
-    let text = match &item.content {
-        MessageContent::Text { text, .. } => text.clone(),
+    let (text, entities) = match &item.content {
+        MessageContent::Text { text, entities } => (text.clone(), entities.clone()),
         MessageContent::Photo { caption, .. }
         | MessageContent::Video { caption, .. }
         | MessageContent::Document { caption, .. }
-        | MessageContent::Audio { caption, .. } => caption.clone().unwrap_or_default(),
-        _ => String::new(),
+        | MessageContent::Audio { caption, .. } => (caption.clone().unwrap_or_default(), Vec::new()),
+        _ => (String::new(), Vec::new()),
     };
+    let reactions_json: Vec<Value> = item
+        .reactions
+        .iter()
+        .map(|r| {
+            json!({
+                "emoji": r.emoji,
+                "count": r.count,
+                "chosen": r.is_chosen_by_me,
+            })
+        })
+        .collect();
     let val = json!({
         "message_id": item.id.0.max(0) as u64,
         "sender_id": item.sender_id.0,
         "text": text,
         "content": serde_json::to_value(&item.content).ok(),
         "date": item.date.timestamp_millis(),
+        "edit_date_ms": item.edit_date.map(|d| d.timestamp_millis()),
         "reply_to": item.reply_to.as_ref().map(|r| r.reply_to_msg_id.0.max(0) as u64),
         "is_outgoing": item.flags.is_out,
+        "reactions": reactions_json,
         "ttl_seconds": item.ttl_seconds,
         "expires_at_ms": item.expires_at_ms,
         "grouped_id": item.grouped_id,
         "media_spoiler": item.media_spoiler,
         "invert_caption": item.invert_caption,
         "reply_markup": item.reply_markup,
+        "inline_keyboard": item.inline_keyboard,
+        "entities": entities,
+        "topic_id": item.topic_id.map(|t| t.0),
     });
     serde_json::from_value(val).expect("HistoricalMessage deserialization from canonical JSON")
 }

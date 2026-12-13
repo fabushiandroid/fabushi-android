@@ -40,6 +40,10 @@ private enum class ComposeSheetKind { NONE, MENU, NEW_CHAT, NEW_GROUP, CREATE_BO
 fun ChatsListScreen(
     viewModel: ChatsViewModel,
     wsStatus: WsConnectionStatus,
+    isAuthenticated: Boolean = true,
+    onRequestAuth: () -> Unit = {},
+    onOpenBotApp: (ChatSummary) -> Unit = {},
+    onOpenFlagshipOffline: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -81,8 +85,14 @@ fun ChatsListScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    TextButton(onClick = { editMode = !editMode }) {
-                        Text(if (editMode) "完成" else "编辑", color = ext.accent)
+                    if (isAuthenticated) {
+                        TextButton(onClick = { editMode = !editMode }) {
+                            Text(if (editMode) "完成" else "编辑", color = ext.accent)
+                        }
+                    } else {
+                        TextButton(onClick = onRequestAuth) {
+                            Text("登录", color = ext.accent, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -96,72 +106,156 @@ fun ChatsListScreen(
                         WsStatusDot(wsStatus)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { viewModel.refresh() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = ext.accent)
-                        }
-                        IconButton(onClick = { composeSheet = ComposeSheetKind.MENU }) {
-                            Icon(Icons.Rounded.Add, contentDescription = "新建", tint = ext.accent)
+                        if (isAuthenticated) {
+                            IconButton(onClick = { viewModel.refresh() }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = ext.accent)
+                            }
+                            IconButton(onClick = { composeSheet = ComposeSheetKind.MENU }) {
+                                Icon(Icons.Rounded.Add, contentDescription = "新建", tint = ext.accent)
+                            }
+                        } else {
+                            IconButton(onClick = onOpenFlagshipOffline) {
+                                Icon(Icons.Rounded.Apps, contentDescription = "全球法布施", tint = ext.accent)
+                            }
                         }
                     }
                 }
 
-                // Search Pill
-                OutlinedTextField(
-                    value = state.searchQuery,
-                    onValueChange = viewModel::updateSearchQuery,
-                    placeholder = { Text("搜索聊天、机器人或消息", style = MaterialTheme.typography.bodyMedium) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = ext.secondaryText) },
-                    trailingIcon = if (state.searchQuery.isNotEmpty()) {
-                        {
-                            IconButton(onClick = { viewModel.updateSearchQuery("") }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "清除")
+                if (isAuthenticated) {
+                    // Search Pill
+                    OutlinedTextField(
+                        value = state.searchQuery,
+                        onValueChange = viewModel::updateSearchQuery,
+                        placeholder = { Text("搜索聊天、机器人或消息", style = MaterialTheme.typography.bodyMedium) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = ext.secondaryText) },
+                        trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "清除")
+                                }
                             }
-                        }
-                    } else null,
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                )
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
 
-                // Folder & Filter Pills (`全部` / `机器人` / `未读` / Custom folders)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = state.selectedFilter == ChatFilter.ALL,
-                        onClick = { viewModel.selectFilter(ChatFilter.ALL) },
-                        label = { Text("全部") },
-                    )
-                    FilterChip(
-                        selected = state.selectedFilter == ChatFilter.BOTS,
-                        onClick = { viewModel.selectFilter(ChatFilter.BOTS) },
-                        label = { Text("机器人") },
-                    )
-                    FilterChip(
-                        selected = state.selectedFilter == ChatFilter.UNREAD,
-                        onClick = { viewModel.selectFilter(ChatFilter.UNREAD) },
-                        label = { Text("未读") },
-                    )
-                    state.folders.forEach { folder ->
+                    // Folder & Filter Pills (`全部` / `机器人` / `未读` / Custom folders)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         FilterChip(
-                            selected = state.selectedFilter == ChatFilter.FOLDER &&
-                                state.selectedFolderId == folder.folderId,
-                            onClick = { viewModel.selectFilter(ChatFilter.FOLDER, folder.folderId) },
-                            label = { Text(folder.title) },
+                            selected = state.selectedFilter == ChatFilter.ALL,
+                            onClick = { viewModel.selectFilter(ChatFilter.ALL) },
+                            label = { Text("全部") },
                         )
+                        FilterChip(
+                            selected = state.selectedFilter == ChatFilter.BOTS,
+                            onClick = { viewModel.selectFilter(ChatFilter.BOTS) },
+                            label = { Text("机器人") },
+                        )
+                        FilterChip(
+                            selected = state.selectedFilter == ChatFilter.UNREAD,
+                            onClick = { viewModel.selectFilter(ChatFilter.UNREAD) },
+                            label = { Text("未读") },
+                        )
+                        state.folders.forEach { folder ->
+                            FilterChip(
+                                selected = state.selectedFilter == ChatFilter.FOLDER &&
+                                    state.selectedFolderId == folder.folderId,
+                                onClick = { viewModel.selectFilter(ChatFilter.FOLDER, folder.folderId) },
+                                label = { Text(folder.title) },
+                            )
+                        }
                     }
                 }
                 HorizontalDivider(color = ext.divider)
             }
         }
 
-        if (state.isRefreshing && state.chats.isEmpty()) {
+        if (!isAuthenticated) {
+            // Desktop v2.32.0 Guest-First Experience: direct offline Global Fabushi launch + sign-in CTA
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ext.cardSurface,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(ext.accent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("法", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            }
+                            Column {
+                                Text("欢迎体验 Fabushi", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text("当前为访客模式，可直接使用离线应用与刷一刷", style = MaterialTheme.typography.bodySmall, color = ext.secondaryText)
+                            }
+                        }
+                        Button(
+                            onClick = onRequestAuth,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("登录 / 注册以同步消息与云端机器人")
+                        }
+                    }
+                }
+
+                Surface(
+                    onClick = onOpenFlagshipOffline,
+                    shape = RoundedCornerShape(16.dp),
+                    color = ext.botBadgeBg,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ext.accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.Public, contentDescription = null, tint = ext.accent, modifier = Modifier.size(26.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("全球法布施 · 内置旗舰应用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("支持本地 3D 离线运行，无需登录即可打开", style = MaterialTheme.typography.bodySmall, color = ext.secondaryText)
+                        }
+                        FilledTonalButton(onClick = onOpenFlagshipOffline, shape = RoundedCornerShape(10.dp)) {
+                            Text("打开应用")
+                        }
+                    }
+                }
+            }
+        } else if (state.isRefreshing && state.chats.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
@@ -202,6 +296,9 @@ fun ChatsListScreen(
                             Button(onClick = { composeSheet = ComposeSheetKind.MENU }) {
                                 Text("发起新对话或创建机器人")
                             }
+                            OutlinedButton(onClick = onOpenFlagshipOffline) {
+                                Text("打开「全球法布施」离线应用")
+                            }
                         }
                     }
                 } else {
@@ -211,6 +308,7 @@ fun ChatsListScreen(
                             editMode = editMode,
                             onClick = { viewModel.openChat(chat.chatId) },
                             onLongClick = { actionTargetChat = chat },
+                            onOpenApp = if (chat.canOpenApp) ({ onOpenBotApp(chat) }) else null,
                             onDelete = { viewModel.deleteChat(chat.chatId) },
                         )
                         HorizontalDivider(color = ext.divider, modifier = Modifier.padding(start = 74.dp))
@@ -229,6 +327,16 @@ fun ChatsListScreen(
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
+                if (target.canOpenApp) {
+                    ListItem(
+                        headlineContent = { Text(target.openAppLabel, color = ext.accent, fontWeight = FontWeight.SemiBold) },
+                        leadingContent = { Icon(Icons.Rounded.Apps, contentDescription = null, tint = ext.accent) },
+                        modifier = Modifier.combinedClickable(onClick = {
+                            actionTargetChat = null
+                            onOpenBotApp(target)
+                        }),
+                    )
+                }
                 ListItem(
                     headlineContent = { Text(if (target.isPinned) "取消置顶" else "置顶对话") },
                     leadingContent = { Icon(Icons.Rounded.Star, contentDescription = null) },
@@ -341,6 +449,7 @@ private fun ChatRow(
     editMode: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onOpenApp: (() -> Unit)? = null,
     onDelete: () -> Unit,
 ) {
     val ext = LocalFabushiColors.current
@@ -436,6 +545,21 @@ private fun ChatRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (onOpenApp != null && !editMode) {
+                        Surface(
+                            onClick = onOpenApp,
+                            color = ext.accent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = if (chat.openAppLabel.length <= 4) chat.openAppLabel else "打开",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     if (chat.isPinned) {
                         Icon(
                             Icons.Rounded.Star,

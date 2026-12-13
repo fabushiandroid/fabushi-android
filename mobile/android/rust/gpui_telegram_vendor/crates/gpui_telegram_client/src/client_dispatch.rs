@@ -869,6 +869,8 @@ mod tests {
         store.upsert_public_catalog_items(&[PublicCatalogItemDto {
             creation_id: "cr_game_7".to_string(),
             owner_user_id: 10,
+            creator_bot_user_id: None,
+            creator_chat_id: None,
             kind: CreationKind::Game,
             title: "Star Maze".to_string(),
             subtitle: String::new(),
@@ -889,6 +891,8 @@ mod tests {
             featured_rank: Some(1),
             deep_link: "tg://apple/games/cr_game_7".to_string(),
             payload: None,
+            creator_bot_name: None,
+            creator_avatar_url: None,
         }]);
         assert_eq!(
             store

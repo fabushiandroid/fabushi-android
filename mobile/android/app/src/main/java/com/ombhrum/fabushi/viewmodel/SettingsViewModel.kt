@@ -154,6 +154,8 @@ class SettingsViewModel(
                         )
                     }
                 }
+                SettingsSection.PLUGINS_MANAGER,
+                SettingsSection.SCHEDULED_TASKS,
                 SettingsSection.ABOUT_UPDATE -> {
                     _uiState.update { it.copy(isLoading = false) }
                 }
@@ -359,6 +361,15 @@ class SettingsViewModel(
         }
     }
 
+    fun resetForAccountSwitch() {
+        _uiState.value = SettingsUiState(preferences = _uiState.value.preferences)
+    }
+
+    fun updateKeepAwakeWhenLocked(enabled: Boolean) = patchPreferences(
+        JSONObject().put("keep_awake_when_locked", enabled),
+        successMessage = if (enabled) "锁屏保持应用运行已开启" else "锁屏保持应用运行已关闭",
+    )
+
     fun searchMarketplace(query: String, category: String? = null) {
         scope.launch {
             val items = client.marketplaceCatalog(category, query).getOrDefault(emptyList())
@@ -376,6 +387,30 @@ class SettingsViewModel(
                     )
                 }
             }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun installMarketplaceAgent(agentId: String) {
+        scope.launch {
+            client.marketplaceInstallAgent(agentId).onSuccess {
+                _uiState.update { it.copy(statusMessage = "助手安装成功，可在「消息」中开始对话") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "安装助手失败") } }
+        }
+    }
+
+    fun installMarketplaceSkill(skillId: String, botId: Long? = null) {
+        scope.launch {
+            client.marketplaceInstallSkill(skillId, botId).onSuccess {
+                _uiState.update { it.copy(statusMessage = "技能 $skillId 已安装") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "安装技能失败") } }
+        }
+    }
+
+    fun probeMarketplaceConnection(appId: String) {
+        scope.launch {
+            client.marketplaceProbeConnection(appId).onSuccess { status ->
+                _uiState.update { it.copy(statusMessage = "连接正常: $status") }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "连接探测失败") } }
         }
     }
 

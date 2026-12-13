@@ -55,6 +55,86 @@ pub const GROK_AVATAR_COLOR_IDS: [&str; 11] = [
     "gray",
 ];
 
+/// Canonical Fabushi Prism 3D-SDF avatar wire shapes (16 original sculpted objects).
+pub const PRISM_AVATAR_SHAPES: [&str; 16] = [
+    "prism:bell",
+    "prism:paperplane",
+    "prism:lantern",
+    "prism:mushroom",
+    "prism:rocket",
+    "prism:teacup",
+    "prism:teapot",
+    "prism:boat",
+    "prism:crown",
+    "prism:balloon",
+    "prism:umbrella",
+    "prism:prism",
+    "prism:earphone",
+    "prism:camera",
+    "prism:kite",
+    "prism:key",
+];
+
+/// Canonical Fabushi Prism Rainbow & Jewel Laser colorway IDs (8 Vivid Rainbows + 8 Hyper Jewels).
+pub const PRISM_AVATAR_COLOR_IDS: [&str; 16] = [
+    "prism_rainbow",
+    "candy_holo",
+    "laser_cd",
+    "tropical_neon",
+    "obsidian_rainbow",
+    "aurora_unicorn",
+    "sunset_rainbow",
+    "cyber_rainbow",
+    "hyper_cobalt",
+    "solar_tangerine",
+    "neon_emerald",
+    "shock_magenta",
+    "ultra_violet",
+    "sunburst_gold",
+    "electric_cyan",
+    "cherry_laser",
+];
+
+/// Canonical Fabushi Candy Vinyl 3D-SDF avatar wire shapes (16 original sculpted objects).
+pub const CANDY_AVATAR_SHAPES: [&str; 16] = [
+    "candy:bell",
+    "candy:paperplane",
+    "candy:lantern",
+    "candy:mushroom",
+    "candy:rocket",
+    "candy:teacup",
+    "candy:teapot",
+    "candy:boat",
+    "candy:crown",
+    "candy:balloon",
+    "candy:umbrella",
+    "candy:prism",
+    "candy:earphone",
+    "candy:camera",
+    "candy:kite",
+    "candy:key",
+];
+
+/// Canonical Fabushi Candy Vinyl colorway IDs (8 Creamy Macarons + 8 Juicy Candy Glosses).
+pub const CANDY_AVATAR_COLOR_IDS: [&str; 16] = [
+    "butter_lemon",
+    "wisteria_lavender",
+    "mint_seafoam",
+    "sakura_milk",
+    "sky_cloud",
+    "peach_cream",
+    "pistachio_milk",
+    "soap_bubble",
+    "mango_pudding",
+    "berry_macaron",
+    "blueberry_soda",
+    "coral_candy",
+    "lime_fizz",
+    "lilac_jelly",
+    "lagoon_aqua",
+    "vanilla_pearl",
+];
+
 /// Grok Bot 0.18 deterministic fallback color IDs (10 non-black palette colors).
 pub const GROK_AVATAR_FALLBACK_COLOR_IDS: [&str; 10] = [
     "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray",
@@ -90,14 +170,18 @@ pub fn grok_shipped_shape_hash(value: &str) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// Resolves an optional persona avatar color into a Grok color ID or uppercase `#RRGGBB` hex,
-/// falling back deterministically via `grok_shipped_color_index(agent_id)`.
+/// Resolves an optional persona avatar color into a Fabushi Prism colorway ID, Candy Vinyl
+/// colorway ID, Grok color ID, or uppercase `#RRGGBB` hex, falling back deterministically via
+/// `grok_shipped_color_index(agent_id)`.
 pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String {
     if let Some(raw) = color {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let lower = trimmed.to_ascii_lowercase();
-            if GROK_AVATAR_COLOR_IDS.contains(&lower.as_str()) {
+            if PRISM_AVATAR_COLOR_IDS.contains(&lower.as_str())
+                || CANDY_AVATAR_COLOR_IDS.contains(&lower.as_str())
+                || GROK_AVATAR_COLOR_IDS.contains(&lower.as_str())
+            {
                 return lower;
             }
             if trimmed.len() == 7
@@ -121,28 +205,38 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
     GROK_AVATAR_FALLBACK_COLOR_IDS[grok_shipped_color_index(agent_id)].to_string()
 }
 
-/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot
-/// Plush (`plush`, `plush:<id>`) or Bloub (`bloub`, `bloub:<id>`) avatar spec.
+/// Returns `true` when `normalized` (already trimmed & lowercased) is a safe Fabushi Prism
+/// (`prism`, `prism:<id>`), Candy Vinyl (`candy`, `candy:<id>`), Plush (`plush`, `plush:<id>`),
+/// Bloub (`bloub`, `bloub:<id>`), Buddhist Sutra Head Case (`sutra`, `sutra:<id>`), or Fabushi
+/// Crew Head Case (`headcase`, `headcase:<id>`) avatar spec.
 pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
-    if normalized == "plush" || normalized == "bloub" {
+    if matches!(
+        normalized,
+        "prism" | "candy" | "plush" | "bloub" | "sutra" | "headcase"
+    ) {
         return true;
     }
     let Some(rest) = normalized
-        .strip_prefix("plush:")
+        .strip_prefix("prism:")
+        .or_else(|| normalized.strip_prefix("candy:"))
+        .or_else(|| normalized.strip_prefix("plush:"))
         .or_else(|| normalized.strip_prefix("bloub:"))
+        .or_else(|| normalized.strip_prefix("sutra:"))
+        .or_else(|| normalized.strip_prefix("headcase:"))
     else {
         return false;
     };
     !rest.is_empty()
         && rest.len() <= 48
+        && !rest.contains("..")
         && rest.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
         })
 }
 
-/// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot
-/// `plush:*` / `bloub:*` avatar spec, or `"classic"`, mapping legacy aliases and falling
-/// back deterministically via `grok_shipped_shape_hash(agent_id)`.
+/// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot/Fabushi
+/// `plush:*` / `bloub:*` / `sutra:*` / `headcase:*` avatar spec, or `"classic"`, mapping legacy
+/// aliases and falling back deterministically via `grok_shipped_shape_hash(agent_id)`.
 pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String {
     if let Some(raw) = shape {
         let normalized = raw.trim().to_ascii_lowercase();
@@ -2103,7 +2197,7 @@ pub struct MiniAppWebMcpCommand {
     pub bot_user_id: i64,
     #[serde(default)]
     pub app_title: String,
-    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"`
+    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"` | `"manage_tabs"`
     pub operation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -2140,6 +2234,8 @@ pub struct MiniAppWebMcpResponse {
     pub app_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "executionSurface")]
     pub execution_surface: Option<MiniAppExecutionSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "tabId")]
+    pub tab_id: Option<String>,
 }
 
 /// Human takeover / handback lifecycle event emitted by the desktop client for a Mini App.
@@ -2549,6 +2645,7 @@ mod tests {
             iframe_origin: Some("https://fabushi.example.com".to_string()),
             app_ready: true,
             execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
+            tab_id: Some("tab_demo_1".to_string()),
         };
         let encoded_resp = serde_json::to_string(&famap_resp).unwrap();
         assert_eq!(
@@ -2728,5 +2825,126 @@ mod tests {
             MiniAppApprovalPolicy::ConfirmOnce
         );
         assert_eq!(roundtrip_spec.intents, spec.intents);
+    }
+
+    #[test]
+    fn test_head_cases_sutra_and_crew_avatar_shape_validation() {
+        let sutra_tokens = [
+            "sutra:shakya",
+            "sutra:guanyin",
+            "sutra:manjushri",
+            "sutra:vimalakirti",
+            "sutra:ksitigarbha",
+            "sutra:ananda",
+            "sutra:kasyapa",
+            "sutra:sudhana",
+            "sutra:bodhidharma",
+            "sutra:budai",
+            "sutra:weituo",
+            "sutra:longnv",
+        ];
+        let crew_tokens = [
+            "headcase:astro",
+            "headcase:noir",
+            "headcase:mecha",
+            "headcase:botanist",
+            "headcase:kitsune",
+            "headcase:ronin",
+            "headcase:oracle",
+            "headcase:diver",
+            "headcase:phantom",
+            "headcase:aviator",
+            "headcase:alchemist",
+            "headcase:chef",
+            "headcase:tiger",
+            "headcase:catbot",
+            "headcase:turtle",
+            "headcase:shaman",
+            "headcase:vinyl",
+            "headcase:glitch",
+        ];
+        for tok in sutra_tokens.iter().chain(crew_tokens.iter()) {
+            assert!(
+                is_valid_openbot_avatar_shape(tok),
+                "{tok} must pass proto validation"
+            );
+            assert_eq!(normalize_fabushi_avatar_shape(tok, "bot-1"), *tok);
+            let upper = tok.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_shape(&upper, "bot-1"), *tok);
+        }
+        assert!(is_valid_openbot_avatar_shape("sutra"));
+        assert!(is_valid_openbot_avatar_shape("headcase"));
+        assert!(is_valid_openbot_avatar_shape("plush:nexo"));
+        assert!(is_valid_openbot_avatar_shape("bloub:fantome"));
+        assert_eq!(normalize_fabushi_avatar_shape("classic", "bot-1"), "classic");
+
+        for bad in [
+            "sutra:",
+            "headcase:",
+            "sutra:../etc",
+            "headcase:bad/path",
+            "sutra:foo..bar",
+            "headcase:UPPER",
+            "sutra:a b",
+        ] {
+            assert!(
+                !is_valid_openbot_avatar_shape(bad),
+                "{bad} must be rejected"
+            );
+        }
+        assert_ne!(
+            normalize_fabushi_avatar_shape("sutra:../etc", "bot-1"),
+            "sutra:../etc"
+        );
+    }
+
+    #[test]
+    fn test_prism_avatar_shape_and_color_validation() {
+        for tok in PRISM_AVATAR_SHAPES {
+            assert!(
+                is_valid_openbot_avatar_shape(tok),
+                "{tok} must pass proto validation"
+            );
+            assert_eq!(normalize_fabushi_avatar_shape(tok, "bot-1"), tok);
+            let upper = tok.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_shape(&upper, "bot-1"), tok);
+        }
+        assert!(is_valid_openbot_avatar_shape("prism"));
+        for bad in ["prism:", "prism:../etc", "prism:bad/path", "prism:a b"] {
+            assert!(
+                !is_valid_openbot_avatar_shape(bad),
+                "{bad} must be rejected"
+            );
+        }
+        for col in PRISM_AVATAR_COLOR_IDS {
+            assert_eq!(normalize_fabushi_avatar_color(col, "bot-1"), col);
+            let upper = col.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_color(&upper, "bot-1"), col);
+        }
+    }
+
+    #[test]
+    fn test_candy_avatar_shape_and_color_validation() {
+        for tok in CANDY_AVATAR_SHAPES {
+            assert!(
+                is_valid_openbot_avatar_shape(tok),
+                "{tok} must pass proto validation"
+            );
+            assert_eq!(normalize_fabushi_avatar_shape(tok, "bot-1"), tok);
+            let upper = tok.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_shape(&upper, "bot-1"), tok);
+        }
+        assert!(is_valid_openbot_avatar_shape("candy"));
+        for bad in ["candy:", "candy:../etc", "candy:bad/path", "candy:a b"] {
+            assert!(
+                !is_valid_openbot_avatar_shape(bad),
+                "{bad} must be rejected"
+            );
+        }
+        for col in CANDY_AVATAR_COLOR_IDS {
+            assert_eq!(normalize_fabushi_avatar_color(col, "bot-1"), col);
+            let upper = col.to_ascii_uppercase();
+            assert_eq!(normalize_fabushi_avatar_color(&upper, "bot-1"), col);
+        }
     }
 }

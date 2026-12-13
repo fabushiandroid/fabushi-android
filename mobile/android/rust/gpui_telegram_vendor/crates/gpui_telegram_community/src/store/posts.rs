@@ -1,6 +1,9 @@
 //! SQLite operations for Posts, Multi-Post Threads, Edit History, Votes, Likes, Reposts, Bookmarks, Polls, Awards, and Schedulers.
 
-use super::actors::{bump_affinity_conn, get_actor_conn, insert_notification_conn};
+use super::actors::{
+    bump_affinity_conn, bump_post_tags_affinity_conn, extract_normalized_post_tags, get_actor_conn,
+    insert_notification_conn,
+};
 use super::communities::{enqueue_mod_item_tx, get_community_conn, get_member_role_conn};
 use super::{CommunityStore, db_err};
 use crate::model::{apply_poll_vote, extract_entities, validate_create_post_request};
@@ -202,7 +205,8 @@ const HYDRATE_POST_SELECT_COLS: &str = "
     p.is_nsfw, p.is_spoiler, p.is_pinned, p.is_locked, p.is_removed, p.is_distinguished_mod,
     p.upvotes, p.downvotes, p.score, p.likes_count, p.reposts_count, p.quotes_count,
     p.comments_count, p.bookmarks_count, p.views_count, p.scheduled_at_ms,
-    p.created_at_ms, p.updated_at_ms";
+    p.created_at_ms, p.updated_at_ms,
+    p.visibility, p.moderation_status, p.moderation_summary";
 
 fn row_to_raw_post(
     r: &rusqlite::Row<'_>,
@@ -217,6 +221,9 @@ fn row_to_raw_post(
     let lp_json: Option<String> = r.get(21)?;
     let poll_json: Option<String> = r.get(22)?;
     let poll_closed: bool = r.get::<_, i64>(23)? != 0;
+    let vis_str: String = r.get(49)?;
+    let mod_status: Option<String> = r.get(50)?;
+    let mod_summary: Option<String> = r.get(51)?;
     let link_preview: Option<LinkPreviewDto> = lp_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
@@ -280,6 +287,10 @@ fn row_to_raw_post(
         scheduled_at_ms: r.get(46)?,
         created_at_ms: r.get(47)?,
         updated_at_ms: r.get(48)?,
+        visibility: gpui_telegram_proto::ContentVisibility::parse(&vis_str)
+            .unwrap_or(gpui_telegram_proto::ContentVisibility::Public),
+        moderation_status: mod_status,
+        moderation_summary: mod_summary,
     };
     Ok((post, poll_json, poll_closed))
 }
@@ -980,6 +991,15 @@ pub fn create_post_tx(
         .map(|lp| lp.url.clone())
         .or_else(|| entities.urls.first().cloned());
 
+    let effective_visibility = req.visibility;
+    let initial_mod_status = if effective_visibility == gpui_telegram_proto::ContentVisibility::Private
+        || req.status != PostStatus::Published
+    {
+        "private_exempt"
+    } else {
+        "approved"
+    };
+
     tx.execute(
         "INSERT INTO community_posts (
             post_id, community_id, author_actor_id, co_author_actor_id, post_format,
@@ -989,12 +1009,12 @@ pub fn create_post_tx(
             poll_json, poll_closes_at_ms, poll_is_closed,
             hashtags_json, mentions_json,
             is_spoiler, is_nsfw, is_removed, removed_reason,
-            scheduled_at_ms, status,
+            scheduled_at_ms, status, visibility, moderation_status,
             upvotes, downvotes, score, hot_score, wilson_score,
             created_at_ms, updated_at_ms
          ) VALUES (
             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,0,?13,?14,?15,?16,
-            ?17,?18,0,?19,?20,?21,?22,?23,?24,?25,?26,1,0,1,?27,?28,?29,?29
+            ?17,?18,0,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,1,0,1,?29,?30,?31,?31
          )",
         params![
             root_post_id,
@@ -1029,6 +1049,8 @@ pub fn create_post_tx(
             removed_reason,
             req.scheduled_at_ms,
             req.status.as_str(),
+            effective_visibility.as_str(),
+            initial_mod_status,
             hot,
             wilson,
             now_ms,
@@ -1044,7 +1066,10 @@ pub fn create_post_tx(
     )
     .map_err(|e| db_err("insert initial post vote", e))?;
 
-    if req.status == PostStatus::Published && !is_removed {
+    if req.status == PostStatus::Published
+        && !is_removed
+        && effective_visibility == gpui_telegram_proto::ContentVisibility::Public
+    {
         tx.execute(
             "UPDATE community_actors SET posts_count = posts_count + 1, updated_at_ms = ?2 WHERE actor_id = ?1",
             params![author_actor_id, now_ms],
@@ -1135,9 +1160,10 @@ pub fn create_post_tx(
                 link_preview_json, media_json, thread_root_id, parent_post_id,
                 thread_index, thread_total, hashtags_json, mentions_json,
                 is_spoiler, is_nsfw, is_removed, removed_reason, scheduled_at_ms,
-                status, upvotes, downvotes, score, hot_score, wilson_score,
+                status, visibility, moderation_status,
+                upvotes, downvotes, score, hot_score, wilson_score,
                 created_at_ms, updated_at_ms
-             ) VALUES (?1,?2,?3,'micro',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1,0,1,?19,?20,?21,?21)",
+             ) VALUES (?1,?2,?3,'micro',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,1,0,1,?21,?22,?23,?23)",
             params![
                 part_id,
                 community.as_ref().map(|c| c.community_id.as_str()),
@@ -1157,6 +1183,8 @@ pub fn create_post_tx(
                 removed_reason,
                 req.scheduled_at_ms,
                 req.status.as_str(),
+                effective_visibility.as_str(),
+                initial_mod_status,
                 reddit_hot(1, 0, part_ts),
                 wilson_lower_bound(1, 0, 1.96),
                 part_ts,
@@ -1220,6 +1248,7 @@ pub fn update_post_tx(
     let new_nsfw = patch.is_nsfw.unwrap_or(existing.is_nsfw);
     let new_spoiler = patch.is_spoiler.unwrap_or(existing.is_spoiler);
     let new_status = patch.status.unwrap_or(existing.status);
+    let new_visibility = patch.visibility.unwrap_or(existing.visibility);
     let new_sched = patch.scheduled_at_ms.or(existing.scheduled_at_ms);
 
     if new_status == PostStatus::Deleted {
@@ -1275,11 +1304,20 @@ pub fn update_post_tx(
         new_body
     ));
 
+    let next_mod_status = if new_visibility == gpui_telegram_proto::ContentVisibility::Private
+        || new_status != PostStatus::Published
+    {
+        "private_exempt"
+    } else {
+        "approved"
+    };
+
     tx.execute(
         "UPDATE community_posts SET
             title=?2, body_markdown=?3, flair_text=?4, is_nsfw=?5, is_spoiler=?6,
-            status=?7, scheduled_at_ms=?8, hashtags_json=?9, mentions_json=?10,
-            edited_at_ms=?11, updated_at_ms=?11
+            status=?7, visibility=?8, moderation_status=?9, scheduled_at_ms=?10,
+            hashtags_json=?11, mentions_json=?12,
+            edited_at_ms=?13, updated_at_ms=?13
          WHERE post_id=?1",
         params![
             post_id,
@@ -1289,6 +1327,8 @@ pub fn update_post_tx(
             new_nsfw as i64,
             new_spoiler as i64,
             new_status.as_str(),
+            new_visibility.as_str(),
+            next_mod_status,
             new_sched,
             serde_json::to_string(&ent.hashtags)?,
             serde_json::to_string(&ent.mentions)?,
@@ -1297,38 +1337,38 @@ pub fn update_post_tx(
     )
     .map_err(|e| db_err("update post", e))?;
 
-    // Maintain accurate posts_count on Draft/Scheduled <-> Published transitions
-    if !existing.is_removed {
-        if matches!(existing.status, PostStatus::Draft | PostStatus::Scheduled)
-            && new_status == PostStatus::Published
-        {
+    // Maintain accurate posts_count on Draft/Scheduled/Private <-> Public Published transitions
+    let was_public_live = existing.status == PostStatus::Published
+        && !existing.is_removed
+        && existing.visibility == gpui_telegram_proto::ContentVisibility::Public;
+    let now_public_live = new_status == PostStatus::Published
+        && !existing.is_removed
+        && new_visibility == gpui_telegram_proto::ContentVisibility::Public;
+    if !was_public_live && now_public_live {
+        tx.execute(
+            "UPDATE community_actors SET posts_count = posts_count + 1, updated_at_ms = ?2 WHERE actor_id = ?1",
+            params![existing.author_actor_id, now_ms],
+        )
+        .map_err(|e| db_err("inc actor posts_count on publish", e))?;
+        if let Some(cid) = existing.community_id.as_deref() {
             tx.execute(
-                "UPDATE community_actors SET posts_count = posts_count + 1, updated_at_ms = ?2 WHERE actor_id = ?1",
-                params![existing.author_actor_id, now_ms],
+                "UPDATE communities SET posts_count = posts_count + 1, updated_at_ms = ?2 WHERE community_id = ?1",
+                params![cid, now_ms],
             )
-            .map_err(|e| db_err("inc actor posts_count on publish", e))?;
-            if let Some(cid) = existing.community_id.as_deref() {
-                tx.execute(
-                    "UPDATE communities SET posts_count = posts_count + 1, updated_at_ms = ?2 WHERE community_id = ?1",
-                    params![cid, now_ms],
-                )
-                .map_err(|e| db_err("inc community posts_count on publish", e))?;
-            }
-        } else if existing.status == PostStatus::Published
-            && matches!(new_status, PostStatus::Draft | PostStatus::Scheduled)
-        {
+            .map_err(|e| db_err("inc community posts_count on publish", e))?;
+        }
+    } else if was_public_live && !now_public_live {
+        tx.execute(
+            "UPDATE community_actors SET posts_count = MAX(0, posts_count - 1), updated_at_ms = ?2 WHERE actor_id = ?1",
+            params![existing.author_actor_id, now_ms],
+        )
+        .map_err(|e| db_err("dec actor posts_count on unpublish", e))?;
+        if let Some(cid) = existing.community_id.as_deref() {
             tx.execute(
-                "UPDATE community_actors SET posts_count = MAX(0, posts_count - 1), updated_at_ms = ?2 WHERE actor_id = ?1",
-                params![existing.author_actor_id, now_ms],
+                "UPDATE communities SET posts_count = MAX(0, posts_count - 1), updated_at_ms = ?2 WHERE community_id = ?1",
+                params![cid, now_ms],
             )
-            .map_err(|e| db_err("dec actor posts_count on unpublish", e))?;
-            if let Some(cid) = existing.community_id.as_deref() {
-                tx.execute(
-                    "UPDATE communities SET posts_count = MAX(0, posts_count - 1), updated_at_ms = ?2 WHERE community_id = ?1",
-                    params![cid, now_ms],
-                )
-                .map_err(|e| db_err("dec community posts_count on unpublish", e))?;
-            }
+            .map_err(|e| db_err("dec community posts_count on unpublish", e))?;
         }
     }
 
@@ -1394,20 +1434,34 @@ pub fn vote_post_tx(
             "vote direction must be -1, 0, or 1".to_string(),
         ));
     }
-    let (author_id, comm_slug, mut up, mut down, created_at_ms): (
+    let (author_id, comm_slug, mut up, mut down, created_at_ms, hashtags_json, title_opt, body_md): (
         String,
         Option<String>,
         i64,
         i64,
         i64,
+        String,
+        Option<String>,
+        String,
     ) = tx
         .query_row(
-            "SELECT p.author_actor_id, c.slug, p.upvotes, p.downvotes, p.created_at_ms
+            "SELECT p.author_actor_id, c.slug, p.upvotes, p.downvotes, p.created_at_ms, p.hashtags_json, p.title, p.body_markdown
              FROM community_posts p
              LEFT JOIN communities c ON c.community_id = p.community_id
              WHERE p.post_id = ?1",
             params![post_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| db_err("lookup post for vote", e))?
@@ -1473,6 +1527,8 @@ pub fn vote_post_tx(
         if let Some(slug) = comm_slug.as_deref() {
             bump_affinity_conn(tx, actor_id, "community", slug, aff_delta * 0.7, now_ms)?;
         }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, aff_delta * 0.65, now_ms)?;
     }
 
     Ok(VoteResponse {
@@ -1490,11 +1546,20 @@ pub fn toggle_like_post_tx(
     post_id: &str,
     now_ms: i64,
 ) -> Result<ToggleActionResponse> {
-    let author_id: String = tx
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
         .query_row(
-            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
             params![post_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| db_err("lookup post for like", e))?
@@ -1524,7 +1589,14 @@ pub fn toggle_like_post_tx(
             params![post_id],
         )
         .map_err(|e| db_err("inc post likes", e))?;
-        bump_affinity_conn(tx, actor_id, "author", &author_id, 1.0, now_ms)?;
+        if author_id != actor_id {
+            bump_affinity_conn(tx, actor_id, "author", &author_id, 1.0, now_ms)?;
+        }
+        if let Some(slug) = comm_slug.as_deref() {
+            bump_affinity_conn(tx, actor_id, "community", slug, 0.7, now_ms)?;
+        }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, 0.65, now_ms)?;
         true
     };
     let count: i64 = tx
@@ -1547,11 +1619,20 @@ pub fn toggle_repost_tx(
     post_id: &str,
     now_ms: i64,
 ) -> Result<RepostResponse> {
-    let author_id: String = tx
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
         .query_row(
-            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
             params![post_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| db_err("lookup post for repost", e))?
@@ -1580,7 +1661,14 @@ pub fn toggle_repost_tx(
             params![post_id],
         )
         .map_err(|e| db_err("inc reposts_count", e))?;
-        bump_affinity_conn(tx, actor_id, "author", &author_id, 2.5, now_ms)?;
+        if author_id != actor_id {
+            bump_affinity_conn(tx, actor_id, "author", &author_id, 2.5, now_ms)?;
+        }
+        if let Some(slug) = comm_slug.as_deref() {
+            bump_affinity_conn(tx, actor_id, "community", slug, 1.75, now_ms)?;
+        }
+        let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+        bump_post_tags_affinity_conn(tx, actor_id, &tags, 1.5, now_ms)?;
         insert_notification_conn(
             tx,
             &author_id,
@@ -1616,11 +1704,24 @@ pub fn toggle_bookmark_tx(
     force_remove: Option<bool>,
     now_ms: i64,
 ) -> Result<BookmarkResponse> {
-    if hydrate_post_row_conn(tx, post_id, None)?.is_none() {
-        return Err(TelegramError::NotFound(format!(
-            "post '{post_id}' not found"
-        )));
-    }
+    let (author_id, comm_slug, hashtags_json, title_opt, body_md): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT p.author_actor_id, c.slug, p.hashtags_json, p.title, p.body_markdown
+             FROM community_posts p
+             LEFT JOIN communities c ON c.community_id = p.community_id
+             WHERE p.post_id = ?1",
+            params![post_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| db_err("lookup post for bookmark", e))?
+        .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
     let folder = folder_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1660,6 +1761,14 @@ pub fn toggle_bookmark_tx(
         if exists.is_none() {
             tx.execute("UPDATE community_posts SET bookmarks_count = bookmarks_count + 1 WHERE post_id = ?1", params![post_id])
                 .map_err(|e| db_err("inc bookmarks_count", e))?;
+            if author_id != actor_id {
+                bump_affinity_conn(tx, actor_id, "author", &author_id, 2.0, now_ms)?;
+            }
+            if let Some(slug) = comm_slug.as_deref() {
+                bump_affinity_conn(tx, actor_id, "community", slug, 1.4, now_ms)?;
+            }
+            let tags = extract_normalized_post_tags(&hashtags_json, title_opt.as_deref(), &body_md);
+            bump_post_tags_affinity_conn(tx, actor_id, &tags, 1.3, now_ms)?;
         }
         true
     };
@@ -1966,16 +2075,19 @@ pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> R
         return Ok(true);
     }
 
+    // Use CROSS JOIN to force SQLite to drive from `comm_media_ref_index(media_id, source_kind)`
+    // instead of scanning all published posts via `idx_community_posts_feed_new` when un-analyzed.
     let post_hit: i64 = conn
         .query_row(
             "SELECT EXISTS(
                 SELECT 1
                 FROM comm_media_ref_index r
-                JOIN community_posts p ON p.post_id = r.source_id
+                CROSS JOIN community_posts p ON p.post_id = r.source_id
                 WHERE r.media_id = ?1
                   AND r.source_kind = 'post'
                   AND p.status = 'published'
                   AND p.is_removed = 0
+                  AND p.visibility != 'private'
                 LIMIT 1
             )",
             params![trimmed],
@@ -1991,8 +2103,8 @@ pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> R
             "SELECT EXISTS(
                 SELECT 1
                 FROM comm_media_ref_index r
-                JOIN community_comments c ON c.comment_id = r.source_id
-                JOIN community_posts p ON p.post_id = c.post_id
+                CROSS JOIN community_comments c ON c.comment_id = r.source_id
+                CROSS JOIN community_posts p ON p.post_id = c.post_id
                 WHERE r.media_id = ?1
                   AND r.source_kind = 'comment'
                   AND c.is_removed = 0
@@ -2455,14 +2567,14 @@ mod perf_proof_tests {
         store
             .with_conn(|conn| {
                 let queries = [
-                    "SELECT 1 FROM community_actors WHERE avatar_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM community_actors WHERE banner_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM communities WHERE icon_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM communities WHERE banner_media_id = 'x' LIMIT 1",
-                    "SELECT 1 FROM comm_media_ref_index r JOIN community_posts p ON p.post_id = r.source_id WHERE r.media_id = 'x' AND r.source_kind = 'post' AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
-                    "SELECT 1 FROM comm_media_ref_index r JOIN community_comments c ON c.comment_id = r.source_id JOIN community_posts p ON p.post_id = c.post_id WHERE r.media_id = 'x' AND r.source_kind = 'comment' AND c.is_removed = 0 AND c.is_deleted = 0 AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
+                    ("SELECT 1 FROM community_actors WHERE avatar_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM community_actors WHERE banner_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM communities WHERE icon_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM communities WHERE banner_media_id = 'x' LIMIT 1", false),
+                    ("SELECT 1 FROM comm_media_ref_index r CROSS JOIN community_posts p ON p.post_id = r.source_id WHERE r.media_id = 'x' AND r.source_kind = 'post' AND p.status = 'published' AND p.is_removed = 0 AND p.visibility != 'private' LIMIT 1", true),
+                    ("SELECT 1 FROM comm_media_ref_index r CROSS JOIN community_comments c ON c.comment_id = r.source_id CROSS JOIN community_posts p ON p.post_id = c.post_id WHERE r.media_id = 'x' AND r.source_kind = 'comment' AND c.is_removed = 0 AND c.is_deleted = 0 AND p.status = 'published' AND p.is_removed = 0 LIMIT 1", true),
                 ];
-                for sql in queries {
+                for (sql, expect_media_ref_outer) in queries {
                     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                     let plans: Vec<String> = stmt
                         .query_map([], |r| r.get::<_, String>(3))
@@ -2473,6 +2585,14 @@ mod perf_proof_tests {
                         plans.iter().all(|p| !p.starts_with("SCAN ")),
                         "query plan unexpectedly performed full table SCAN for `{sql}`: {plans:?}"
                     );
+                    if expect_media_ref_outer {
+                        assert!(
+                            plans
+                                .first()
+                                .is_some_and(|p| p.starts_with("SEARCH r USING COVERING INDEX")),
+                            "join outer loop must drive from comm_media_ref_index `r` for `{sql}`: {plans:?}"
+                        );
+                    }
                 }
                 Ok(())
             })

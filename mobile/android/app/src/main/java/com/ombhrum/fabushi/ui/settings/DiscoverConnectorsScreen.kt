@@ -165,6 +165,12 @@ internal fun DiscoverConnectorsScreen(
                             )
                         }
                         TextButton(
+                            onClick = { settingsViewModel.probeMarketplaceConnection(conn.appId) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("探测")
+                        }
+                        TextButton(
                             onClick = { settingsViewModel.disconnectMarketplaceApp(conn.connectionId) },
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
@@ -232,6 +238,10 @@ internal fun DiscoverConnectorsScreen(
                         isConnected = isConnected,
                         onConnect = {
                             when {
+                                item.category.equals("agents", ignoreCase = true) || item.kind.equals("agent", ignoreCase = true) ->
+                                    settingsViewModel.installMarketplaceAgent(item.id)
+                                item.category.equals("skills", ignoreCase = true) || item.kind.equals("skill", ignoreCase = true) ->
+                                    settingsViewModel.installMarketplaceSkill(item.id)
                                 item.authType.equals("oauth", ignoreCase = true) ->
                                     settingsViewModel.startMarketplaceOAuth(item.id)
                                 item.authType.equals("api_key", ignoreCase = true) ||
@@ -244,7 +254,7 @@ internal fun DiscoverConnectorsScreen(
                         onDisconnect = {
                             existingConn?.let { settingsViewModel.disconnectMarketplaceApp(it.connectionId) }
                         },
-                        onOpenBot = { onOpenBotChat(item.id) },
+                        onOpenBot = { onOpenBotChat(item.slug.ifBlank { item.id }) },
                     )
                 }
             }

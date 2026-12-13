@@ -13,6 +13,7 @@ pub mod auth;
 pub mod chats;
 pub mod events;
 pub mod ops;
+pub mod plugins;
 pub mod state;
 
 use jni::JNIEnv;
@@ -99,15 +100,34 @@ impl AndroidHost {
         if let Some(sub) = method.strip_prefix("app.") {
             return ops::handle_app_rpc(self, sub, params);
         }
+        if let Some(sub) = method.strip_prefix("plugins.") {
+            return plugins::handle_plugins_rpc(self, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("miniapps.") {
+            return plugins::handle_miniapps_rpc(self, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("scenes.") {
+            return plugins::handle_scenes_rpc(self, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("moderation.") {
+            return plugins::handle_moderation_rpc(self, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("hermes.") {
+            return ops::handle_hermes_rpc(self, sub, params);
+        }
+        if let Some(sub) = method.strip_prefix("activity.") {
+            return ops::handle_activity_rpc(self, sub, params);
+        }
 
         // Minimal compatibility aliases preserved for MiniAppWebMcpSurface / diagnostics
         match method {
+            "platform.request" => plugins::handle_platform_request_compat(self, params),
             "feature.info" => Ok(json!({
                 "platform": "android",
                 "protocol_version": "3",
-                "runtime_version": if self.test_mode { "3.0.0-test" } else { "3.0.0" },
-                "desktop_kernel_version": "2.27.0",
-                "desktop_kernel_commit": "4af5cec6dd",
+                "runtime_version": if self.test_mode { "3.1.0-test" } else { "3.1.0" },
+                "desktop_kernel_version": "2.60.2",
+                "desktop_kernel_commit": "938bb75bf9",
                 "engine": "gpui-fabushi-single-kernel",
             })),
             "feature.auth.status" => {

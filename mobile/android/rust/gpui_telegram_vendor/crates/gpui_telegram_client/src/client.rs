@@ -256,7 +256,11 @@ impl TelegramClient {
         );
 
         let now_ms = chrono::Utc::now().timestamp_millis().max(1) as u64;
-        let persisted_max = local_store.max_outbox_nonce();
+        const LOCAL_CARD_ID_BASE: u64 = 0x7FFF_0000_0000_0000;
+        let persisted_max = local_store
+            .max_outbox_nonce()
+            .max(local_store.max_side_chat_message_id_below(LOCAL_CARD_ID_BASE))
+            .max(local_store.max_pending_bot_archive_nonce());
         let safe_max = (i64::MAX as u64).saturating_sub(1_000_000);
         let seed_nonce = now_ms
             .min(safe_max)
@@ -1130,6 +1134,150 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn fabushi_moments_list_ranked_with_active_token(
+        &self,
+        author_id: Option<&str>,
+        limit: Option<usize>,
+        mode: Option<gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentRankModeDto>,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentsListResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .list_moments_ranked(&token, author_id, None, limit, mode)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_submit_feedback_with_active_token(
+        &self,
+        post_id: &str,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentFeedbackRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentFeedbackResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .submit_moment_feedback(&token, post_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_get_recommendation_profile_with_active_token(
+        &self,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileSummaryDto,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .get_moment_recommendation_profile(&token)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn scenes(&self) -> crate::net::ScenesClient {
+        crate::net::ScenesClient::new(self.http_client.clone())
+    }
+
+    pub fn shop(&self) -> crate::net::ShopClient {
+        crate::net::ShopClient::new(self.http_client.clone())
+    }
+
+    pub async fn fabushi_shop_list_goods_with_active_token(
+        &self,
+        query: &gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsListQuery,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsListResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .list_goods(&token, query)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_get_goods_with_active_token(
+        &self,
+        goods_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .get_goods(&token, goods_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_create_goods_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_shop_contracts::CreateShopGoodsRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .create_goods(&token, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_update_goods_with_active_token(
+        &self,
+        goods_id: &str,
+        req: &gpui_telegram_proto::fabushi_shop_contracts::UpdateShopGoodsRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .update_goods(&token, goods_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_shop_delete_goods_with_active_token(
+        &self,
+        goods_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_shop_contracts::DeleteShopGoodsResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.shop()
+            .delete_goods(&token, goods_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn hermes_magpie_update_masking_with_token(
         &self,
         token: &str,
@@ -1329,25 +1477,24 @@ impl TelegramClient {
         self.ensure_pinned_session(expected_epoch, token)?;
         let pending = self.http_client.poll_local_computer_commands(token).await?;
         self.ensure_pinned_session(expected_epoch, token)?;
-        let mut processed = Vec::new();
+        let mut waiting = Vec::new();
         for cmd in pending {
             if cmd.requires_user_approval && !cmd.approved {
+                waiting.push(cmd);
                 continue;
             }
             self.ensure_pinned_session(expected_epoch, token)?;
-            let exec_res = crate::net::api_computers::execute_local_computer_op(
-                &cmd.node_id,
-                &cmd.command_id,
-                &cmd.operation,
-            )
-            .await;
+            let Some(exec_res) =
+                crate::net::api_computers::execute_approved_local_computer_command_once(&cmd).await
+            else {
+                continue;
+            };
             self.ensure_pinned_session(expected_epoch, token)?;
             self.http_client
                 .complete_computer_command(token, &cmd.command_id, &exec_res)
                 .await?;
-            processed.push(cmd);
         }
-        Ok(processed)
+        Ok(waiting)
     }
 
     pub async fn execute_remote_computer_op_with_token(
@@ -2095,6 +2242,37 @@ impl TelegramClient {
     ) -> std::result::Result<UserVaultEnvelopeResponse, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.get_user_vault_envelope(token).await
+    }
+
+    pub fn get_user_vault_account_wrap_key(
+        &self,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<
+            gpui_telegram_proto::user_vault::AccountWrapKeyResponse,
+            HttpClientError,
+        >,
+    > + Send
+    + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_user_vault_account_wrap_key_with_token(&token, expected_epoch)
+                .await
+        }
+    }
+
+    pub async fn get_user_vault_account_wrap_key_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<
+        gpui_telegram_proto::user_vault::AccountWrapKeyResponse,
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .get_user_vault_account_wrap_key(token)
+            .await
     }
 
     pub fn put_user_vault_envelope<'a>(

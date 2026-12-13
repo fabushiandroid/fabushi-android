@@ -1,0 +1,60 @@
+[package]
+name = "fabushi_harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Unified Fabushi Agent Harness core: branding, security policies, OS sandbox, progressive tool discovery, state storage, OS keyring vault, and isolated git worktree leases"
+
+[dependencies]
+browser-policy = { workspace = true }
+opencode_core = { workspace = true }
+bot-browser = { workspace = true }
+gpui_telegram_proto = { workspace = true }
+fabushi_subscription = { workspace = true }
+
+tokio = { workspace = true }
+tokio-util = "0.7"
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+parking_lot = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+hkdf = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+subtle = "2.6"
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ed25519-dalek = { workspace = true }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "sha256"] }
+ring = "0.17"
+uuid = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = "0.10"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
+axum = { workspace = true }
+url = "2"
+encoding_rs = "0.8"
+notify = "8.2.0"
+fs2 = "0.4"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tempfile = "3"
+wasmi = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]

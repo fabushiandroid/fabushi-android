@@ -3,7 +3,7 @@ name = "mahayana_android_host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Razor-thin Android JNI bridge delegating directly to Desktop's canonical gpui_telegram_client + opencode_core single kernel"
+description = "Thin Android JNI bridge delegating directly to Desktop v2.60.2 gpui_telegram_client + fabushi_harness + fabushi_miniapp + opencode_core single kernel"
 
 [lib]
 name = "mahayana_app_host"
@@ -14,6 +14,11 @@ gpui_telegram_client = { workspace = true }
 gpui_telegram_proto = { workspace = true }
 gpui_telegram_core = { workspace = true }
 opencode_core = { workspace = true }
+fabushi_subscription = { workspace = true }
+fabushi_harness = { workspace = true }
+fabushi_miniapp = { workspace = true }
+browser-policy = { workspace = true }
+fabushi_ui_specs = { workspace = true }
 
 jni = "0.21"
 tokio = { workspace = true }
@@ -21,6 +26,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+hex = { workspace = true }
 argon2 = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }

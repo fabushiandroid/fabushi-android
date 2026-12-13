@@ -392,32 +392,84 @@ suspend fun KernelClient.redeemCode(code: String): Result<String> = call(
         ?: "兑换成功"
 }
 
-suspend fun KernelClient.marketplaceCatalog(
+private fun parseMarketplaceItem(a: JSONObject, forcedKind: String? = null, fallbackCat: String = "apps"): MarketplaceItem {
+    val itemId = a.optNonBlank("appId")
+        ?: a.optNonBlank("app_id")
+        ?: a.optNonBlank("slug")
+        ?: a.optString("id", "")
+    val kind = forcedKind ?: a.optNonBlank("kind") ?: when (fallbackCat.lowercase()) {
+        "agents" -> "agent"
+        "skills" -> "skill"
+        else -> "connector"
+    }
+    return MarketplaceItem(
+        id = itemId,
+        name = a.optString("name", a.optString("title", itemId)),
+        description = a.optNonBlank("zhDescription")
+            ?: a.optNonBlank("zh_description")
+            ?: a.optString("description", ""),
+        category = a.optNonBlank("category") ?: fallbackCat,
+        verified = a.optBoolean("verified", a.optBoolean("isOfficial", false)),
+        connected = a.optBoolean("connected", false),
+        authType = a.optNonBlank("authKind")
+            ?: a.optNonBlank("authType")
+            ?: a.optNonBlank("auth_type")
+            ?: "none",
+        kind = kind,
+        slug = a.optNonBlank("slug") ?: itemId,
+        tagline = a.optNonBlank("zhTagline") ?: a.optNonBlank("zh_tagline") ?: a.optString("tagline", ""),
+        installs = a.optLong("installs", 0L),
+        brandHex = a.optNonBlank("brandHex") ?: a.optNonBlank("brand_hex"),
+    )
+}
+
+suspend fun KernelClient.marketplaceCatalogBundle(
     category: String? = null,
     query: String? = null,
-): Result<List<MarketplaceItem>> = call(
+): Result<MarketplaceCatalogBundle> = call(
     "marketplace.catalog",
     JSONObject().apply {
-        category?.let { put("category", it) }
+        category?.takeIf { it.isNotBlank() && it != "apps" && it != "agents" && it != "skills" }
+            ?.let { put("category", it) }
         query?.takeIf { it.isNotBlank() }?.let { put("query", it) }
     },
 ) {
-    it.optJSONArray("apps").mapObjects { a ->
-        val itemId = a.optNonBlank("appId")
-            ?: a.optNonBlank("app_id")
-            ?: a.optNonBlank("slug")
-            ?: a.optString("id", "")
-        MarketplaceItem(
-            id = itemId,
-            name = a.optString("name", ""),
-            description = a.optNonBlank("zhDescription")
-                ?: a.optNonBlank("zh_description")
-                ?: a.optString("description", ""),
-            category = a.optString("category", category ?: "apps"),
-            verified = a.optBoolean("verified", a.optBoolean("isOfficial", false)),
-            connected = a.optBoolean("connected", false),
-            authType = a.optNonBlank("authType") ?: a.optNonBlank("auth_type") ?: "none",
+    val apps = it.optJSONArray("apps").mapObjects { a -> parseMarketplaceItem(a, fallbackCat = "apps") }
+    val agents = it.optJSONArray("agents").mapObjects { a -> parseMarketplaceItem(a, forcedKind = "agent", fallbackCat = "agents") }
+    val skills = it.optJSONArray("skills").mapObjects { a -> parseMarketplaceItem(a, forcedKind = "skill", fallbackCat = "skills") }
+    val connections = it.optJSONArray("connections").mapObjects { c ->
+        val appId = c.optNonBlank("appId") ?: c.optString("app_id", "")
+        val connId = c.optNonBlank("connectionId")
+            ?: c.optNonBlank("connection_id")
+            ?: c.optNonBlank("mcpServerId")
+            ?: c.optNonBlank("mcp_server_id")
+            ?: c.optNonBlank("id")
+            ?: appId
+        MarketplaceConnection(
+            connectionId = connId,
+            appId = appId,
+            name = c.optNonBlank("name") ?: appId,
+            status = c.optString("status", "connected"),
         )
+    }
+    MarketplaceCatalogBundle(
+        apps = apps,
+        agents = agents,
+        skills = skills,
+        connections = connections,
+        isOfflineBundled = it.optString("source", "") == "bundled_offline",
+    )
+}
+
+suspend fun KernelClient.marketplaceCatalog(
+    category: String? = null,
+    query: String? = null,
+): Result<List<MarketplaceItem>> = marketplaceCatalogBundle(category, query).map { bundle ->
+    when (category?.lowercase()) {
+        "apps" -> bundle.apps
+        "agents" -> bundle.agents
+        "skills" -> bundle.skills
+        else -> bundle.allItems
     }
 }
 
@@ -461,8 +513,16 @@ suspend fun KernelClient.marketplaceConnectApp(
     )
 }
 
+suspend fun KernelClient.marketplaceProbeConnection(appId: String): Result<String> = call(
+    "marketplace.probeConnection",
+    JSONObject().put("app_id", appId),
+) { it.optString("status", "ok") }
+
 suspend fun KernelClient.marketplaceDisconnectApp(connectionId: String): Result<Unit> =
     callUnit("marketplace.disconnectApp", JSONObject().put("connection_id", connectionId))
+
+suspend fun KernelClient.marketplaceDeleteMcp(serverId: String): Result<Unit> =
+    callUnit("marketplace.deleteMcp", JSONObject().put("server_id", serverId))
 
 suspend fun KernelClient.marketplaceInstallAgent(agentId: String): Result<Unit> =
     callUnit("marketplace.installAgent", JSONObject().put("agent_id", agentId))
@@ -553,10 +613,13 @@ suspend fun KernelClient.getPreferences(): Result<AppPreferences> =
 suspend fun KernelClient.setPreferences(patch: JSONObject): Result<AppPreferences> =
     call("app.setPreferences", patch) { KernelParsers.parsePreferences(it) }
 
+suspend fun KernelClient.checkpointWal(): Result<Unit> = callUnit("app.checkpointWal")
+
 suspend fun KernelClient.storageStats(): Result<StorageStats> = call("app.storageStats") {
     StorageStats(
         dbBytes = it.optLong("db_bytes", 0L),
         mediaCacheBytes = it.optLong("media_cache_bytes", 0L),
+        appsBytes = it.optLong("apps_bytes", 0L),
         totalBytes = it.optLong("total_bytes", 0L),
         cachedChats = it.optInt("cached_chats", 0),
     )
@@ -566,3 +629,403 @@ suspend fun KernelClient.clearCache(includeMedia: Boolean = true): Result<Long> 
     "app.clearCache",
     JSONObject().put("include_media", includeMedia),
 ) { it.optLong("cleared_bytes", 0L) }
+
+// ============================================================================
+// 11. Desktop-Aligned Plugin System (plugins.*)
+// ============================================================================
+
+suspend fun KernelClient.pluginsEnsureFlagship(force: Boolean = false): Result<InstalledPlugin?> = call(
+    "plugins.ensureFlagship",
+    JSONObject().put("force", force),
+) { it.optJSONObject("plugin")?.let(KernelParsers::parseInstalledPlugin) }
+
+suspend fun KernelClient.pluginsListInstalled(): Result<List<InstalledPlugin>> = call("plugins.listInstalled") {
+    val fapps = it.optJSONArray("plugins").mapObjects(KernelParsers::parseInstalledPlugin)
+    val hosted = it.optJSONArray("hosted_apps").mapObjects(KernelParsers::parseHostedAppAsPlugin)
+    fapps + hosted
+}
+
+suspend fun KernelClient.pluginsListCatalog(
+    query: String? = null,
+    category: String? = null,
+    distributionKind: String? = null,
+    hasUiOnly: Boolean = false,
+    swipeFeedOnly: Boolean = false,
+): Result<List<PluginCatalogItem>> = call(
+    "plugins.listCatalog",
+    JSONObject().apply {
+        query?.takeIf { it.isNotBlank() }?.let { put("query", it) }
+        category?.takeIf { it.isNotBlank() }?.let { put("category", it) }
+        distributionKind?.takeIf { it.isNotBlank() }?.let { put("distribution_kind", it) }
+        if (hasUiOnly) put("has_ui", true)
+        if (swipeFeedOnly) put("swipe_feed", true)
+    },
+) { it.optJSONArray("items").mapObjects(KernelParsers::parsePluginCatalogItem) }
+
+suspend fun KernelClient.pluginsInspectArchive(
+    filePath: String? = null,
+    archiveBase64: String? = null,
+    filenameHint: String? = null,
+): Result<PluginArchivePreview> = call(
+    "plugins.inspectArchive",
+    JSONObject().apply {
+        filePath?.let { put("file_path", it) }
+        archiveBase64?.let { put("archive_base64", it) }
+        filenameHint?.let { put("filename_hint", it) }
+    },
+) { KernelParsers.parsePluginArchivePreview(it) }
+
+suspend fun KernelClient.pluginsInstallArchive(
+    filePath: String? = null,
+    archiveBase64: String? = null,
+    filenameHint: String? = null,
+    approvedDiff: Boolean = false,
+): Result<InstalledPlugin> = call(
+    "plugins.installArchive",
+    JSONObject().put("approved_diff", approvedDiff).apply {
+        filePath?.let { put("file_path", it) }
+        archiveBase64?.let { put("archive_base64", it) }
+        filenameHint?.let { put("filename_hint", it) }
+    },
+) { KernelParsers.parseInstalledPlugin(it.optJSONObject("plugin") ?: it) }
+
+suspend fun KernelClient.pluginsInstallFromCatalog(
+    appId: String,
+    version: String? = null,
+    approvedDiff: Boolean = true,
+): Result<InstalledPlugin> = call(
+    "plugins.installFromCatalog",
+    JSONObject().put("app_id", appId).put("approved_diff", approvedDiff).apply {
+        version?.takeIf { it.isNotBlank() }?.let { put("version", it) }
+    },
+) {
+    it.optJSONObject("plugin")?.let(KernelParsers::parseInstalledPlugin)
+        ?: it.optJSONObject("hosted_app")?.let(KernelParsers::parseHostedAppAsPlugin)
+        ?: KernelParsers.parseInstalledPlugin(it)
+}
+
+suspend fun KernelClient.pluginsSetEnabled(appId: String, enabled: Boolean): Result<Unit> = callUnit(
+    "plugins.setEnabled",
+    JSONObject().put("app_id", appId).put("enabled", enabled),
+)
+
+suspend fun KernelClient.pluginsRollback(appId: String): Result<InstalledPlugin> = call(
+    "plugins.rollback",
+    JSONObject().put("app_id", appId),
+) { KernelParsers.parseInstalledPlugin(it.optJSONObject("plugin") ?: it) }
+
+suspend fun KernelClient.pluginsUninstall(appId: String): Result<Unit> = callUnit(
+    "plugins.uninstall",
+    JSONObject().put("app_id", appId),
+)
+
+suspend fun KernelClient.pluginsLaunchInfo(
+    appId: String,
+    interactiveMode: String = "interactive",
+    autoTour: Boolean = false,
+    muted: Boolean = false,
+): Result<PluginLaunchInfo> = call(
+    "plugins.launchInfo",
+    JSONObject()
+        .put("app_id", appId)
+        .put("interaction_mode", interactiveMode)
+        .put("auto_tour", autoTour)
+        .put("muted", muted),
+) { KernelParsers.parsePluginLaunchInfo(it) }
+
+suspend fun KernelClient.pluginsDispatchHostRpc(
+    appId: String,
+    requestJson: JSONObject,
+): Result<JSONObject> = call(
+    "plugins.dispatchHostRpc",
+    JSONObject().put("app_id", appId).put("request", requestJson),
+) { it }
+
+suspend fun KernelClient.pluginsInvokeWasmTool(
+    appId: String,
+    toolName: String,
+    arguments: JSONObject = JSONObject(),
+): Result<JSONObject> = call(
+    "plugins.invokeWasmTool",
+    JSONObject().put("app_id", appId).put("tool_name", toolName).put("arguments", arguments),
+) { it }
+
+suspend fun KernelClient.pluginsRecordCrash(appId: String, reason: String): Result<JSONObject> = call(
+    "plugins.recordCrash",
+    JSONObject().put("app_id", appId).put("reason", reason),
+) { it }
+
+suspend fun KernelClient.pluginsSyncPull(appId: String, sinceRev: Long = 0L): Result<JSONObject> = call(
+    "plugins.syncPull",
+    JSONObject().put("app_id", appId).put("since_rev", sinceRev),
+) { it }
+
+suspend fun KernelClient.pluginsSyncPush(appId: String, sinceRev: Long = 0L): Result<JSONObject> = call(
+    "plugins.syncPush",
+    JSONObject().put("app_id", appId).put("since_rev", sinceRev),
+) { it }
+
+// ============================================================================
+// 12. Bot MiniApps (miniapps.*)
+// ============================================================================
+
+suspend fun KernelClient.miniAppsLaunch(
+    botUsername: String,
+    shortName: String? = null,
+    chatId: Long? = null,
+    startParam: String? = null,
+    launchMode: String = "full_screen",
+): Result<MiniAppLaunchResult> = call(
+    "miniapps.launch",
+    JSONObject().put("bot_username", botUsername.removePrefix("@")).put("launch_mode", launchMode).apply {
+        shortName?.takeIf { it.isNotBlank() }?.let { put("short_name", it) }
+        chatId?.let { put("chat_id", it) }
+        startParam?.takeIf { it.isNotBlank() }?.let { put("start_param", it) }
+    },
+) { KernelParsers.parseMiniAppLaunchResult(it) }
+
+suspend fun KernelClient.miniAppsSendAction(
+    botUsername: String,
+    shortName: String,
+    actionId: String,
+    payload: JSONObject = JSONObject(),
+    chatId: Long? = null,
+): Result<JSONObject> = call(
+    "miniapps.sendAction",
+    JSONObject()
+        .put("bot_username", botUsername.removePrefix("@"))
+        .put("short_name", shortName)
+        .put("action_id", actionId)
+        .put("payload", payload)
+        .apply { chatId?.let { put("chat_id", it) } },
+) { it }
+
+suspend fun KernelClient.miniAppsCloudStorageGet(
+    botUsername: String,
+    keys: List<String>,
+): Result<Map<String, String>> = call(
+    "miniapps.cloudStorageGet",
+    JSONObject().put("bot_username", botUsername.removePrefix("@")).put("keys", JSONArray(keys)),
+) {
+    val valuesObj = it.optJSONObject("values") ?: it
+    val out = LinkedHashMap<String, String>()
+    val iter = valuesObj.keys()
+    while (iter.hasNext()) {
+        val k = iter.next()
+        out[k] = valuesObj.optString(k, "")
+    }
+    out
+}
+
+suspend fun KernelClient.miniAppsCloudStorageSet(
+    botUsername: String,
+    key: String,
+    value: String,
+): Result<Unit> = callUnit(
+    "miniapps.cloudStorageSet",
+    JSONObject().put("bot_username", botUsername.removePrefix("@")).put("key", key).put("value", value),
+)
+
+suspend fun KernelClient.miniAppsGetWebMcpBridgeJs(): Result<String> = call(
+    "miniapps.getWebMcpBridgeJs",
+) { it.optString("script", "") }
+
+// ============================================================================
+// 13. Swipe Feed, Code Scenes & AI Moderation (scenes.*, moderation.*)
+// ============================================================================
+
+suspend fun KernelClient.scenesSwipeFeed(muted: Boolean = false): Result<List<SwipeFeedItem>> = call(
+    "scenes.swipeFeed",
+    JSONObject().put("muted", muted),
+) { it.optJSONArray("items").mapObjects(KernelParsers::parseSwipeFeedItem) }
+
+suspend fun KernelClient.scenesGetBundle(
+    sceneId: String,
+    autoTour: Boolean = true,
+    muted: Boolean = false,
+): Result<String> = call(
+    "scenes.getBundle",
+    JSONObject().put("scene_id", sceneId).put("auto_tour", autoTour).put("muted", muted),
+) { it.optString("launch_url", "") }
+
+suspend fun KernelClient.scenesToggleLike(sceneId: String): Result<Pair<Boolean, Long>> = call(
+    "scenes.like",
+    JSONObject().put("scene_id", sceneId),
+) { Pair(it.optBoolean("liked", true), it.optLong("likes_count", it.optLong("like_count", 0L))) }
+
+suspend fun KernelClient.scenesToggleBookmark(sceneId: String): Result<Pair<Boolean, Long>> = call(
+    "scenes.bookmark",
+    JSONObject().put("scene_id", sceneId),
+) { Pair(it.optBoolean("bookmarked", true), it.optLong("bookmarks_count", it.optLong("bookmark_count", 0L))) }
+
+suspend fun KernelClient.scenesRecordView(sceneId: String): Result<Unit> =
+    callUnit("scenes.view", JSONObject().put("scene_id", sceneId))
+
+suspend fun KernelClient.scenesListComments(sceneId: String): Result<List<SceneComment>> = call(
+    "scenes.commentsList",
+    JSONObject().put("scene_id", sceneId),
+) {
+    it.optJSONArray("comments").mapObjects { c ->
+        SceneComment(
+            commentId = c.optString("id", c.optString("comment_id", "")),
+            authorName = c.optString("author_name", c.optString("username", "User")),
+            content = c.optString("content", ""),
+            createdAtMs = c.optLong("created_at_ms", 0L),
+        )
+    }
+}
+
+suspend fun KernelClient.scenesAddComment(sceneId: String, content: String): Result<SceneComment> = call(
+    "scenes.commentAdd",
+    JSONObject().put("scene_id", sceneId).put("content", content),
+) { c ->
+    SceneComment(
+        commentId = c.optString("id", c.optString("comment_id", System.currentTimeMillis().toString())),
+        authorName = c.optString("author_name", "我"),
+        content = c.optString("content", content),
+        createdAtMs = c.optLong("created_at_ms", System.currentTimeMillis()),
+    )
+}
+
+suspend fun KernelClient.moderationReport(
+    targetKind: String,
+    targetId: String,
+    reason: String,
+    detail: String = "",
+): Result<Unit> = callUnit(
+    "moderation.report",
+    JSONObject()
+        .put("target_kind", targetKind)
+        .put("target_id", targetId)
+        .put("reason", reason)
+        .put("detail", detail),
+)
+
+// ============================================================================
+// 14. Hermes Bot Inspector & Activity Timeline (hermes.*, activity.*)
+// ============================================================================
+
+suspend fun KernelClient.hermesGetSoul(botId: Long? = null): Result<BotSoulDoc> = call(
+    "hermes.getSoul",
+    JSONObject().apply { botId?.let { put("bot_id", it) } },
+) { KernelParsers.parseBotSoulDoc(it) }
+
+suspend fun KernelClient.hermesSaveSoul(
+    botId: Long? = null,
+    personaName: String,
+    content: String,
+    systemPrompt: String? = null,
+    welcomeMessage: String? = null,
+    model: String? = null,
+): Result<BotSoulDoc> = call(
+    "hermes.saveSoul",
+    JSONObject()
+        .put("persona_name", personaName)
+        .put("content", content)
+        .apply {
+            botId?.let { put("bot_id", it) }
+            systemPrompt?.let { put("system_prompt", it) }
+            welcomeMessage?.let { put("welcome_message", it) }
+            model?.let { put("model", it) }
+        },
+) { KernelParsers.parseBotSoulDoc(it) }
+
+suspend fun KernelClient.hermesGetMemory(botId: Long? = null): Result<BotMemoryDoc> = call(
+    "hermes.getMemory",
+    JSONObject().apply { botId?.let { put("bot_id", it) } },
+) { KernelParsers.parseBotMemoryDoc(it) }
+
+suspend fun KernelClient.hermesSaveMemory(
+    botId: Long? = null,
+    memoryMarkdown: String,
+    userMarkdown: String? = null,
+): Result<BotMemoryDoc> = call(
+    "hermes.saveMemory",
+    JSONObject()
+        .put("memory_markdown", memoryMarkdown)
+        .apply {
+            botId?.let { put("bot_id", it) }
+            userMarkdown?.let { put("user_markdown", it) }
+        },
+) { KernelParsers.parseBotMemoryDoc(it) }
+
+suspend fun KernelClient.hermesListSkills(botId: Long? = null): Result<List<BotSkillItem>> = call(
+    "hermes.listSkills",
+    JSONObject().apply { botId?.let { put("bot_id", it) } },
+) { it.optJSONArray("skills").mapObjects(KernelParsers::parseBotSkillItem) }
+
+suspend fun KernelClient.hermesToggleSkill(
+    botId: Long? = null,
+    name: String,
+    enabled: Boolean,
+): Result<BotSkillItem> = call(
+    "hermes.patchSkill",
+    JSONObject().put("name", name).put("patch", JSONObject().put("enabled", enabled)).apply {
+        botId?.let { put("bot_id", it) }
+    },
+) { KernelParsers.parseBotSkillItem(it) }
+
+suspend fun KernelClient.hermesListToolsets(botId: Long? = null): Result<List<BotToolsetItem>> = call(
+    "hermes.listToolsets",
+    JSONObject().apply { botId?.let { put("bot_id", it) } },
+) { it.optJSONArray("toolsets").mapObjects(KernelParsers::parseBotToolsetItem) }
+
+suspend fun KernelClient.hermesUpdateToolset(
+    botId: Long? = null,
+    toolset: String,
+    enabled: Boolean,
+): Result<List<BotToolsetItem>> = call(
+    "hermes.updateToolsets",
+    JSONObject().put("toolset", toolset).put("enabled", enabled).apply {
+        botId?.let { put("bot_id", it) }
+    },
+) { it.optJSONArray("toolsets").mapObjects(KernelParsers::parseBotToolsetItem) }
+
+suspend fun KernelClient.hermesListApprovals(botId: Long? = null): Result<List<HermesApprovalItem>> = call(
+    "hermes.listApprovals",
+    JSONObject().apply { botId?.let { put("bot_id", it) } },
+) { it.optJSONArray("approvals").mapObjects(KernelParsers::parseHermesApprovalItem) }
+
+suspend fun KernelClient.hermesDecideApproval(
+    approvalId: String,
+    approved: Boolean,
+    reason: String? = null,
+): Result<HermesApprovalItem> = call(
+    "hermes.decideApproval",
+    JSONObject()
+        .put("approval_id", approvalId)
+        .put("decision", if (approved) "approve" else "deny")
+        .put("approved", approved)
+        .apply { reason?.takeIf { it.isNotBlank() }?.let { put("reason", it) } },
+) { KernelParsers.parseHermesApprovalItem(it) }
+
+suspend fun KernelClient.activityListTopics(
+    botId: String,
+    filter: String = "all",
+    limit: Int = 50,
+    isZh: Boolean = true,
+): Result<List<ActivityTopicSummary>> = call(
+    "activity.listTopics",
+    JSONObject()
+        .put("bot_id", botId)
+        .put("filter", filter)
+        .put("limit", limit)
+        .put("is_zh", isZh),
+) { it.optJSONArray("topics").mapObjects(KernelParsers::parseActivityTopicSummary) }
+
+suspend fun KernelClient.activityDeleteTopic(
+    botId: String,
+    topicId: String,
+    eventIds: List<String> = emptyList(),
+): Result<Int> = call(
+    "activity.deleteTopic",
+    JSONObject().put("bot_id", botId).put("topic_id", topicId).apply {
+        if (eventIds.isNotEmpty()) put("event_ids", JSONArray(eventIds))
+    },
+) { it.optInt("deleted", 0) }
+
+suspend fun KernelClient.activityClearForBot(botId: String): Result<Int> = call(
+    "activity.clearForBot",
+    JSONObject().put("bot_id", botId),
+) { it.optInt("deleted", 0) }
+

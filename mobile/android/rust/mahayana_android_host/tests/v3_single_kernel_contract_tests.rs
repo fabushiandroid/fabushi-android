@@ -718,3 +718,380 @@ fn flat_media_content_marketplace_vault_and_api_key_wire_contracts() {
     assert_eq!(key["data"]["key_prefix"], "fb_live_abc");
 }
 
+/// Minimal pure-Rust stored-ZIP (method 0) builder for testing standard Desktop `.zip` archives.
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let len = data.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn v310_flagship_auto_seed_loopback_http_and_offline_fabushi_bot_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // 1. feature.info reports Desktop v2.60.2 @ 938bb75bf9
+    let info = dispatch(&host, "feature.info", json!({}));
+    assert_eq!(info["ok"], true);
+    assert_eq!(info["data"]["desktop_kernel_version"], "2.60.2");
+    assert_eq!(info["data"]["desktop_kernel_commit"], "938bb75bf9");
+
+    // 2. Global Dharma v1.6.5 flagship is auto-seeded out of the box
+    let installed = dispatch(&host, "plugins.listInstalled", json!({}));
+    assert_eq!(installed["ok"], true);
+    let plugins = installed["data"]["plugins"].as_array().unwrap();
+    let flagship = plugins
+        .iter()
+        .find(|p| p["app_id"] == "com.fabushi.global-dharma")
+        .expect("com.fabushi.global-dharma must be auto-seeded");
+    assert_eq!(flagship["enabled"], true);
+    assert_eq!(flagship["swipe_feed_eligible"], true);
+
+    // 3. Loopback LocalSceneRuntimeServer launches and serves HTTP 200 HTML
+    let launch = dispatch(
+        &host,
+        "plugins.launchInfo",
+        json!({ "app_id": "com.fabushi.global-dharma", "interactive_mode": "explore" }),
+    );
+    assert_eq!(launch["ok"], true, "launchInfo failed: {launch}");
+    let url = launch["data"]["launch_url"].as_str().expect("launch_url");
+    assert!(url.starts_with("http://127.0.0.1:"), "expected loopback url, got {url}");
+    assert!(
+        launch["data"]["webmcp_bridge_js"]
+            .as_str()
+            .unwrap_or("")
+            .contains("__FABUSHI_WEBMCP_BRIDGE_V__"),
+        "WebMCP v3 bridge JS must be returned"
+    );
+
+    let body = host
+        .runtime
+        .block_on(async {
+            let resp = reqwest::get(url).await.expect("GET loopback index");
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.text().await.unwrap()
+        });
+    assert!(body.contains("<html") || body.contains("<!DOCTYPE"), "expected HTML page from loopback server");
+
+    // 4. HostBridgeDispatcher handles fabushi.host.v1 RPC (storage.local.set / storage.local.get)
+    let rpc_set = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "req-1",
+                "method": "storage.local.set",
+                "params": { "items": { "dharma_note": "om_mani" } }
+            }
+        }),
+    );
+    assert_eq!(rpc_set["ok"], true);
+    assert_eq!(rpc_set["data"]["ok"], true, "storage.local.set failed: {rpc_set}");
+
+    let rpc_get = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "req-2",
+                "method": "storage.local.get",
+                "params": { "keys": ["dharma_note"] }
+            }
+        }),
+    );
+    assert_eq!(rpc_get["ok"], true);
+    assert_eq!(rpc_get["data"]["ok"], true, "storage.local.get failed: {rpc_get}");
+    assert_eq!(rpc_get["data"]["result"]["items"]["dharma_note"], "om_mani");
+
+    // 5. Offline @fabushi_bot MiniApp launch automatically resolves to local Global Dharma .fapp!
+    let _ = dispatch(&host, "auth.setEndpoint", json!({ "server_url": "http://127.0.0.1:1" }));
+    let bot_launch = dispatch(
+        &host,
+        "miniapps.launch",
+        json!({ "bot_username": "fabushi_bot", "short_name": "fabushi" }),
+    );
+    assert_eq!(bot_launch["ok"], true, "offline @fabushi_bot launch failed: {bot_launch}");
+    assert_eq!(bot_launch["data"]["offline_fallback"], true);
+    assert_eq!(bot_launch["data"]["app_id"], "com.fabushi.global-dharma");
+    assert!(
+        bot_launch["data"]["web_app_url"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://127.0.0.1:")
+    );
+}
+
+#[test]
+fn v310_standard_zip_plugin_inspect_install_permission_diff_rollback_and_uninstall() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // Build standard Desktop `.zip` plugin v1.0.0
+    let manifest_v1 = json!({
+        "schema_version": 1,
+        "id": "com.example.zen-counter",
+        "slug": "zen-counter",
+        "name": "Zen Counter",
+        "version": "1.0.0",
+        "description": "Portable Desktop/Android test plugin",
+        "category": "utilities",
+        "trust_tier": "local",
+        "platforms": ["desktop", "android"],
+        "entry": { "web_index": "index.html" },
+        "capabilities": { "required": ["storage.local"], "optional": [] }
+    })
+    .to_string();
+    let html = b"<!DOCTYPE html><html><body><h1>Zen Counter v1</h1></body></html>";
+    let zip_v1 = build_stored_zip(&[
+        ("manifest.json", manifest_v1.as_bytes()),
+        ("index.html", html),
+    ]);
+    let zip_v1_path = dir.path().join("zen-counter-1.0.0.zip");
+    std::fs::write(&zip_v1_path, &zip_v1).unwrap();
+
+    // 1. Inspect archive
+    let preview1 = dispatch(
+        &host,
+        "plugins.inspectArchive",
+        json!({ "file_path": zip_v1_path.to_str().unwrap(), "file_name": "zen-counter-1.0.0.zip" }),
+    );
+    assert_eq!(preview1["ok"], true, "inspectArchive v1 failed: {preview1}");
+    assert_eq!(preview1["data"]["appId"], "com.example.zen-counter");
+    assert_eq!(preview1["data"]["version"], "1.0.0");
+
+    // 2. Install v1.0.0
+    let inst1 = dispatch(
+        &host,
+        "plugins.installArchive",
+        json!({ "file_path": zip_v1_path.to_str().unwrap(), "approved_diff": true }),
+    );
+    assert_eq!(inst1["ok"], true, "installArchive v1 failed: {inst1}");
+    assert_eq!(inst1["data"]["plugin"]["version"], "1.0.0");
+
+    // 3. Disable -> Re-enable
+    let dis = dispatch(
+        &host,
+        "plugins.setEnabled",
+        json!({ "app_id": "com.example.zen-counter", "enabled": false }),
+    );
+    assert_eq!(dis["ok"], true);
+    assert_eq!(dis["data"]["plugin"]["enabled"], false);
+    let en = dispatch(
+        &host,
+        "plugins.setEnabled",
+        json!({ "app_id": "com.example.zen-counter", "enabled": true }),
+    );
+    assert_eq!(en["ok"], true);
+    assert_eq!(en["data"]["plugin"]["enabled"], true);
+
+    // 4. Upgrade to v1.1.0 requesting a NEW capability -> Permission Diff Gate blocks without approval!
+    let manifest_v2 = json!({
+        "schema_version": 1,
+        "id": "com.example.zen-counter",
+        "slug": "zen-counter",
+        "name": "Zen Counter",
+        "version": "1.1.0",
+        "description": "Upgraded plugin adding clipboard permission",
+        "category": "utilities",
+        "trust_tier": "local",
+        "platforms": ["desktop", "android"],
+        "entry": { "web_index": "index.html" },
+        "capabilities": { "required": ["storage.local", "clipboard.write"], "optional": [] }
+    })
+    .to_string();
+    let zip_v2 = build_stored_zip(&[
+        ("manifest.json", manifest_v2.as_bytes()),
+        ("index.html", html),
+    ]);
+    let zip_v2_path = dir.path().join("zen-counter-1.1.0.zip");
+    std::fs::write(&zip_v2_path, &zip_v2).unwrap();
+
+    let preview2 = dispatch(
+        &host,
+        "plugins.inspectArchive",
+        json!({ "file_path": zip_v2_path.to_str().unwrap() }),
+    );
+    assert_eq!(preview2["ok"], true);
+    assert_eq!(preview2["data"]["alreadyInstalledVersion"], "1.0.0");
+    assert_eq!(preview2["data"]["permissionDiff"]["requiresUserApproval"], true);
+
+    let blocked_upgrade = dispatch(
+        &host,
+        "plugins.installArchive",
+        json!({ "file_path": zip_v2_path.to_str().unwrap(), "approved_diff": false }),
+    );
+    assert_eq!(blocked_upgrade["ok"], false);
+    assert_eq!(blocked_upgrade["error"]["code"], "permission_diff_required");
+
+    let ok_upgrade = dispatch(
+        &host,
+        "plugins.installArchive",
+        json!({ "file_path": zip_v2_path.to_str().unwrap(), "approved_diff": true }),
+    );
+    assert_eq!(ok_upgrade["ok"], true, "approved upgrade failed: {ok_upgrade}");
+    assert_eq!(ok_upgrade["data"]["plugin"]["version"], "1.1.0");
+    assert_eq!(ok_upgrade["data"]["plugin"]["has_rollback"], true);
+
+    // 5. A/B slot rollback back to v1.0.0 -> Uninstall
+    let rolled = dispatch(
+        &host,
+        "plugins.rollback",
+        json!({ "app_id": "com.example.zen-counter" }),
+    );
+    assert_eq!(rolled["ok"], true, "rollback failed: {rolled}");
+    assert_eq!(rolled["data"]["plugin"]["version"], "1.0.0");
+
+    let uninst = dispatch(
+        &host,
+        "plugins.uninstall",
+        json!({ "app_id": "com.example.zen-counter", "purge_data": true }),
+    );
+    assert_eq!(uninst["ok"], true);
+}
+
+#[test]
+fn v310_swipe_feed_guest_marketplace_activity_timeline_keep_awake_and_wal_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // 1. Swipe Feed in Guest mode includes auto-seeded Global Dharma flagship
+    let feed = dispatch(&host, "scenes.swipeFeed", json!({ "muted": false }));
+    assert_eq!(feed["ok"], true, "swipeFeed failed: {feed}");
+    let items = feed["data"]["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["app_id"] == "com.fabushi.global-dharma"),
+        "Swipe Feed must surface Global Dharma in guest mode"
+    );
+
+    // 2. Guest Marketplace bundled fallback returns apps, agents, AND skills
+    let catalog = dispatch(&host, "marketplace.catalog", json!({}));
+    assert_eq!(catalog["ok"], true, "marketplace.catalog guest fallback failed: {catalog}");
+    assert!(!catalog["data"]["apps"].as_array().unwrap().is_empty());
+    assert!(!catalog["data"]["agents"].as_array().unwrap().is_empty());
+    assert!(!catalog["data"]["skills"].as_array().unwrap().is_empty());
+
+    // 3. Desktop v2.57.0 2-level Bot Activity Timeline
+    let rec1 = dispatch(
+        &host,
+        "activity.record",
+        json!({
+            "bot_id": "777000",
+            "topic_id": "topic_demo_1",
+            "kind": "tool",
+            "title": "查询全球禅房",
+            "detail": "正在加载三维地球场景",
+            "status": "completed"
+        }),
+    );
+    assert_eq!(rec1["ok"], true, "activity.record failed: {rec1}");
+
+    let topics_resp = dispatch(
+        &host,
+        "activity.listTopics",
+        json!({ "bot_id": "777000", "filter": "all", "is_zh": true }),
+    );
+    assert_eq!(topics_resp["ok"], true, "activity.listTopics failed: {topics_resp}");
+    let topics = topics_resp["data"]["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0]["topic_id"], "topic_demo_1");
+    assert_eq!(topics[0]["step_count"], 1);
+    assert!(!topics[0]["clipboard_text"].as_str().unwrap_or("").is_empty());
+
+    let cleared = dispatch(&host, "activity.clearForBot", json!({ "bot_id": "777000" }));
+    assert_eq!(cleared["ok"], true);
+    let topics_after = dispatch(
+        &host,
+        "activity.listTopics",
+        json!({ "bot_id": "777000" }),
+    );
+    assert!(topics_after["data"]["topics"].as_array().unwrap().is_empty());
+
+    // 4. keep_awake_when_locked defaults true and toggles cleanly + WAL checkpoint
+    let prefs_default = dispatch(&host, "app.getPreferences", json!({}));
+    assert_eq!(prefs_default["data"]["keep_awake_when_locked"], true);
+
+    let prefs_off = dispatch(
+        &host,
+        "app.setPreferences",
+        json!({ "keep_awake_when_locked": false }),
+    );
+    assert_eq!(prefs_off["ok"], true);
+    assert_eq!(prefs_off["data"]["keep_awake_when_locked"], false);
+
+    let wal = dispatch(&host, "app.checkpointWal", json!({}));
+    assert_eq!(wal["ok"], true);
+    assert_eq!(wal["data"]["checkpointed"], true);
+}
+
+

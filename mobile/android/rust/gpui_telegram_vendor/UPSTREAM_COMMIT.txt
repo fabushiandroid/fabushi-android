@@ -1,7 +1,7 @@
 repository=bhrumom/gpui-fabushi
-version=2.27.0
-commit=4af5cec6dd1d6f7a090c0a32a8d37da39a8519c4
-short_commit=4af5cec6dd
+version=2.60.2
+commit=938bb75bf95d55db3c8004525860fa385fdc46da
+short_commit=938bb75bf9
 synced_by=scripts/sync_desktop_kernel.sh
-crates=gpui_telegram_client,gpui_telegram_proto,gpui_telegram_core,gpui_telegram_community,gpui_telegram_media,atproto_core,opencode_core,fabushi_subscription,fabushi-messaging-core,mahayana-node-agent-coordinator
-patches=local-remote-engine-off,rustls-tls-webpki-roots,node-agent-coordinator-ring-no-aws-lc,android-2-thread-tokio
+crates=gpui_telegram_client,gpui_telegram_proto,gpui_telegram_core,gpui_telegram_community,gpui_telegram_media,atproto_core,opencode_core,fabushi_subscription,fabushi_harness,fabushi_miniapp,browser-policy,bot-browser,fabushi_ui_specs,fabushi-messaging-core,mahayana-node-agent-coordinator
+patches=local-remote-engine-off,tailnet-remote-engine-gate,rustls-tls-webpki-roots,node-agent-coordinator-ring-no-aws-lc,android-2-thread-tokio,android-keyring-fail-closed,fabushi-miniapp-fapp-only
