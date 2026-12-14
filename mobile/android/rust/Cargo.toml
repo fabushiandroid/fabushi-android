@@ -23,14 +23,14 @@ members = [
 # CEF C++ browser-engine, and retired `magpie_gateway` crates are strictly excluded.
 
 [workspace.package]
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Fabushi Android & GPUI Fabushi Contributors"]
 rust-version = "1.85"
 
 [workspace.dependencies]
-# --- Canonical Desktop 15-Crate Single-Kernel + Plugin Closure (v2.60.2 @ 938bb75b) ---
+# --- Canonical Desktop 15-Crate Single-Kernel + Plugin Closure (v2.64.0 @ 0f16b0e117) ---
 gpui_telegram_client = { path = "gpui_telegram_vendor/crates/gpui_telegram_client", default-features = false }
 gpui_telegram_proto = { path = "gpui_telegram_vendor/crates/gpui_telegram_proto" }
 gpui_telegram_core = { path = "gpui_telegram_vendor/crates/gpui_telegram_core" }

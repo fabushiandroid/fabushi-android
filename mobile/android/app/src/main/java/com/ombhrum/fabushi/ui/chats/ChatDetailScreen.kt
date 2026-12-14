@@ -1,11 +1,15 @@
 package com.ombhrum.fabushi.ui.chats
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -17,6 +21,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Forward
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,6 +30,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -39,6 +47,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 private val QuickReactions = listOf("👍", "❤️", "🔥", "🎉", "🤔", "🙏")
 
@@ -81,6 +93,7 @@ fun ChatDetailScreen(
         ?: "打开应用"
     val typingActive = state.typingUsers[chatId].orEmpty().isNotEmpty()
     val liveBotStatus = state.botActivityStatus[chatId]
+    val liveFloorStatus = state.agentFloorStatus[chatId]
 
     var showSearchBar by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
@@ -103,7 +116,8 @@ fun ChatDetailScreen(
         }
     }
 
-    LaunchedEffect(state.messages.size) {
+    val latestMessageId = state.messages.lastOrNull()?.messageId
+    LaunchedEffect(chatId, latestMessageId) {
         if (state.messages.isNotEmpty()) {
             listState.animateScrollToItem(state.messages.lastIndex)
         }
@@ -115,6 +129,18 @@ fun ChatDetailScreen(
             onShowMessage(msg)
             viewModel.clearNotices()
         }
+    }
+
+    LaunchedEffect(state.pendingCallbackUrl) {
+        val url = state.pendingCallbackUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (url.startsWith("fabushi://", ignoreCase = true) || url.startsWith("fabushi-app://", ignoreCase = true)) {
+            onOpenWebAppUrl(chat?.title ?: "应用", url)
+        } else {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { onShowMessage("无法打开链接: $url") }
+        }
+        viewModel.consumeCallbackUrl()
     }
 
     val latestReplyKeyboard = remember(state.messages, state.activeSideChatId) {
@@ -203,6 +229,7 @@ fun ChatDetailScreen(
                                 )
                                 val subtitle = when {
                                     !liveBotStatus.isNullOrBlank() -> liveBotStatus
+                                    !liveFloorStatus.isNullOrBlank() -> liveFloorStatus
                                     typingActive -> if (isBot) "正在思考回复..." else "正在输入..."
                                     state.activeSideChatId != null -> "子话题模式 · 点击切换"
                                     isBot -> "Fabushi 云端智能体"
@@ -212,7 +239,11 @@ fun ChatDetailScreen(
                                 Text(
                                     text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (typingActive || !liveBotStatus.isNullOrBlank()) ext.accent else ext.secondaryText,
+                                    color = if (typingActive || !liveBotStatus.isNullOrBlank() || !liveFloorStatus.isNullOrBlank()) {
+                                        ext.accent
+                                    } else {
+                                        ext.secondaryText
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -256,6 +287,32 @@ fun ChatDetailScreen(
                             showInfoSheet = true
                         }) {
                             Icon(Icons.Rounded.Info, contentDescription = "详情", tint = ext.accent)
+                        }
+                    }
+
+                    // Live Multi-Agent Floor / Handoff Banner
+                    if (!liveFloorStatus.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ext.accent.copy(alpha = 0.10f))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = ext.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = liveFloorStatus,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ext.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -369,6 +426,8 @@ fun ChatDetailScreen(
                                 isOutgoing = sm.isOutgoing,
                             ),
                             isGroup = false,
+                            localMediaPath = null,
+                            onPrefetchImage = {},
                             onLongClick = {},
                             onReactionClick = {},
                             onVotePoll = { _, _ -> },
@@ -389,6 +448,8 @@ fun ChatDetailScreen(
                         MessageBubble(
                             message = msg,
                             isGroup = chat?.isGroup == true,
+                            localMediaPath = msg.mediaFileId?.let { state.downloadedMediaPaths[it] },
+                            onPrefetchImage = viewModel::prefetchImageMedia,
                             onLongClick = { contextMessage = msg },
                             onReactionClick = { emoji -> viewModel.toggleReaction(msg.messageId, emoji) },
                             onVotePoll = { msgId, optId -> viewModel.votePoll(msgId, listOf(optId)) },
@@ -400,7 +461,7 @@ fun ChatDetailScreen(
                                         if (path != null) {
                                             viewingMedia = Triple(
                                                 m.fileName ?: "媒体",
-                                                if (m.mediaType == "image") "image/*" else "application/octet-stream",
+                                                if (isImageMediaMessage(m)) "image/*" else "application/octet-stream",
                                                 path,
                                             )
                                         } else {
@@ -525,8 +586,12 @@ fun ChatDetailScreen(
                 onPickMedia = { mediaPicker.launch("*/*") },
                 onOpenPollCreator = { showPollCreator = true },
                 onSelectBotModel = { modelId ->
-                    val botId = state.activeBot?.botId ?: chat?.peerUserId
-                    if (botId != null) viewModel.setBotModel(botId, modelId)
+                    val botId = state.resolvedBotId
+                    if (botId != null) {
+                        viewModel.setBotModel(botId, modelId)
+                    } else {
+                        onShowMessage("未能解析机器人 ID，请刷新后重试")
+                    }
                 },
                 onInlineQuery = viewModel::queryBotInline,
                 onOpenBotApp = {
@@ -551,6 +616,18 @@ fun ChatDetailScreen(
                 onToast = onShowMessage,
             )
         }
+    }
+
+    // Bot Inline Keyboard Callback Alert Dialog (showAlert = true)
+    state.pendingCallbackAlert?.let { alertMsg ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissCallbackAlert,
+            title = { Text(chat?.title ?: "提示") },
+            text = { Text(alertMsg) },
+            confirmButton = {
+                TextButton(onClick = viewModel::dismissCallbackAlert) { Text("确定") }
+            },
+        )
     }
 
     // Message context actions sheet (includes Forward)
@@ -578,6 +655,7 @@ fun ChatDetailScreen(
                 HorizontalDivider(color = ext.divider)
                 ListItem(
                     headlineContent = { Text("回复") },
+                    leadingContent = { Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null, tint = ext.accent) },
                     modifier = Modifier.clickable {
                         viewModel.startReply(msg)
                         contextMessage = null
@@ -585,6 +663,7 @@ fun ChatDetailScreen(
                 )
                 ListItem(
                     headlineContent = { Text("转发") },
+                    leadingContent = { Icon(Icons.AutoMirrored.Rounded.Forward, contentDescription = null, tint = ext.accent) },
                     modifier = Modifier.clickable {
                         forwardingMessage = msg
                         contextMessage = null
@@ -592,6 +671,7 @@ fun ChatDetailScreen(
                 )
                 ListItem(
                     headlineContent = { Text("复制文本") },
+                    leadingContent = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
                     modifier = Modifier.clickable {
                         clipboard.setText(AnnotatedString(msg.text))
                         onShowMessage("已复制")
@@ -601,6 +681,7 @@ fun ChatDetailScreen(
                 if (msg.isOutgoing) {
                     ListItem(
                         headlineContent = { Text("编辑") },
+                        leadingContent = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                         modifier = Modifier.clickable {
                             viewModel.startEdit(msg)
                             contextMessage = null
@@ -609,6 +690,7 @@ fun ChatDetailScreen(
                 }
                 ListItem(
                     headlineContent = { Text("置顶消息") },
+                    leadingContent = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                     modifier = Modifier.clickable {
                         viewModel.pinMessage(msg.messageId)
                         contextMessage = null
@@ -616,6 +698,7 @@ fun ChatDetailScreen(
                 )
                 ListItem(
                     headlineContent = { Text("删除消息", color = ext.dangerRed) },
+                    leadingContent = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = ext.dangerRed) },
                     modifier = Modifier.clickable {
                         viewModel.deleteMessages(listOf(msg.messageId))
                         contextMessage = null
@@ -625,23 +708,113 @@ fun ChatDetailScreen(
         }
     }
 
-    // Forward target chat picker
+    // Forward target chat picker (searchable + scrollable + preview snippet)
     forwardingMessage?.let { msg ->
+        var forwardQuery by remember(msg.messageId) { mutableStateOf("") }
+        val candidates = remember(state.chats, chatId, forwardQuery) {
+            val q = forwardQuery.trim().lowercase()
+            state.chats.filter { target ->
+                target.chatId != chatId && (
+                    q.isEmpty() ||
+                        target.title.lowercase().contains(q) ||
+                        (target.username?.lowercase()?.contains(q) == true)
+                    )
+            }
+        }
         ModalBottomSheet(onDismissRequest = { forwardingMessage = null }) {
             Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("选择转发目标对话", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 6.dp))
-                state.chats.filter { it.chatId != chatId }.take(15).forEach { target ->
-                    ListItem(
-                        headlineContent = { Text(target.title, maxLines = 1) },
-                        supportingContent = { target.username?.let { Text("@$it") } },
-                        modifier = Modifier.clickable {
-                            viewModel.forwardMessage(msg.messageId, target.chatId)
-                            forwardingMessage = null
-                        },
+                Text("转发消息到…", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                val previewSnippet = msg.text.ifBlank {
+                    when {
+                        isImageMediaMessage(msg) -> "[图片] ${msg.fileName.orEmpty()}".trim()
+                        !msg.mediaType.isNullOrBlank() -> "[${msg.mediaType}] ${msg.fileName.orEmpty()}".trim()
+                        else -> "消息 #${msg.messageId}"
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ext.groupedBackground,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = previewSnippet,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.secondaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
+                }
+                OutlinedTextField(
+                    value = forwardQuery,
+                    onValueChange = { forwardQuery = it },
+                    placeholder = { Text("搜索目标联系人、群组或机器人") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (candidates.isEmpty()) {
+                    Text(
+                        text = if (forwardQuery.isBlank()) "暂无可转发的其他对话" else "未找到匹配「$forwardQuery」的对话",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.secondaryText,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(candidates, key = { "fwd-${it.chatId}" }) { target ->
+                            ListItem(
+                                leadingContent = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(avatarColorForId(target.chatId)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = target.title.take(1).uppercase(),
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                },
+                                headlineContent = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(target.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (target.isBot) {
+                                            Surface(shape = RoundedCornerShape(5.dp), color = ext.botBadgeBg) {
+                                                Text(
+                                                    text = "BOT",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = ext.botBadgeText,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                supportingContent = target.username?.takeIf { it.isNotBlank() }?.let { { Text("@$it") } },
+                                modifier = Modifier.clickable {
+                                    viewModel.forwardMessage(msg.messageId, target.chatId)
+                                    forwardingMessage = null
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -783,6 +956,8 @@ fun ChatDetailScreen(
 private fun MessageBubble(
     message: MessageRecord,
     isGroup: Boolean,
+    localMediaPath: String?,
+    onPrefetchImage: (String) -> Unit,
     onLongClick: () -> Unit,
     onReactionClick: (String) -> Unit,
     onVotePoll: (Long, Int) -> Unit,
@@ -823,6 +998,17 @@ private fun MessageBubble(
                     )
                 }
 
+                // Forwarded header badge
+                if (!message.forwardFrom.isNullOrBlank()) {
+                    Text(
+                        text = "转发自 ${message.forwardFrom}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 // Reply quote
                 if (message.replyToId != null) {
                     Row(
@@ -842,20 +1028,64 @@ private fun MessageBubble(
                     }
                 }
 
-                // Media attachment chip
-                if (!message.mediaType.isNullOrBlank() && !message.mediaFileId.isNullOrBlank()) {
-                    Surface(
-                        onClick = { onOpenMedia(message) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = ext.accent.copy(alpha = 0.12f),
-                    ) {
-                        val icon = if (message.mediaType == "voice") "🎙" else "📎"
-                        Text(
-                            text = "$icon ${message.fileName ?: message.mediaType}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ext.accent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                // Media attachment: inline thumbnail preview for photo/image with graceful chip fallback
+                val isImage = isImageMediaMessage(message)
+                val hasMedia = !message.mediaType.isNullOrBlank() &&
+                    (!message.mediaFileId.isNullOrBlank() || !message.mediaUrl.isNullOrBlank())
+                if (hasMedia) {
+                    if (isImage) {
+                        LaunchedEffect(message.mediaFileId, localMediaPath) {
+                            val fid = message.mediaFileId
+                            if (localMediaPath.isNullOrBlank() && !fid.isNullOrBlank()) {
+                                onPrefetchImage(fid)
+                            }
+                        }
+                        val previewBitmap by produceState<Bitmap?>(
+                            initialValue = ChatImageThumbnailCache.get(localMediaPath ?: message.mediaUrl),
+                            key1 = localMediaPath,
+                            key2 = message.mediaUrl,
+                        ) {
+                            value = ChatImageThumbnailCache.load(localMediaPath, message.mediaUrl)
+                        }
+                        if (previewBitmap != null) {
+                            Image(
+                                bitmap = previewBitmap!!.asImageBitmap(),
+                                contentDescription = message.fileName ?: "图片预览",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 220.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onOpenMedia(message) },
+                            )
+                        } else {
+                            Surface(
+                                onClick = { onOpenMedia(message) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = ext.accent.copy(alpha = 0.12f),
+                            ) {
+                                Text(
+                                    text = "🖼 ${message.fileName ?: "图片"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.accent,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    } else if (!message.mediaFileId.isNullOrBlank()) {
+                        Surface(
+                            onClick = { onOpenMedia(message) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.accent.copy(alpha = 0.12f),
+                        ) {
+                            val icon = if (message.mediaType == "voice") "🎙" else "📎"
+                            Text(
+                                text = "$icon ${message.fileName ?: message.mediaType}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.accent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
                     }
                 }
 
@@ -988,6 +1218,74 @@ private fun PollCreatorSheet(
                 Text("发送投票")
             }
         }
+    }
+}
+
+private fun isImageMediaMessage(message: MessageRecord): Boolean {
+    val t = message.mediaType?.lowercase(Locale.ROOT).orEmpty()
+    if (t == "image" || t == "photo" || t.startsWith("image/")) return true
+    val name = message.fileName?.lowercase(Locale.ROOT).orEmpty()
+    return name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") ||
+        name.endsWith(".webp") || name.endsWith(".gif")
+}
+
+private object ChatImageThumbnailCache {
+    private val httpClient = OkHttpClient()
+    private val cache = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String?): Bitmap? = key?.takeIf { it.isNotBlank() }?.let { cache.get(it) }
+
+    suspend fun load(localPath: String?, remoteUrl: String?): Bitmap? = withContext(Dispatchers.IO) {
+        if (!localPath.isNullOrBlank()) {
+            cache.get(localPath)?.let { return@withContext it }
+            val file = File(localPath)
+            if (file.exists() && file.length() > 0L) {
+                decodeSampledFromFile(file.absolutePath, maxDim = 640)?.let { bmp ->
+                    cache.put(localPath, bmp)
+                    return@withContext bmp
+                }
+            }
+        }
+        val url = remoteUrl?.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
+            ?: return@withContext null
+        cache.get(url)?.let { return@withContext it }
+        runCatching {
+            val req = Request.Builder().url(url).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body.bytes()
+                if (bytes.isEmpty() || bytes.size > 6 * 1024 * 1024) return@use null
+                decodeSampledFromBytes(bytes, maxDim = 640)?.also { cache.put(url, it) }
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeSampledFromFile(path: String, maxDim: Int): Bitmap? = runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        val sample = computeInSampleSize(opts.outWidth, opts.outHeight, maxDim)
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
+
+    private fun decodeSampledFromBytes(bytes: ByteArray, maxDim: Int): Bitmap? = runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val sample = computeInSampleSize(opts.outWidth, opts.outHeight, maxDim)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
+
+    private fun computeInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+        var sample = 1
+        var w = width
+        var h = height
+        while (w > maxDim * 2 || h > maxDim * 2) {
+            w /= 2
+            h /= 2
+            sample *= 2
+        }
+        return sample.coerceAtLeast(1)
     }
 }
 

@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.browser.customtabs.CustomTabsIntent
 import com.ombhrum.fabushi.AndroidUpdatePhase
 import com.ombhrum.fabushi.AndroidUpdateUiState
 import com.ombhrum.fabushi.AndroidUpdateViewModel
@@ -143,11 +144,24 @@ fun SettingsScreen(
             pluginsViewModel = pluginsViewModel,
             onBack = backToOverview,
             onOpenPlugin = onOpenPlugin,
+            onLaunchHostedUrl = { title, url, appId, allowedNavOrigins, canonicalOrigin, attributionText, bridgeMode ->
+                appViewModel.launchHostedWebApp(
+                    title = title,
+                    url = url,
+                    appId = appId,
+                    allowedNavOrigins = allowedNavOrigins,
+                    canonicalOrigin = canonicalOrigin,
+                    attributionText = attributionText,
+                    bridgeMode = bridgeMode,
+                )
+            },
             onOpenBotChat = onOpenBotChat,
             onShowMessage = appViewModel::showToast,
         )
         SettingsSection.SCHEDULED_TASKS -> TasksScreen(
             viewModel = tasksViewModel,
+            isAuthenticated = authState.isAuthenticated,
+            onRequestAuth = { appViewModel.openAuthModal("登录后管理定时任务与自动化工作流") },
             onBack = backToOverview,
             onShowMessage = appViewModel::showToast,
         )
@@ -417,7 +431,7 @@ private fun AboutUpdateSubPage(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Fabushi Android", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text("版本：v${updateState.currentVersion} (${updateState.currentVersionCode})", style = MaterialTheme.typography.bodyMedium)
-                Text("内核架构：Desktop Single Kernel (v3.1.0 · Desktop v2.60.2)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("内核架构：Desktop Single Kernel (v3.2.0 · Desktop v2.64.0)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (authState.serverUrl.isNotBlank()) {
                     Text("当前节点：${authState.serverUrl}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -597,8 +611,18 @@ internal fun SettingsDivider() {
 }
 
 internal fun openExternalUrl(context: Context, url: String, onError: (String) -> Unit = {}) {
+    val uri = Uri.parse(url)
+    val isWebUrl = uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)
+    if (isWebUrl) {
+        val openedTab = runCatching {
+            val customTabs = CustomTabsIntent.Builder().setShowTitle(true).build()
+            customTabs.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            customTabs.launchUrl(context, uri)
+        }.isSuccess
+        if (openedTab) return
+    }
     runCatching {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }.onFailure { onError("无法打开链接：${it.message ?: url}") }
 }
 

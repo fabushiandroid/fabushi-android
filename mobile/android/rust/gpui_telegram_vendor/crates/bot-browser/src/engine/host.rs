@@ -27,7 +27,7 @@ use crate::engine::bookmarks::{BookmarkStore, BrowserBookmark};
 use crate::engine::device::Device;
 use crate::engine::engine_log::{self, Ended, StderrTail};
 use crate::engine::find::{FindEvent, FindState};
-use crate::engine::frame::{FrameWaker, SurfaceMap, TabSurfaceFrame};
+use crate::engine::frame::{FrameTransportStats, FrameWaker, SurfaceMap, TabSurfaceFrame};
 use crate::engine::history::HistoryStore;
 use crate::engine::import_sources::{
     DetectedBrowserProfile, ExternalBrowserEngine, read_history_from_profile,
@@ -69,6 +69,13 @@ const MAX_PENDING_UI_EVENTS: usize = 256;
 const MAX_CPU_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on base64-encoded clipboard image payloads decoded from the sidecar.
 const MAX_COPIED_IMAGE_B64_BYTES: usize = 48 * 1024 * 1024;
+/// Socket `BufReader` capacity (256 KiB cuts 1080p `CpuFrame` `read()` syscalls ~32x vs 8 KiB default).
+const READER_BUF_CAPACITY: usize = 256 * 1024;
+/// Bounded pool of reusable raw NDJSON line buffers shared between reader and `CpuFrame` decoder.
+const MAX_RAW_LINE_POOL_BUFFERS: usize = 3;
+/// Minimum and maximum display-matched offscreen frame rate forwarded via `HostMsg::SetFrameRate`.
+const MIN_FRAME_RATE_FPS: u32 = 15;
+const MAX_FRAME_RATE_FPS: u32 = 240;
 
 /// Viewport logical width (in pt) below which narrow split-panel pages automatically scale down
 /// slightly so desktop pages with `min-width: 400px` (such as `google.com`) fit edge-to-edge
@@ -133,6 +140,7 @@ pub struct UnsupportedVideoInfo {
     pub filename: String,
     pub mime: String,
     pub page_url: String,
+    pub has_dirty_editable: bool,
 }
 
 /// Site WebAuthn / Apple Passkey request refused by the CEF passkey gate (e.g. when the running
@@ -216,11 +224,15 @@ pub struct CefTabState {
         Option<(String, browser_policy::BrowserPermissionPromptReason)>,
 }
 
-/// Options for opening a CEF tab with optional per-TaskSpace isolation and profile binding.
+/// Options for opening a CEF tab with optional per-TaskSpace isolation, background pre-warming,
+/// and profile binding.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenTabOptions {
     pub from_address: bool,
     pub agent_driven: bool,
+    /// When true, opens the tab in the background without stealing `user_visible_tab` or
+    /// `focused_tab` (used by 3-slot Swipe Feed recycler pools to pre-warm `N+1` / `N-1`).
+    pub background: bool,
     pub context: ContextKind,
     pub isolated: bool,
     pub space_id: Option<String>,
@@ -237,6 +249,11 @@ impl OpenTabOptions {
 
     pub fn with_agent_driven(mut self, agent_driven: bool) -> Self {
         self.agent_driven = agent_driven;
+        self
+    }
+
+    pub fn with_background(mut self, background: bool) -> Self {
+        self.background = background;
         self
     }
 
@@ -333,6 +350,555 @@ pub enum CefHostUiEvent {
     },
 }
 
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn is_cpu_frame_type_in_head(head: &[u8]) -> bool {
+    let key = b"\"type\"";
+    let mut offset = 0usize;
+    while let Some(rel) = find_subslice(&head[offset..], key) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0
+            || matches!(head[pos - 1], b'{' | b',')
+            || head[pos - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let mut idx = pos + key.len();
+            while idx < head.len() && head[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < head.len() && head[idx] == b':' {
+                idx += 1;
+                while idx < head.len() && head[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                let tag = b"\"cpu_frame\"";
+                if head[idx..].starts_with(tag) {
+                    let after = idx + tag.len();
+                    if after == head.len()
+                        || matches!(head[after], b',' | b'}')
+                        || head[after].is_ascii_whitespace()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        offset = pos + key.len();
+    }
+    false
+}
+
+fn parse_json_u64_field(meta: &[u8], key: &[u8]) -> Option<u64> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_subslice(&meta[offset..], key) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0
+            || matches!(meta[pos - 1], b'{' | b',')
+            || meta[pos - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let mut idx = pos + key.len();
+            while idx < meta.len() && meta[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < meta.len() && meta[idx] == b':' {
+                idx += 1;
+                while idx < meta.len() && meta[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                let start = idx;
+                let mut val = 0u64;
+                while idx < meta.len() && meta[idx].is_ascii_digit() {
+                    val = val.checked_mul(10)?.checked_add((meta[idx] - b'0') as u64)?;
+                    idx += 1;
+                }
+                if idx > start
+                    && (idx == meta.len()
+                        || matches!(meta[idx], b',' | b'}')
+                        || meta[idx].is_ascii_whitespace())
+                {
+                    return Some(val);
+                }
+            }
+        }
+        offset = pos + key.len();
+    }
+    None
+}
+
+/// Fast O(1) header check identifying a standard `EngineMsg::CpuFrame` NDJSON line and returning
+/// its `tab_id` WITHOUT deserializing or allocating the multi-MB `bgra_b64` string.
+/// Returns `None` for non-`cpu_frame` messages or non-standard field orders (which fall back to
+/// full `serde_json::from_slice` so wire compatibility stays 100%).
+fn fast_peek_cpu_frame_tab_id(line: &[u8]) -> Option<u64> {
+    let trimmed = trim_ascii_bytes(line);
+    if trimmed.len() < 32 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
+        return None;
+    }
+    let head = &trimmed[..trimmed.len().min(512)];
+    if !is_cpu_frame_type_in_head(head) {
+        return None;
+    }
+    let b64_key_pos = find_subslice(head, b"\"bgra_b64\"")?;
+    parse_json_u64_field(&head[..b64_key_pos], b"\"tab_id\"")
+}
+
+/// Zero-copy slice parser for standard `EngineMsg::CpuFrame` NDJSON lines, returning
+/// `(tab_id, frame_id, width, height, bgra_b64_bytes)` directly from the raw wire buffer with
+/// zero intermediate `String` allocation.
+fn fast_parse_cpu_frame_bytes(line: &[u8]) -> Option<(u64, u64, u32, u32, &[u8])> {
+    let trimmed = trim_ascii_bytes(line);
+    if trimmed.len() < 32 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
+        return None;
+    }
+    let head = &trimmed[..trimmed.len().min(512)];
+    if !is_cpu_frame_type_in_head(head) {
+        return None;
+    }
+    let b64_key = b"\"bgra_b64\"";
+    let b64_key_pos = find_subslice(head, b64_key)?;
+    let meta = &head[..b64_key_pos];
+    let tab_id = parse_json_u64_field(meta, b"\"tab_id\"")?;
+    let frame_id = parse_json_u64_field(meta, b"\"frame_id\"")?;
+    let width = u32::try_from(parse_json_u64_field(meta, b"\"width\"")?).ok()?;
+    let height = u32::try_from(parse_json_u64_field(meta, b"\"height\"")?).ok()?;
+
+    let mut idx = b64_key_pos + b64_key.len();
+    while idx < trimmed.len() && trimmed[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx >= trimmed.len() || trimmed[idx] != b':' {
+        return None;
+    }
+    idx += 1;
+    while idx < trimmed.len() && trimmed[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx >= trimmed.len() || trimmed[idx] != b'"' {
+        return None;
+    }
+    let val_start = idx + 1;
+
+    let mut end = trimmed.len() - 1; // points at '}'
+    while end > val_start && trimmed[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end <= val_start || trimmed[end - 1] != b'"' {
+        return None;
+    }
+    let val_end = end - 1;
+    Some((tab_id, frame_id, width, height, &trimmed[val_start..val_end]))
+}
+
+/// Decodes a Base64-encoded BGRA8 `CpuFrame` directly into `TabSurfaceFrame`'s recycled buffer
+/// pool (`acquire_buffer`), recording decode duration in microseconds and recycling the buffer
+/// on any validation or Base64 error.
+fn decode_cpu_frame_into_surface(
+    surfaces: &SurfaceMap,
+    tab_id: u64,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    bgra_b64: &[u8],
+) -> bool {
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    let Some(expected) = expected_bytes.filter(|&n| n > 0 && n <= MAX_CPU_FRAME_BYTES) else {
+        return false;
+    };
+    if bgra_b64.len() > expected.saturating_mul(4) / 3 + 16 {
+        tracing::warn!(
+            tab_id,
+            frame_id,
+            width,
+            height,
+            b64_bytes = bgra_b64.len(),
+            "dropping oversized CpuFrame base64 payload"
+        );
+        return false;
+    }
+    let Some(surface) = surfaces
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tab_id).cloned())
+    else {
+        return false;
+    };
+    let decode_start = Instant::now();
+    let decoded_estimate = (bgra_b64.len() / 4).saturating_add(1).saturating_mul(3);
+    let min_cap = expected.max(decoded_estimate);
+    let mut raw = surface.acquire_buffer(min_cap);
+    match base64::engine::general_purpose::STANDARD.decode_vec(bgra_b64, &mut raw) {
+        Ok(()) => {
+            let decode_us = decode_start.elapsed().as_micros() as u64;
+            if raw.len() >= expected {
+                surface.push_bgra_with_decode_us(frame_id, width, height, raw, Some(decode_us));
+                true
+            } else {
+                surface.recycle_buffer(raw);
+                false
+            }
+        }
+        Err(_) => {
+            surface.recycle_buffer(raw);
+            false
+        }
+    }
+}
+
+enum PendingCpuFrame {
+    RawNdjson(Vec<u8>),
+    Parsed {
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra_b64: String,
+    },
+}
+
+struct CpuFrameMailboxState {
+    slots: HashMap<u64, PendingCpuFrame>,
+    ready_order: VecDeque<u64>,
+    raw_line_pool: Vec<Vec<u8>>,
+    priority_tab: Option<u64>,
+    closed: bool,
+}
+
+/// Per-`tab_id` 1-slot pre-decode coalescing mailbox + reusable raw-line buffer pool.
+///
+/// The IPC reader thread swaps incoming `CpuFrame` NDJSON bytes straight into `slots[tab_id]`
+/// without JSON string allocation or Base64 decoding, dropping superseded frames BEFORE decode.
+/// A dedicated worker thread decodes ONLY the latest frame per tab into `TabSurfaceFrame`'s
+/// recycled pixel buffer pool, prioritizing the focused/active tab ahead of background tabs.
+struct CpuFrameCoalescer {
+    state: Mutex<CpuFrameMailboxState>,
+    wake: Condvar,
+    surfaces: SurfaceMap,
+    decoded_frames: AtomicU64,
+    coalesced_drops: AtomicU64,
+}
+
+impl CpuFrameCoalescer {
+    fn new(surfaces: SurfaceMap) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CpuFrameMailboxState {
+                slots: HashMap::new(),
+                ready_order: VecDeque::new(),
+                raw_line_pool: Vec::with_capacity(MAX_RAW_LINE_POOL_BUFFERS),
+                priority_tab: None,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            surfaces,
+            decoded_frames: AtomicU64::new(0),
+            coalesced_drops: AtomicU64::new(0),
+        })
+    }
+
+    fn acquire_raw_line_buf(&self) -> Vec<u8> {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(mut buf) = st.raw_line_pool.pop() {
+                buf.clear();
+                return buf;
+            }
+        }
+        Vec::with_capacity(4096)
+    }
+
+    fn push_raw_line_to_pool(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_ENGINE_WIRE_LINE_BYTES {
+            return;
+        }
+        buf.clear();
+        if pool.len() < MAX_RAW_LINE_POOL_BUFFERS {
+            pool.push(buf);
+        } else if let Some((min_idx, min_cap)) = pool
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.capacity()))
+            .min_by_key(|&(_, c)| c)
+        {
+            if cap > min_cap {
+                pool[min_idx] = buf;
+            }
+        }
+    }
+
+    fn recycle_raw_line_buf(&self, buf: Vec<u8>) {
+        if let Ok(mut st) = self.state.lock() {
+            if !st.closed {
+                Self::push_raw_line_to_pool(&mut st.raw_line_pool, buf);
+            }
+        }
+    }
+
+    fn set_priority_tab(&self, tab_id: Option<u64>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.priority_tab = tab_id;
+        }
+    }
+
+    fn drop_tab(&self, tab_id: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(PendingCpuFrame::RawNdjson(old_buf)) = st.slots.remove(&tab_id) {
+                Self::push_raw_line_to_pool(&mut st.raw_line_pool, old_buf);
+            }
+            st.ready_order.retain(|&id| id != tab_id);
+        }
+    }
+
+    /// Moves raw NDJSON `CpuFrame` bytes into `tab_id`'s 1-slot overwrite mailbox and returns a
+    /// recycled empty buffer for the reader's next line (zero steady-state heap allocations).
+    fn submit_raw_ndjson(&self, tab_id: u64, raw_line: Vec<u8>) -> Vec<u8> {
+        let (superseded, next_buf) = if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return raw_line;
+            }
+            let prev = st.slots.insert(tab_id, PendingCpuFrame::RawNdjson(raw_line));
+            let res = match prev {
+                Some(PendingCpuFrame::RawNdjson(mut old_buf)) => {
+                    old_buf.clear();
+                    (true, old_buf)
+                }
+                Some(PendingCpuFrame::Parsed { .. }) => (
+                    true,
+                    st.raw_line_pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(4096)),
+                ),
+                None => {
+                    st.ready_order.push_back(tab_id);
+                    (
+                        false,
+                        st.raw_line_pool
+                            .pop()
+                            .unwrap_or_else(|| Vec::with_capacity(4096)),
+                    )
+                }
+            };
+            self.wake.notify_one();
+            res
+        } else {
+            return Vec::with_capacity(4096);
+        };
+        if superseded {
+            self.coalesced_drops.fetch_add(1, Ordering::Relaxed);
+            if let Some(surface) = self
+                .surfaces
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tab_id).cloned())
+            {
+                surface.record_dropped_pre_decode(1);
+            }
+        }
+        next_buf
+    }
+
+    fn submit_parsed(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        bgra_b64: String,
+    ) {
+        let superseded = if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return;
+            }
+            let prev = st.slots.insert(
+                tab_id,
+                PendingCpuFrame::Parsed {
+                    frame_id,
+                    width,
+                    height,
+                    bgra_b64,
+                },
+            );
+            let was_superseded = match prev {
+                Some(PendingCpuFrame::RawNdjson(old_buf)) => {
+                    Self::push_raw_line_to_pool(&mut st.raw_line_pool, old_buf);
+                    true
+                }
+                Some(PendingCpuFrame::Parsed { .. }) => true,
+                None => {
+                    st.ready_order.push_back(tab_id);
+                    false
+                }
+            };
+            self.wake.notify_one();
+            was_superseded
+        } else {
+            return;
+        };
+        if superseded {
+            self.coalesced_drops.fetch_add(1, Ordering::Relaxed);
+            if let Some(surface) = self
+                .surfaces
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tab_id).cloned())
+            {
+                surface.record_dropped_pre_decode(1);
+            }
+        }
+    }
+
+    fn pop_next_ready(st: &mut CpuFrameMailboxState) -> Option<(u64, PendingCpuFrame)> {
+        if let Some(prio) = st.priority_tab {
+            if let Some(entry) = st.slots.remove(&prio) {
+                st.ready_order.retain(|&id| id != prio);
+                return Some((prio, entry));
+            }
+        }
+        while let Some(tid) = st.ready_order.pop_front() {
+            if let Some(entry) = st.slots.remove(&tid) {
+                return Some((tid, entry));
+            }
+        }
+        None
+    }
+
+    fn decode_pending_entry(&self, tab_id: u64, entry: PendingCpuFrame) -> bool {
+        let decoded = match entry {
+            PendingCpuFrame::RawNdjson(raw_line) => {
+                let mut ok = false;
+                if let Some((parsed_tid, frame_id, width, height, b64_slice)) =
+                    fast_parse_cpu_frame_bytes(&raw_line)
+                {
+                    ok = decode_cpu_frame_into_surface(
+                        &self.surfaces,
+                        parsed_tid,
+                        frame_id,
+                        width,
+                        height,
+                        b64_slice,
+                    );
+                }
+                if !ok {
+                    // Fallback to full RFC 8259 JSON parse for escaped strings or non-standard field ordering.
+                    let trimmed = trim_ascii_bytes(&raw_line);
+                    if let Ok(EngineMsg::CpuFrame {
+                        tab_id: parsed_tid,
+                        frame_id,
+                        width,
+                        height,
+                        bgra_b64,
+                    }) = serde_json::from_slice::<EngineMsg>(trimmed)
+                    {
+                        ok = decode_cpu_frame_into_surface(
+                            &self.surfaces,
+                            parsed_tid,
+                            frame_id,
+                            width,
+                            height,
+                            bgra_b64.as_bytes(),
+                        );
+                    }
+                }
+                self.recycle_raw_line_buf(raw_line);
+                ok
+            }
+            PendingCpuFrame::Parsed {
+                frame_id,
+                width,
+                height,
+                bgra_b64,
+            } => decode_cpu_frame_into_surface(
+                &self.surfaces,
+                tab_id,
+                frame_id,
+                width,
+                height,
+                bgra_b64.as_bytes(),
+            ),
+        };
+        if decoded {
+            self.decoded_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        decoded
+    }
+
+    #[cfg(test)]
+    fn drain_one_nonblocking(&self) -> Option<u64> {
+        let next = {
+            let mut st = self.state.lock().ok()?;
+            Self::pop_next_ready(&mut st)
+        };
+        let (tab_id, entry) = next?;
+        let _ = self.decode_pending_entry(tab_id, entry);
+        Some(tab_id)
+    }
+
+    fn decoded_frames(&self) -> u64 {
+        self.decoded_frames.load(Ordering::Relaxed)
+    }
+
+    fn coalesced_drops(&self) -> u64 {
+        self.coalesced_drops.load(Ordering::Relaxed)
+    }
+
+    fn run_worker_loop(self: Arc<Self>) {
+        loop {
+            let next = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.slots.is_empty() && !st.closed {
+                    st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.closed {
+                    break;
+                }
+                Self::pop_next_ready(&mut st)
+            };
+            if let Some((tab_id, entry)) = next {
+                let _ = self.decode_pending_entry(tab_id, entry);
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            st.slots.clear();
+            st.ready_order.clear();
+            st.raw_line_pool.clear();
+            self.wake.notify_all();
+        }
+    }
+}
+
+struct FrameCoalescerGuard(Arc<CpuFrameCoalescer>);
+
+impl Drop for FrameCoalescerGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct ConnectionHandle {
     _generation: u64,
     outbox: mpsc::Sender<HostMsg>,
@@ -342,6 +908,8 @@ struct ConnectionHandle {
     stderr_tail: Option<StderrTail>,
     _writer_thread: Option<JoinHandle<()>>,
     _reader_thread: Option<JoinHandle<()>>,
+    frame_coalescer: Option<FrameCoalescerGuard>,
+    _frame_decode_thread: Option<JoinHandle<()>>,
     #[cfg(target_os = "macos")]
     _mach_receiver: Option<crate::engine::frame::mach_pipe::MachReceiver>,
 }
@@ -381,6 +949,8 @@ struct InnerState {
     /// `1280x800` fallbacks never poison newly opened desktop tabs into flashing as a window.
     ui_viewport: Option<((f32, f32), f32)>,
     last_viewport: ((f32, f32), f32),
+    /// Requested display-matched offscreen frame rate (15..=240 Hz) forwarded via `HostMsg::SetFrameRate`.
+    target_frame_rate_fps: Option<u32>,
     dark_mode: bool,
     host_passkeys: bool,
     share_sign_ins: bool,
@@ -1110,6 +1680,7 @@ impl CefEngineHost {
                 unthrottled_tabs: BTreeSet::new(),
                 ui_viewport: None,
                 last_viewport: ((1280.0, 800.0), 2.0),
+                target_frame_rate_fps: None,
                 dark_mode: true,
                 host_passkeys: false,
                 share_sign_ins: false,
@@ -1293,6 +1864,39 @@ impl CefEngineHost {
 
     pub fn dmabuf_frame_count(&self) -> u64 {
         self.inner.lock().map(|g| g.dmabuf_frame_count).unwrap_or(0)
+    }
+
+    /// Total `CpuFrame` payloads Base64-decoded by the active connection's background worker.
+    pub fn cpu_frame_decoded_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.conn
+                    .as_ref()
+                    .and_then(|c| c.frame_coalescer.as_ref())
+                    .map(|fg| fg.0.decoded_frames())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Total superseded `CpuFrame` payloads dropped BEFORE Base64 decode on the active connection.
+    pub fn cpu_frame_coalesced_drop_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.conn
+                    .as_ref()
+                    .and_then(|c| c.frame_coalescer.as_ref())
+                    .map(|fg| fg.0.coalesced_drops())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns a point-in-time transport/coalescing/buffer-pool telemetry snapshot for `tab_id`.
+    pub fn tab_frame_stats(&self, tab_id: u64) -> Option<FrameTransportStats> {
+        self.tab_surface(tab_id).map(|s| s.transport_stats())
     }
 
     pub fn focused_tab_id(&self) -> Option<u64> {
@@ -1518,6 +2122,34 @@ impl CefEngineHost {
         if let Some(tx) = outbox {
             let _ = tx.send(HostMsg::SetColorScheme { dark });
         }
+    }
+
+    /// Updates the display-matched offscreen frame rate (clamped to `15..=240` Hz) for visible
+    /// tabs on this engine host via `HostMsg::SetFrameRate`, deduplicating unchanged targets.
+    pub fn set_frame_rate(&self, fps: u32) {
+        let clamped = fps.clamp(MIN_FRAME_RATE_FPS, MAX_FRAME_RATE_FPS);
+        let outbox = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.target_frame_rate_fps == Some(clamped) {
+                return;
+            }
+            guard.target_frame_rate_fps = Some(clamped);
+            guard.conn.as_ref().map(|c| c.outbox.clone())
+        };
+        if let Some(tx) = outbox {
+            let _ = tx.send(HostMsg::SetFrameRate { fps: clamped });
+        }
+    }
+
+    /// Returns the currently requested offscreen frame rate (defaults to `60` Hz).
+    pub fn target_frame_rate(&self) -> u32 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.target_frame_rate_fps)
+            .unwrap_or(60)
     }
 
     pub fn drain_ui_events(&self) -> Vec<CefHostUiEvent> {
@@ -2296,21 +2928,23 @@ impl CefEngineHost {
 
         let (outbox_tx, outbox_rx) = mpsc::channel::<HostMsg>();
 
-        let (host_passkeys, extensions_enabled, daily_driver) = self
-            .inner
-            .lock()
-            .map(|mut g| {
-                g.dmabuf_pools.clear();
-                g.dmabuf_fallback_sent = false;
-                (
-                    g.host_passkeys,
-                    g.extensions_enabled || !g.extension_paths.is_empty(),
-                    g.daily_driver,
-                )
-            })
-            .unwrap_or((false, false, false));
+        let (host_passkeys, extensions_enabled, daily_driver, target_frame_rate_fps, initial_priority_tab) =
+            self.inner
+                .lock()
+                .map(|mut g| {
+                    g.dmabuf_pools.clear();
+                    g.dmabuf_fallback_sent = false;
+                    (
+                        g.host_passkeys,
+                        g.extensions_enabled || !g.extension_paths.is_empty(),
+                        g.daily_driver,
+                        g.target_frame_rate_fps,
+                        g.focused_tab.or(g.user_visible_tab),
+                    )
+                })
+                .unwrap_or((false, false, false, None, None));
 
-        // Queue Hello + color scheme immediately.
+        // Queue Hello + color scheme (+ explicit frame rate if configured) immediately.
         let _ = outbox_tx.send(HostMsg::Hello {
             mach_service,
             pid: std::process::id(),
@@ -2322,6 +2956,20 @@ impl CefEngineHost {
             daily_driver,
         });
         let _ = outbox_tx.send(HostMsg::SetColorScheme { dark: dark_mode });
+        if let Some(fps) = target_frame_rate_fps {
+            let _ = outbox_tx.send(HostMsg::SetFrameRate { fps });
+        }
+
+        // Dedicated background CpuFrame Base64 decoder backed by a per-tab 1-slot overwrite
+        // mailbox + reusable raw-line & pixel buffer pools so multi-MB frames never stall the
+        // NDJSON IPC reader or saturate CPU decoding superseded frames.
+        let frame_coalescer = CpuFrameCoalescer::new(Arc::clone(&self.surfaces));
+        frame_coalescer.set_priority_tab(initial_priority_tab);
+        let coalescer_for_worker = Arc::clone(&frame_coalescer);
+        let frame_decode_thread = thread::Builder::new()
+            .name("fabushi-browser-frame-decode".into())
+            .spawn(move || coalescer_for_worker.run_worker_loop())
+            .ok();
 
         // Writer thread: propagate write failures to `handle_disconnect` so in-flight RPCs fail
         // immediately instead of hanging until their 30s timeout expires.
@@ -2356,22 +3004,30 @@ impl CefEngineHost {
             })
             .ok();
 
-        // Reader thread (byte-bounded NDJSON streaming prevents OOM on malformed sidecar output)
+        // Reader thread (byte-bounded zero-copy NDJSON streaming + pre-decode CpuFrame coalescing)
         let host_for_reader = Arc::clone(self);
+        let coalescer_for_reader = Arc::clone(&frame_coalescer);
         let reader_thread = thread::Builder::new()
             .name("fabushi-browser-reader".into())
             .spawn(move || {
-                let mut reader = BufReader::new(reader_stream);
-                let mut buf = Vec::with_capacity(4096);
+                let mut reader = BufReader::with_capacity(READER_BUF_CAPACITY, reader_stream);
+                let mut buf = coalescer_for_reader.acquire_raw_line_buf();
                 loop {
-                    match read_line_bounded(&mut reader, &mut buf, MAX_ENGINE_WIRE_LINE_BYTES) {
-                        Ok(None) => break,
-                        Ok(Some(line)) => {
-                            let trimmed = line.trim();
+                    match read_line_bytes_bounded(&mut reader, &mut buf, MAX_ENGINE_WIRE_LINE_BYTES)
+                    {
+                        Ok(false) => break,
+                        Ok(true) => {
+                            let trimmed = trim_ascii_bytes(&buf);
                             if trimmed.is_empty() {
                                 continue;
                             }
-                            match serde_json::from_str::<EngineMsg>(trimmed) {
+                            // Fast path: move standard `cpu_frame` raw NDJSON straight into the
+                            // per-tab 1-slot overwrite mailbox BEFORE JSON parsing & Base64 decode!
+                            if let Some(tab_id) = fast_peek_cpu_frame_tab_id(trimmed) {
+                                buf = coalescer_for_reader.submit_raw_ndjson(tab_id, buf);
+                                continue;
+                            }
+                            match serde_json::from_slice::<EngineMsg>(trimmed) {
                                 Ok(msg) => host_for_reader.handle_engine_msg(msg),
                                 Err(err) => {
                                     tracing::debug!(%err, "ignored unknown engine wire line");
@@ -2384,6 +3040,7 @@ impl CefEngineHost {
                         }
                     }
                 }
+                coalescer_for_reader.close();
                 host_for_reader.handle_disconnect(generation, None);
             })
             .ok();
@@ -2428,10 +3085,12 @@ impl CefEngineHost {
 
         {
             let Ok(mut guard) = self.inner.lock() else {
+                frame_coalescer.close();
                 return Err(Fault::Launch("engine mutex poisoned".into()));
             };
             if guard.connect_generation != generation {
                 let _ = outbox_tx.send(HostMsg::Shutdown);
+                frame_coalescer.close();
                 return Ok(());
             }
             guard.conn = Some(ConnectionHandle {
@@ -2443,6 +3102,8 @@ impl CefEngineHost {
                 stderr_tail,
                 _writer_thread: writer_thread,
                 _reader_thread: reader_thread,
+                frame_coalescer: Some(FrameCoalescerGuard(frame_coalescer)),
+                _frame_decode_thread: frame_decode_thread,
                 #[cfg(target_os = "macos")]
                 _mach_receiver: mach_receiver,
             });
@@ -2663,8 +3324,9 @@ impl CefEngineHost {
     }
 
     pub(crate) fn handle_engine_msg(&self, msg: EngineMsg) {
-        // Decode CPU video frames completely outside `self.inner` lock so 10-25 MB base64 payloads
-        // never block UI reads, tab operations, or CDP dispatch.
+        // Route CPU video frames completely outside `self.inner` lock through the per-tab
+        // pre-decode coalescer (when connected) or directly into `TabSurfaceFrame`'s recycled
+        // buffer pool so 10-25 MB base64 payloads never block UI reads, tab ops, or CDP dispatch.
         if let EngineMsg::CpuFrame {
             tab_id,
             frame_id,
@@ -2673,31 +3335,23 @@ impl CefEngineHost {
             bgra_b64,
         } = msg
         {
-            let expected_bytes = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4));
-            if let Some(expected) = expected_bytes.filter(|&n| n > 0 && n <= MAX_CPU_FRAME_BYTES) {
-                if bgra_b64.len() <= expected.saturating_mul(4) / 3 + 16 {
-                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&bgra_b64) {
-                        if let Some(surface) = self
-                            .surfaces
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&tab_id).cloned())
-                        {
-                            surface.push_bgra(frame_id, width, height, raw);
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        tab_id,
-                        frame_id,
-                        width,
-                        height,
-                        b64_bytes = bgra_b64.len(),
-                        "dropping oversized CpuFrame base64 payload"
-                    );
-                }
+            let active_coalescer = self.inner.lock().ok().and_then(|g| {
+                g.conn
+                    .as_ref()
+                    .and_then(|c| c.frame_coalescer.as_ref())
+                    .map(|fg| Arc::clone(&fg.0))
+            });
+            if let Some(coalescer) = active_coalescer {
+                coalescer.submit_parsed(tab_id, frame_id, width, height, bgra_b64);
+            } else {
+                let _ = decode_cpu_frame_into_surface(
+                    &self.surfaces,
+                    tab_id,
+                    frame_id,
+                    width,
+                    height,
+                    bgra_b64.as_bytes(),
+                );
             }
             // Surface push already fires its own waker; return early without bumping state_generation.
             return;
@@ -2946,6 +3600,10 @@ impl CefEngineHost {
                             obs.remove(&tab_id);
                         }
                     }
+                    if let Some(fg) = guard.conn.as_ref().and_then(|c| c.frame_coalescer.as_ref()) {
+                        fg.0.drop_tab(tab_id);
+                        fg.0.set_priority_tab(guard.focused_tab.or(guard.user_visible_tab));
+                    }
                     if guard.tabs.is_empty()
                         && guard.pending_opens.is_empty()
                         && guard.conn.is_some()
@@ -3115,8 +3773,26 @@ impl CefEngineHost {
                     }
                 }
                 EngineMsg::PopupBlocked { tab_id, url } => {
+                    let redacted = crate::host_facts::redact_sensitive_url(&url);
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.prompts.popup.record(url, Instant::now());
+                        tab.prompts.popup.record(url.clone(), Instant::now());
+                    }
+                    if let Ok(mut obs) = self.observers.lock() {
+                        let entry = obs.entry(tab_id).or_default();
+                        entry.push(
+                            "popup_blocked",
+                            "warning",
+                            &format!("Popup blocked: {redacted}"),
+                            "cef:PopupBlocked",
+                        );
+                        entry.push_popup(crate::types::PopupEvent {
+                            target_id: format!("popup-blocked-{tab_id}"),
+                            url,
+                            title: "[popup_blocked]".to_owned(),
+                            opener_target_id: Some(format!("cef-tab-{tab_id}")),
+                            opener_frame_id: None,
+                            opened_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
                     }
                 }
                 EngineMsg::PopupOpen {
@@ -3145,13 +3821,32 @@ impl CefEngineHost {
                                 t.space_id.clone(),
                                 t.profile_id.clone(),
                                 t.fingerprint.clone(),
+                                t.prompts.agent_driven,
                             )
                         });
                         if let Some(opener_wire_ctx) = guard.tab_wire_contexts.get(&tab_id).cloned() {
                             guard.tab_wire_contexts.insert(popup_tid, opener_wire_ctx);
                         }
-                        let (opener_ctx, opener_isolated, opener_space, opener_profile, opener_fp) =
-                            opener_meta.unwrap_or((ContextKind::Default, false, None, None, None));
+                        if let Some(opener_sandbox) = guard.tab_sandboxes.get(&tab_id).cloned() {
+                            guard.tab_sandboxes.insert(popup_tid, opener_sandbox);
+                        }
+                        let (
+                            opener_ctx,
+                            opener_isolated,
+                            opener_space,
+                            opener_profile,
+                            opener_fp,
+                            opener_agent_driven,
+                        ) = opener_meta.unwrap_or((
+                            ContextKind::Default,
+                            false,
+                            None,
+                            None,
+                            None,
+                            false,
+                        ));
+                        let mut popup_prompts = TabPromptState::default();
+                        popup_prompts.agent_driven = opener_agent_driven;
                         let mut popup_tab = CefTabState {
                             id: popup_tid,
                             url: url.clone(),
@@ -3172,7 +3867,7 @@ impl CefEngineHost {
                             scale: sc,
                             find: FindState::default(),
                             site_info: SiteInfoState::default(),
-                            prompts: TabPromptState::default(),
+                            prompts: popup_prompts,
                             context_menu: None,
                             downloads: Vec::new(),
                             pending_download_saves: Vec::new(),
@@ -3323,14 +4018,21 @@ impl CefEngineHost {
                             .find(|t| t.id == tab_id)
                             .map(|t| t.prompts.agent_driven)
                             .unwrap_or(true);
-                        let sandbox_opt = if tab_is_agent {
+                        let sandbox_opt = if file.auto_open {
+                            None
+                        } else if tab_is_agent || !file.user_save {
                             guard.tab_sandboxes.get(&tab_id).cloned()
                         } else {
-                            None
+                            guard.tab_sandboxes.get(&tab_id).and_then(|sb| {
+                                (!file.path.is_empty()
+                                    && path_is_inside(Path::new(&file.path), &sb.downloads_dir()))
+                                .then(|| Arc::clone(sb))
+                            })
                         };
                         if let Some(sandbox) = sandbox_opt {
                             // Always enforce sandbox isolation & SHA-256 recording for sandbox-bound
-                            // agent tabs, even when `DownloadSaveRequest` set `user_save: true`.
+                            // agent downloads, while never hijacking human `auto_open: true` video
+                            // downloads.
                             isolate_agent_download_to_sandbox(&sandbox, &mut file);
                         } else if !file.user_save {
                             mirror_agent_download_to_user_dir(&guard.downloads_dir, &mut file);
@@ -3348,7 +4050,20 @@ impl CefEngineHost {
                         }
                     }
                     if let Ok(mut obs) = self.observers.lock() {
-                        obs.entry(tab_id).or_default().upsert_download_event(
+                        let entry = obs.entry(tab_id).or_default();
+                        if file.state == DownloadState::Failed {
+                            let err_detail = file
+                                .error
+                                .as_deref()
+                                .unwrap_or("download failed or canceled");
+                            entry.push(
+                                "download_failed",
+                                "error",
+                                &format!("Download '{}' failed: {err_detail}", file.name),
+                                "cef:Download",
+                            );
+                        }
+                        entry.upsert_download_event(
                             crate::types::CdpDownloadEvent {
                                 guid: file.id.clone(),
                                 url: file.source_url.clone().unwrap_or_default(),
@@ -3377,16 +4092,13 @@ impl CefEngineHost {
                     total_bytes,
                     auto_open,
                 } => {
-                    let tab_is_agent = guard
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .map(|t| t.prompts.agent_driven)
-                        .unwrap_or(false);
-                    let bound_sandbox = if tab_is_agent {
-                        guard.tab_sandboxes.get(&tab_id).cloned()
-                    } else {
+                    // Never hijack human `auto_open: true` video downloads into an agent sandbox;
+                    // for non-auto-open downloads on a sandbox-bound tab, route into the bound
+                    // sandbox and enforce `is_dangerous_download`.
+                    let bound_sandbox = if auto_open {
                         None
+                    } else {
+                        guard.tab_sandboxes.get(&tab_id).cloned()
                     };
                     if let Some(sandbox) = bound_sandbox {
                         let is_dangerous = executable
@@ -3446,12 +4158,14 @@ impl CefEngineHost {
                     filename,
                     mime,
                     page_url,
+                    has_dirty_editable,
                 } => {
                     let info = UnsupportedVideoInfo {
                         src,
                         filename,
                         mime,
                         page_url,
+                        has_dirty_editable,
                     };
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.unsupported_video = Some(info.clone());
@@ -3946,6 +4660,7 @@ impl CefEngineHost {
     ) -> u64 {
         let from_address = options.from_address;
         let agent_driven = options.agent_driven;
+        let background = options.background;
         let isolated = options.isolated || options.context.is_isolated();
         let context = if isolated && options.context.is_default() {
             ContextKind::Private
@@ -4042,7 +4757,13 @@ impl CefEngineHost {
                 unsupported_video: None,
                 passkey_refused: None,
                 opener_tab_id: None,
-                residency: TabResidency::Active,
+                residency: if background {
+                    TabResidency::Hidden {
+                        since: Instant::now(),
+                    }
+                } else {
+                    TabResidency::Active
+                },
                 surface,
                 has_engine_tab: connected,
                 sent_viewport_pt: connected.then_some((w, h, sc)),
@@ -4066,8 +4787,14 @@ impl CefEngineHost {
                 new_tab.applied_zoom = eff_zoom;
             }
             guard.tabs.push(new_tab);
-            let should_focus = !agent_driven || guard.user_visible_tab.is_none();
-            if !agent_driven {
+            let should_focus = !background && (!agent_driven || guard.user_visible_tab.is_none());
+            if background {
+                guard.ui_attached_tabs.insert(tab_id);
+                // Pre-warmed pooled tab: keep it briefly awake at 15 FPS until its first frame
+                // lands and `activate_pooled_tabs` / `sleep_pooled_tab` puts it to sleep, without
+                // stealing `user_visible_tab` or `focused_tab` from the active slide.
+                guard.unthrottled_tabs.insert(tab_id);
+            } else if !agent_driven {
                 guard.ui_attached_tabs.insert(tab_id);
                 guard.user_visible_tab = Some(tab_id);
                 guard.focused_tab = Some(tab_id);
@@ -4081,7 +4808,7 @@ impl CefEngineHost {
                 guard.pending_opens.push((tab_id, target_url.clone()));
             }
             let mut visible_ids = guard.compute_visible_tab_ids();
-            if connected && guard.ui_visible && !visible_ids.contains(&tab_id) {
+            if connected && !background && guard.ui_visible && !visible_ids.contains(&tab_id) {
                 visible_ids.push(tab_id);
             }
             let try_connect = !connected
@@ -4128,9 +4855,14 @@ impl CefEngineHost {
                     tab_id,
                     active: true,
                 });
+            } else if background {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id,
+                    active: true,
+                });
             }
             // Under `LifecycleMode::Explicit`, send the union of user-visible and opened tabs so
-            // background agent tabs never hide/freeze the user's currently viewed browser tab.
+            // background agent or pre-warmed tabs never hide/freeze the user's currently viewed tab.
             if !visible_ids.is_empty() {
                 self.send(HostMsg::SetVisibleTabs {
                     tab_ids: visible_ids,
@@ -4172,6 +4904,10 @@ impl CefEngineHost {
                 }
                 if guard.user_visible_tab == Some(tab_id) {
                     guard.user_visible_tab = guard.focused_tab;
+                }
+                if let Some(fg) = guard.conn.as_ref().and_then(|c| c.frame_coalescer.as_ref()) {
+                    fg.0.drop_tab(tab_id);
+                    fg.0.set_priority_tab(guard.focused_tab.or(guard.user_visible_tab));
                 }
                 let visible_ids = guard.compute_visible_tab_ids();
                 let should_idle = guard.tabs.is_empty()
@@ -4791,6 +5527,9 @@ impl CefEngineHost {
         if let Ok(mut guard) = self.inner.lock() {
             guard.user_visible_tab = Some(tab_id);
             guard.focused_tab = Some(tab_id);
+            if let Some(fg) = guard.conn.as_ref().and_then(|c| c.frame_coalescer.as_ref()) {
+                fg.0.set_priority_tab(Some(tab_id));
+            }
             let now = Instant::now();
             let connected = guard.conn.is_some();
             let ui_vp = guard.ui_viewport;
@@ -4868,6 +5607,169 @@ impl CefEngineHost {
             self.send(HostMsg::SetZoom { tab_id, factor });
         }
         self.wake();
+    }
+
+    /// Atomically promotes `active_tab_id` to visible/focused (60 FPS, `was_hidden(0)`) while
+    /// putting all `hidden_tab_ids` (pooled `N-1`/`N+1` tabs) into hidden sleep (1 FPS,
+    /// `was_hidden(1)`, unfocused) without bouncing a pre-warmed tab through `Sleep -> Wake`.
+    pub fn activate_pooled_tabs(&self, active_tab_id: u64, hidden_tab_ids: &[u64]) {
+        self.touch_tab_user_activity(active_tab_id);
+        let mut resend_resize: Option<(f32, f32, f32)> = None;
+        let mut resend_zoom: Option<f64> = None;
+        let mut active_was_unthrottled = false;
+        let mut hidden_unthrottle_off: Vec<u64> = Vec::new();
+        let mut visible_ids: Vec<u64> = Vec::new();
+        let mut tab_missing_with_history = false;
+        let mut wake_hibernated = false;
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.user_visible_tab = Some(active_tab_id);
+            guard.focused_tab = Some(active_tab_id);
+            if let Some(fg) = guard.conn.as_ref().and_then(|c| c.frame_coalescer.as_ref()) {
+                fg.0.set_priority_tab(Some(active_tab_id));
+            }
+            let now = Instant::now();
+            let connected = guard.conn.is_some();
+            let ui_vp = guard.ui_viewport;
+
+            active_was_unthrottled = guard.unthrottled_tabs.remove(&active_tab_id);
+            for &hid in hidden_tab_ids {
+                if hid != active_tab_id && guard.unthrottled_tabs.remove(&hid) {
+                    hidden_unthrottle_off.push(hid);
+                }
+            }
+
+            let mut found = false;
+            for tab in &mut guard.tabs {
+                if tab.id == active_tab_id {
+                    found = true;
+                    if tab.residency.is_hibernated() {
+                        step_residency(&mut tab.residency, ResidencyEvent::BeginWake);
+                        wake_hibernated = !tab.has_engine_tab;
+                    } else {
+                        step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
+                    }
+                    if tab.device.is_none() {
+                        if let Some(((uw, uh), usc)) = ui_vp {
+                            tab.viewport_pt = (uw, uh);
+                            tab.scale = usc;
+                            tab.responsive_zoom = compute_responsive_narrow_zoom(uw);
+                        }
+                    }
+                    let desired_vp = (tab.viewport_pt.0, tab.viewport_pt.1, tab.scale);
+                    let sent_matches = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                        (sw - desired_vp.0).abs() <= 0.5
+                            && (sh - desired_vp.1).abs() <= 0.5
+                            && (ss - desired_vp.2).abs() <= 0.01
+                    });
+                    if connected && !sent_matches {
+                        resend_resize = Some(desired_vp);
+                        tab.sent_viewport_pt = Some(desired_vp);
+                    }
+                    let eff = tab.effective_zoom();
+                    if connected && (eff - tab.applied_zoom).abs() > 0.005 {
+                        resend_zoom = Some(eff);
+                        tab.applied_zoom = eff;
+                    }
+                } else if hidden_tab_ids.contains(&tab.id) {
+                    step_residency(&mut tab.residency, ResidencyEvent::BecameHidden { now });
+                }
+            }
+            if !found && guard.last_known_tab_urls.contains_key(&active_tab_id) {
+                tab_missing_with_history = true;
+            }
+            visible_ids = guard.compute_visible_tab_ids();
+            if guard.ui_visible && visible_ids.is_empty() {
+                visible_ids.push(active_tab_id);
+            }
+            visible_ids.retain(|id| *id == active_tab_id || !hidden_tab_ids.contains(id));
+        }
+
+        if tab_missing_with_history || wake_hibernated {
+            for hid in hidden_unthrottle_off {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id: hid,
+                    active: false,
+                });
+            }
+            if active_was_unthrottled {
+                self.send(HostMsg::SetTabUnthrottled {
+                    tab_id: active_tab_id,
+                    active: false,
+                });
+            }
+            let _ = self.respawn_tab(active_tab_id, None);
+            return;
+        }
+
+        if let Some((w, h, s)) = resend_resize {
+            if !self.send(HostMsg::Resize {
+                tab_id: active_tab_id,
+                width_pt: w,
+                height_pt: h,
+                scale: s,
+            }) {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == active_tab_id) {
+                        tab.sent_viewport_pt = None;
+                    }
+                }
+            }
+        }
+        // Promote `active_tab_id` into `SetVisibleTabs` BEFORE clearing `unthrottled_tabs` so a
+        // pre-warmed `AwakeBackground` tab transitions directly to `Visible` (`BecameVisible`)
+        // without bouncing through `Sleep (was_hidden(1)) -> Wake (was_hidden(0))`.
+        self.send(HostMsg::SetVisibleTabs {
+            tab_ids: visible_ids,
+        });
+        if active_was_unthrottled {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id: active_tab_id,
+                active: false,
+            });
+        }
+        for hid in hidden_unthrottle_off {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id: hid,
+                active: false,
+            });
+        }
+        self.send(HostMsg::FocusTab {
+            tab_id: active_tab_id,
+        });
+        if let Some(factor) = resend_zoom {
+            self.send(HostMsg::SetZoom {
+                tab_id: active_tab_id,
+                factor,
+            });
+        }
+        self.wake();
+    }
+
+    /// Releases a pre-warmed background pooled tab from `unthrottled_tabs` once its first frame
+    /// has painted so CEF immediately sleeps it at 1 FPS (`was_hidden(1)`) until promoted.
+    pub fn sleep_pooled_tab(&self, tab_id: u64) {
+        let should_release = self.inner.lock().ok().is_some_and(|mut guard| {
+            if guard.user_visible_tab == Some(tab_id) || guard.focused_tab == Some(tab_id) {
+                return false;
+            }
+            let removed = guard.unthrottled_tabs.remove(&tab_id);
+            if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                step_residency(
+                    &mut tab.residency,
+                    ResidencyEvent::BecameHidden {
+                        now: Instant::now(),
+                    },
+                );
+            }
+            removed
+        });
+        if should_release {
+            self.send(HostMsg::SetTabUnthrottled {
+                tab_id,
+                active: false,
+            });
+        }
     }
 
     pub fn tab(&self, tab_id: u64) -> Option<CefTabState> {
@@ -5467,6 +6369,7 @@ impl CefEngineHost {
                 id: menu_id,
                 action: None,
             });
+            self.wake();
         }
     }
 
@@ -5823,6 +6726,33 @@ impl CefEngineHost {
             .unwrap_or_default()
     }
 
+    /// Returns downloads recorded on `tab_id`.
+    pub fn tab_downloads(&self, tab_id: u64) -> Vec<DownloadFile> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).map(|t| t.downloads.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Returns downloads recorded on `tab_id` or any adopted popup tab opened by `tab_id`.
+    pub fn tab_or_child_downloads(&self, tab_id: u64) -> Vec<DownloadFile> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for tab in &guard.tabs {
+            if tab.id == tab_id || tab.opener_tab_id == Some(tab_id) {
+                for dl in &tab.downloads {
+                    if !out.iter().any(|existing: &DownloadFile| existing.id == dl.id) {
+                        out.push(dl.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn clear_completed_downloads(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard
@@ -5891,8 +6821,61 @@ impl CefEngineHost {
             url: trimmed.to_owned(),
             filename,
             auto_open,
+            agent_download: false,
         });
         self.wake();
+    }
+
+    /// Triggers an authenticated agent browser download for `url` into the tab's agent staging
+    /// directory / bound [`SessionSandbox`] without auto-opening in an external OS viewer.
+    pub fn start_agent_download(&self, tab_id: u64, url: String, filename: Option<String>) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send(HostMsg::StartDownload {
+            tab_id,
+            url: trimmed.to_owned(),
+            filename,
+            auto_open: false,
+            agent_download: true,
+        });
+        self.wake();
+    }
+
+    /// Returns any currently reported unsupported-video diagnostic for `tab_id` mapped into the
+    /// cross-crate [`crate::types::BrowserUnsupportedVideoInfo`] snapshot contract.
+    pub fn tab_unsupported_video(
+        &self,
+        tab_id: u64,
+    ) -> Option<crate::types::BrowserUnsupportedVideoInfo> {
+        let guard = self.inner.lock().ok()?;
+        let uv = guard
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)?
+            .unsupported_video
+            .as_ref()?;
+        let codec_hint = if !uv.mime.trim().is_empty() {
+            uv.mime.trim().to_owned()
+        } else {
+            "video/mp4 (H.264/AAC)".to_owned()
+        };
+        let reason = if !uv.filename.trim().is_empty() {
+            format!(
+                "Embedded Chromium engine lacks proprietary H.264/AAC codecs to decode '{}' inline; download via browser_download or switch to native playback",
+                uv.filename.trim()
+            )
+        } else {
+            "Embedded Chromium engine lacks proprietary H.264/AAC codecs to decode this video inline; download via browser_download or switch to native playback"
+                .to_owned()
+        };
+        Some(crate::types::BrowserUnsupportedVideoInfo {
+            src: uv.src.clone(),
+            page_url: uv.page_url.clone(),
+            codec_hint,
+            reason,
+        })
     }
 
     pub fn dismiss_unsupported_video(&self, tab_id: u64) {
@@ -6618,6 +7601,8 @@ impl CefEngineHost {
                 consecutive_cdp_timeouts: 0,
                 recent_diagnostics: Vec::new(),
                 suggested_recovery: Some("restart_engine".to_owned()),
+                profile_id: None,
+                isolated: None,
                 summary: "Browser engine mutex is unavailable".to_owned(),
             };
         };
@@ -6643,6 +7628,8 @@ impl CefEngineHost {
                 consecutive_cdp_timeouts,
                 recent_diagnostics: Vec::new(),
                 suggested_recovery: Some("restart_tab".to_owned()),
+                profile_id: None,
+                isolated: None,
                 summary: format!("Browser tab {tab_id} no longer exists"),
             };
         };
@@ -6720,6 +7707,7 @@ impl CefEngineHost {
             )
         };
 
+        let is_isolated = tab.isolated || tab.context.is_isolated() || tab.profile_id.is_some();
         BrowserHealthReport {
             healthy: !state.is_anomaly(),
             state,
@@ -6735,6 +7723,8 @@ impl CefEngineHost {
             consecutive_cdp_timeouts,
             recent_diagnostics: tab.recent_diagnostics,
             suggested_recovery,
+            profile_id: tab.profile_id,
+            isolated: Some(is_isolated),
             summary,
         }
     }
@@ -7285,19 +8275,19 @@ fn wait_child_exit_or_kill(
     }
 }
 
-/// Reads a single newline-delimited IPC line from `reader`, enforcing `max_bytes` BEFORE
-/// allocating unbounded memory into `buf`. Returns `Ok(None)` on clean EOF.
-fn read_line_bounded<R: BufRead>(
+/// Reads a single newline-delimited IPC line into `buf` without allocating an intermediate
+/// `String`, enforcing `max_bytes` BEFORE growing `buf`. Returns `Ok(false)` on clean EOF.
+fn read_line_bytes_bounded<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<bool> {
     buf.clear();
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             if buf.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             break;
         }
@@ -7324,6 +8314,19 @@ fn read_line_bounded<R: BufRead>(
         }
         buf.extend_from_slice(available);
         reader.consume(avail_len);
+    }
+    Ok(true)
+}
+
+/// Reads a single newline-delimited IPC line from `reader`, enforcing `max_bytes` BEFORE
+/// allocating unbounded memory into `buf`. Returns `Ok(None)` on clean EOF.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    if !read_line_bytes_bounded(reader, buf, max_bytes)? {
+        return Ok(None);
     }
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
@@ -8316,6 +9319,8 @@ mod download_path_tests {
                 stderr_tail: None,
                 _writer_thread: None,
                 _reader_thread: None,
+                frame_coalescer: None,
+                _frame_decode_thread: None,
                 #[cfg(target_os = "macos")]
                 _mach_receiver: None,
             });
@@ -8363,6 +9368,8 @@ mod download_path_tests {
             stderr_tail: None,
             _writer_thread: None,
             _reader_thread: None,
+            frame_coalescer: None,
+            _frame_decode_thread: None,
             #[cfg(target_os = "macos")]
             _mach_receiver: None,
         });
@@ -8713,6 +9720,346 @@ mod download_path_tests {
             } if c == "中文测试"
         ));
     }
+
+    #[test]
+    fn test_pooled_background_tabs_and_instant_activation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        let active_tid = host.open_tab("http://127.0.0.1:43210/s/tok/apps/slide-1/", false, false);
+        assert_eq!(host.focused_tab_id(), Some(active_tid));
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        // Opening a background pre-warm tab must NOT steal focus or visibility from `active_tid`.
+        let next_tid = host.open_tab_with_options(
+            "http://127.0.0.1:43210/s/tok/apps/slide-2/?preload=1",
+            OpenTabOptions::default().with_background(true),
+        );
+        assert_eq!(host.focused_tab_id(), Some(active_tid));
+        let open_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::OpenTab { tab_id, focused: false, .. } if *tab_id == next_tid
+        )));
+        assert!(open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: true } if *tab_id == next_tid
+        )));
+        assert!(!open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::FocusTab { tab_id } if *tab_id == next_tid
+        )));
+        assert!(!open_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetVisibleTabs { tab_ids } if tab_ids.contains(&next_tid)
+        )));
+
+        // Promoting `next_tid` while sleeping `active_tid` emits `SetVisibleTabs([next_tid])`
+        // BEFORE releasing `SetTabUnthrottled(next_tid, false)` to avoid Sleep -> Wake bounce.
+        host.activate_pooled_tabs(next_tid, &[active_tid]);
+        assert_eq!(host.focused_tab_id(), Some(next_tid));
+        let swap_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let vis_pos = swap_msgs.iter().position(|m| matches!(
+            m,
+            HostMsg::SetVisibleTabs { tab_ids } if tab_ids.as_slice() == [next_tid]
+        ));
+        let unthrottle_pos = swap_msgs.iter().position(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next_tid
+        ));
+        assert!(
+            vis_pos.is_some() && unthrottle_pos.is_some() && vis_pos < unthrottle_pos,
+            "SetVisibleTabs([next_tid]) must precede SetTabUnthrottled(next_tid, false); got: {swap_msgs:?}"
+        );
+        assert!(swap_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::FocusTab { tab_id } if *tab_id == next_tid
+        )));
+
+        // `sleep_pooled_tab` puts a pre-warmed background tab to sleep without affecting the active tab.
+        let next2_tid = host.open_tab_with_options(
+            "http://127.0.0.1:43210/s/tok/apps/slide-3/?preload=1",
+            OpenTabOptions::default().with_background(true),
+        );
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        host.sleep_pooled_tab(next2_tid);
+        host.sleep_pooled_tab(next_tid); // active tab must stay untouched
+        let sleep_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(sleep_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next2_tid
+        )));
+        assert!(!sleep_msgs.iter().any(|m| matches!(
+            m,
+            HostMsg::SetTabUnthrottled { tab_id, active: false } if *tab_id == next_tid
+        )));
+    }
+
+    #[test]
+    fn test_context_menu_cancel_orphaned_wakes_and_clears_state() {
+        use crate::engine::protocol::{PageContextMenu, PointerBtn};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wh = Arc::clone(&wake_hits);
+        host.register_waker(42, Arc::new(move || {
+            wh.fetch_add(1, AtomicOrdering::SeqCst);
+        }));
+
+        let tid = host.open_tab("https://chatgpt.com/", false, false);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        let make_menu = |id: u64| PageContextMenu {
+            id,
+            x: 180,
+            y: 260,
+            page_url: "https://chatgpt.com/".to_string(),
+            frame_url: "https://chatgpt.com/".to_string(),
+            link_url: Some("https://accounts.google.com/o/oauth2/auth".to_string()),
+            src_url: None,
+            selection_text: String::new(),
+            is_editable: false,
+            is_image: false,
+            has_image_contents: false,
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_select_all: true,
+            misspelled_word: None,
+            suggestions: Vec::new(),
+            spellcheck: false,
+            languages: Vec::new(),
+            dictionaries: Vec::new(),
+            extensions: Vec::new(),
+        };
+
+        // 1. Receiving EngineMsg::ContextMenu stores menu, bumps state_generation, and fires waker.
+        let gen_before = host.state_generation();
+        let hits_before = wake_hits.load(AtomicOrdering::SeqCst);
+        host.handle_engine_msg(EngineMsg::ContextMenu {
+            tab_id: tid,
+            menu: make_menu(7),
+        });
+        assert!(host.state_generation() > gen_before);
+        assert!(wake_hits.load(AtomicOrdering::SeqCst) > hits_before);
+        assert_eq!(
+            host.tab(tid)
+                .and_then(|t| t.context_menu)
+                .and_then(|m| m.link_url),
+            Some("https://accounts.google.com/o/oauth2/auth".to_string())
+        );
+
+        // 2. Right mouse-up (macOS button release right after menu opens) must NOT cancel menu.
+        host.send_mouse_button(tid, 180.0, 260.0, PointerBtn::Secondary, true, 1, 0);
+        assert!(
+            host.tab(tid).and_then(|t| t.context_menu).is_some(),
+            "releasing Secondary mouse button must not dismiss a freshly opened context menu"
+        );
+
+        // 3. Pressing Escape cancels orphaned context menu, sends Cancel to CEF, bumps generation & wakes UI.
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let gen_before_esc = host.state_generation();
+        let hits_before_esc = wake_hits.load(AtomicOrdering::SeqCst);
+        host.send_key(tid, true, None, Some("Escape".to_string()), 0);
+        assert!(
+            host.tab(tid).and_then(|t| t.context_menu).is_none(),
+            "Escape must clear tab.context_menu immediately"
+        );
+        assert!(
+            host.state_generation() > gen_before_esc,
+            "cancel_orphaned_context_menu must bump state_generation"
+        );
+        assert!(
+            wake_hits.load(AtomicOrdering::SeqCst) > hits_before_esc,
+            "cancel_orphaned_context_menu must invoke host.wake() so UI dismisses menu immediately"
+        );
+        let esc_msgs: Vec<HostMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            esc_msgs.iter().any(|m| matches!(
+                m,
+                HostMsg::ContextMenuAction { tab_id, id: 7, action: None } if *tab_id == tid
+            )),
+            "expected ContextMenuAction(None) cancel on Escape, got: {esc_msgs:?}"
+        );
+
+        // 4. Left mouse-down outside also cancels orphaned context menu and wakes UI.
+        host.handle_engine_msg(EngineMsg::ContextMenu {
+            tab_id: tid,
+            menu: make_menu(8),
+        });
+        let hits_before_click = wake_hits.load(AtomicOrdering::SeqCst);
+        host.send_mouse_button(tid, 20.0, 20.0, PointerBtn::Primary, false, 1, 0);
+        assert!(host.tab(tid).and_then(|t| t.context_menu).is_none());
+        assert!(wake_hits.load(AtomicOrdering::SeqCst) > hits_before_click);
+    }
+
+    #[test]
+    fn test_cpu_frame_coalescer_drops_superseded_frames_before_base64_decode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let active_tid = host.open_tab("https://game.example.com/", false, false);
+        let bg_tid = host.open_tab_with_options(
+            "https://next.example.com/",
+            OpenTabOptions::default().with_background(true),
+        );
+        let coalescer = CpuFrameCoalescer::new(Arc::clone(&host.surfaces));
+        coalescer.set_priority_tab(Some(active_tid));
+
+        // Enqueue 10 wire-format CpuFrame NDJSON lines for `active_tid` BEFORE the decoder drains.
+        // 9 superseded frames MUST be dropped pre-decode so ONLY frame #10 is Base64-decoded!
+        let mut reader_buf = coalescer.acquire_raw_line_buf();
+        let mut raw_ptrs = Vec::new();
+        for frame_id in 1..=10u64 {
+            let pixels = vec![(frame_id as u8).wrapping_mul(17); 8 * 8 * 4];
+            let wire_line = serde_json::to_vec(&EngineMsg::CpuFrame {
+                tab_id: active_tid,
+                frame_id,
+                width: 8,
+                height: 8,
+                bgra_b64: base64::engine::general_purpose::STANDARD.encode(&pixels),
+            })
+            .expect("serialize CpuFrame");
+            assert_eq!(fast_peek_cpu_frame_tab_id(&wire_line), Some(active_tid));
+            reader_buf.clear();
+            reader_buf.extend_from_slice(&wire_line);
+            reader_buf.push(b'\n');
+            raw_ptrs.push(reader_buf.as_ptr() as usize);
+            reader_buf = coalescer.submit_raw_ndjson(active_tid, reader_buf);
+        }
+        // Raw-line swap reuses the 2 buffers across frames 3..=10 without unbounded alloc churn.
+        assert_eq!(raw_ptrs[0], raw_ptrs[2]);
+        assert_eq!(raw_ptrs[1], raw_ptrs[3]);
+
+        // Also enqueue a background tab frame BEFORE draining to verify priority ordering.
+        let bg_pixels = vec![0xEEu8; 4 * 4 * 4];
+        let mut bg_line = serde_json::to_vec(&EngineMsg::CpuFrame {
+            tab_id: bg_tid,
+            frame_id: 77,
+            width: 4,
+            height: 4,
+            bgra_b64: base64::engine::general_purpose::STANDARD.encode(&bg_pixels),
+        })
+        .unwrap();
+        bg_line.push(b'\n');
+        let _ = coalescer.submit_raw_ndjson(bg_tid, bg_line);
+
+        // First drain MUST pick priority `active_tid` ahead of `bg_tid`.
+        assert_eq!(coalescer.drain_one_nonblocking(), Some(active_tid));
+        assert_eq!(coalescer.decoded_frames(), 1, "only latest of 10 queued frames must decode");
+        assert_eq!(coalescer.coalesced_drops(), 9, "9 superseded frames dropped pre-decode");
+
+        let sf = host.tab_surface(active_tid).expect("active surface");
+        let stats = sf.transport_stats();
+        assert_eq!(stats.frames_pushed, 1);
+        assert_eq!(stats.dropped_pre_decode, 9);
+        assert_eq!(stats.dropped_unconsumed, 0);
+        let (_gen, latest) = sf.take_latest_if_newer(0).expect("decoded frame 10");
+        assert_eq!(latest.frame_id, 10);
+        assert_eq!(latest.width, 8);
+        assert_eq!(latest.height, 8);
+        assert!(latest.bgra.iter().all(|&b| b == 170));
+
+        // Second drain decodes background tab; third drain is empty.
+        assert_eq!(coalescer.drain_one_nonblocking(), Some(bg_tid));
+        assert_eq!(coalescer.drain_one_nonblocking(), None);
+        let bg_sf = host.tab_surface(bg_tid).expect("bg surface");
+        assert_eq!(bg_sf.take_latest_if_newer(0).unwrap().1.frame_id, 77);
+
+        // Non-standard JSON field order (bgra_b64 before tab_id) falls back cleanly to serde_json.
+        let custom_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x5Au8; 16]);
+        let reordered = format!(
+            r#"{{"bgra_b64":"{custom_b64}","height":2,"width":2,"frame_id":99,"tab_id":{active_tid},"type":"cpu_frame"}}"#
+        );
+        assert!(fast_peek_cpu_frame_tab_id(reordered.as_bytes()).is_none());
+        let parsed: EngineMsg = serde_json::from_slice(reordered.as_bytes()).unwrap();
+        host.handle_engine_msg(parsed);
+        let (_gen2, frame99) = sf.take_latest_if_newer(1).expect("fallback frame 99");
+        assert_eq!(frame99.frame_id, 99);
+        assert!(frame99.bgra.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn test_cpu_frame_coalescer_steady_state_buffer_pool_reuse_and_stats() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let tid = host.open_tab("https://scene.example.com/", false, false);
+        let sf = host.tab_surface(tid).expect("surface");
+        let coalescer = CpuFrameCoalescer::new(Arc::clone(&host.surfaces));
+
+        let width = 32u32;
+        let height = 32u32;
+        let frame_bytes = (width * height * 4) as usize;
+        let mut last_gen = 0u64;
+        let mut first_pixel_ptr: Option<usize> = None;
+
+        for frame_id in 1..=12u64 {
+            let pixels = vec![(frame_id & 0xFF) as u8; frame_bytes];
+            let mut wire = serde_json::to_vec(&EngineMsg::CpuFrame {
+                tab_id: tid,
+                frame_id,
+                width,
+                height,
+                bgra_b64: base64::engine::general_purpose::STANDARD.encode(&pixels),
+            })
+            .unwrap();
+            wire.push(b'\n');
+            let _ = coalescer.submit_raw_ndjson(tid, wire);
+            assert_eq!(coalescer.drain_one_nonblocking(), Some(tid));
+
+            let (next_gen, frame) = sf.take_latest_if_newer(last_gen).expect("decoded frame");
+            last_gen = next_gen;
+            assert_eq!(frame.frame_id, frame_id);
+            let ptr = frame.bgra.as_ptr() as usize;
+            if let Some(expected_ptr) = first_pixel_ptr {
+                assert_eq!(
+                    ptr, expected_ptr,
+                    "steady-state CpuFrame #{frame_id} must decode into exact recycled buffer"
+                );
+            } else {
+                first_pixel_ptr = Some(ptr);
+            }
+            assert!(sf.recycle_frame(frame));
+        }
+
+        let stats = host.tab_frame_stats(tid).expect("tab stats");
+        assert_eq!(stats.frames_pushed, 12);
+        assert_eq!(stats.frames_consumed, 12);
+        assert_eq!(stats.delivery_fps, 12);
+        assert_eq!(stats.pool_misses, 1, "only first frame allocates heap buffer");
+        assert_eq!(stats.pool_hits, 11, "all 11 subsequent frames hit recycled buffer pool");
+        assert_eq!(stats.buffers_recycled, 12);
+        assert_eq!(stats.dropped_pre_decode, 0);
+        assert_eq!(stats.dropped_unconsumed, 0);
+        assert!(stats.max_decode_us >= stats.last_decode_us || stats.max_decode_us == 0);
+    }
+
+    #[test]
+    fn test_set_frame_rate_clamps_deduplicates_and_emits_host_msg() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = CefEngineHost::new(tmp.path());
+        let rx = attach_mock_outbox(&host, &tmp, true);
+
+        assert_eq!(host.target_frame_rate(), 60);
+
+        host.set_frame_rate(120);
+        host.set_frame_rate(120); // deduplicated!
+        host.set_frame_rate(999); // clamped to 240
+        host.set_frame_rate(4); // clamped to 15
+
+        let sent: Vec<u32> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|m| match m {
+                HostMsg::SetFrameRate { fps } => Some(fps),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![120, 240, 15]);
+        assert_eq!(host.target_frame_rate(), 15);
+    }
 }
+
 
 

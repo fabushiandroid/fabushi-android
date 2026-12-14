@@ -40,6 +40,8 @@ private data class PendingCheckpointBannerItem(
 @Composable
 fun TasksScreen(
     viewModel: TasksViewModel,
+    isAuthenticated: Boolean = true,
+    onRequestAuth: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     onShowMessage: (String) -> Unit = {},
 ) {
@@ -49,8 +51,20 @@ fun TasksScreen(
     var deletingWorkflow by remember { mutableStateOf<WorkflowSummary?>(null) }
     var deletingCron by remember { mutableStateOf<CronJobSummary?>(null) }
 
-    LaunchedEffect(Unit) { viewModel.refresh() }
-    LaunchedEffect(state.statusMessage, state.errorMessage) {
+    LaunchedEffect(isAuthenticated) {
+        if (isAuthenticated) {
+            viewModel.refresh(isAuthenticated = true)
+        } else {
+            viewModel.clearForGuest()
+        }
+    }
+    LaunchedEffect(state.statusMessage, state.errorMessage, isAuthenticated) {
+        if (!isAuthenticated) {
+            if (state.statusMessage != null || state.errorMessage != null) {
+                viewModel.clearNotices()
+            }
+            return@LaunchedEffect
+        }
         state.statusMessage?.let { onShowMessage(it); viewModel.clearNotices() }
         state.errorMessage?.let { onShowMessage(it); viewModel.clearNotices() }
     }
@@ -80,9 +94,13 @@ fun TasksScreen(
     }
 
     val openNewEditor = {
-        editingWorkflow = null
-        viewModel.clearPreview()
-        showEditorSheet = true
+        if (!isAuthenticated) {
+            onRequestAuth()
+        } else {
+            editingWorkflow = null
+            viewModel.clearPreview()
+            showEditorSheet = true
+        }
     }
 
     Scaffold(
@@ -98,7 +116,7 @@ fun TasksScreen(
                 title = {
                     Column {
                         Text("定时任务", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                        val total = state.workflows.size + state.cronJobs.size
+                        val total = if (isAuthenticated) state.workflows.size + state.cronJobs.size else 0
                         if (total > 0) {
                             Text(
                                 text = "共 $total 项自动化计划",
@@ -109,11 +127,13 @@ fun TasksScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.refresh() }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
-                    }
-                    IconButton(onClick = openNewEditor) {
-                        Icon(Icons.Rounded.Add, contentDescription = "新建定时任务")
+                    if (isAuthenticated) {
+                        IconButton(onClick = { viewModel.refresh(isAuthenticated = true) }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
+                        }
+                        IconButton(onClick = openNewEditor) {
+                            Icon(Icons.Rounded.Add, contentDescription = "新建定时任务")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
@@ -123,6 +143,8 @@ fun TasksScreen(
     ) { innerPadding ->
         Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             when {
+                !isAuthenticated ->
+                    GuestTasksPlaceholder(onSignInClick = onRequestAuth)
                 state.isLoading && state.workflows.isEmpty() && state.cronJobs.isEmpty() ->
                     CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                 state.workflows.isEmpty() && state.cronJobs.isEmpty() ->
@@ -270,6 +292,52 @@ private fun TaskSectionLabel(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 6.dp, top = 4.dp, bottom = 2.dp),
     )
+}
+
+@Composable
+private fun GuestTasksPlaceholder(onSignInClick: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DateRange,
+                    contentDescription = null,
+                    modifier = Modifier.size(48.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "登录后管理定时任务",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "当前为访客模式。登录 Fabushi 账号后即可创建云端机器人定时工作流、Cron 计划与审批检查点。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    onClick = onSignInClick,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("立即登录 / 注册")
+                }
+            }
+        }
+    }
 }
 
 @Composable

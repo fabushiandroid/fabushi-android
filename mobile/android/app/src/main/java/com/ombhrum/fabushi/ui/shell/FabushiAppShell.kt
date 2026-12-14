@@ -238,9 +238,16 @@ fun FabushiAppShell(
                     kernelClient = kernelClient,
                     keepAwakeWhenLocked = settingsState.preferences.keepAwakeWhenLocked,
                     onClose = appViewModel::closePluginSession,
-                    onSendChatData = { _, data ->
-                        if (chatsState.activeChatId != null) {
+                    onSendChatData = { sessionChatId, data ->
+                        val targetChatId = sessionChatId ?: chatsState.activeChatId
+                        if (targetChatId != null) {
+                            if (chatsState.activeChatId != targetChatId) {
+                                chatsViewModel.openChat(targetChatId)
+                            }
                             chatsViewModel.sendQuickText(data)
+                            appViewModel.showToast("已发送回向/应用消息至对话")
+                        } else {
+                            appViewModel.showToast("请先打开一个机器人对话后再发送应用消息")
                         }
                     },
                     onShowToast = appViewModel::showToast,
@@ -310,12 +317,22 @@ private fun ShellTabContent(
         if (url.startsWith("fabushi://", ignoreCase = true) || url.startsWith("fabushi-app://", ignoreCase = true)) {
             appViewModel.handleDeepLink(url)
         } else {
-            appViewModel.launchBotApp(
-                botUsername = chatsState.activeBot?.username ?: chatsState.activeChat?.username,
-                chatId = chatsState.activeChatId,
-                fallbackUrl = url,
-                title = title,
-            )
+            val activeBot = chatsState.activeBot
+            val activeChat = chatsState.activeChat
+            val isBotChat = activeBot != null || activeChat?.isBot == true
+            val botUser = activeBot?.username?.takeIf { it.isNotBlank() }
+                ?: activeChat?.takeIf { it.isBot }?.username
+            if (isBotChat && !botUser.isNullOrBlank()) {
+                appViewModel.launchBotApp(
+                    botUsername = botUser,
+                    chatId = chatsState.activeChatId,
+                    fallbackUrl = url,
+                    title = title,
+                )
+            } else {
+                // Arbitrary / non-bot URL: strictly open in isolated HostedUrl WebView with zero privileged bridge
+                appViewModel.launchHostedWebApp(title = title, url = url)
+            }
         }
     }
 
@@ -425,32 +442,21 @@ private fun ShellTabContent(
         }
 
         MainTab.SWIPE -> {
+            LaunchedEffect(appState.pendingSwipeTargetAppId) {
+                val targetAppId = appState.pendingSwipeTargetAppId ?: return@LaunchedEffect
+                swipeViewModel.selectByAppId(targetAppId)
+                appViewModel.clearPendingSwipeTarget()
+            }
             SwipeFeedScreen(
                 viewModel = swipeViewModel,
                 kernelClient = kernelClient,
                 keepAwakeWhenLocked = settingsState.preferences.keepAwakeWhenLocked,
                 onOpenFullscreen = { item ->
-                    when {
-                        !item.appId.isNullOrBlank() -> appViewModel.launchInstalledPlugin(
-                            appId = item.appId,
-                            titleOverride = item.title,
-                            autoTour = false,
-                        )
-                        !item.sceneId.isNullOrBlank() -> appViewModel.launchCodeScene(item.sceneId, item.title)
-                        !item.launchUrl.isNullOrBlank() -> appViewModel.openPluginSession(
-                            ActivePluginSession(
-                                title = item.title,
-                                url = item.launchUrl,
-                                mode = if (item.sourceKind == "hosted_web_game") {
-                                    PluginOverlayMode.HOSTED_WEB_GAME
-                                } else {
-                                    PluginOverlayMode.FAPP_LOOPBACK
-                                },
-                                bridgeMode = if (item.sourceKind == "hosted_web_game") "none" else "fabushi_host_v1",
-                                controlsHint = item.controlsHint,
-                            ),
-                        )
-                    }
+                    appViewModel.launchSwipeItemFullscreen(
+                        item = item,
+                        resolvedUrl = swipeViewModel.uiState.value.resolvedUrls[item.id],
+                        dpr = swipeViewModel.uiState.value.dprTier,
+                    )
                 },
                 onOpenCompanionBot = openBotChatByTarget,
                 onShowMessage = appViewModel::showToast,
@@ -462,6 +468,21 @@ private fun ShellTabContent(
                 viewModel = pluginsViewModel,
                 onOpenPlugin = { appId -> appViewModel.launchInstalledPlugin(appId) },
                 onOpenSwipeTab = { appViewModel.selectTab(MainTab.SWIPE) },
+                onOpenSwipeItem = { appId -> appViewModel.openInSwipeFeed(appId) },
+                onOpenHostedUrl = { title, url -> appViewModel.launchHostedWebApp(title = title, url = url) },
+                onOpenHostedCatalogItem = { item ->
+                    item.hostedLaunchUrl?.let { url ->
+                        appViewModel.launchHostedWebApp(
+                            title = item.name,
+                            url = url,
+                            appId = item.appId,
+                            allowedNavOrigins = item.allowedNavOrigins,
+                            canonicalOrigin = item.canonicalOrigin,
+                            attributionText = item.attributionText,
+                            bridgeMode = item.bridgeMode.ifBlank { "none" },
+                        )
+                    } ?: appViewModel.launchInstalledPlugin(item.appId, titleOverride = item.name)
+                },
                 onOpenManagePlugins = {
                     settingsViewModel.selectSection(SettingsSection.PLUGINS_MANAGER)
                     appViewModel.selectTab(MainTab.SETTINGS)

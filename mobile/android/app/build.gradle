@@ -11,8 +11,8 @@ android {
         applicationId 'com.ombhrum.fabushi'
         minSdk 29
         targetSdk 37
-        versionCode = (project.findProperty('versionCode') ?: '30100').toString().toInteger()
-        versionName = (project.findProperty('versionName') ?: '3.1.0').toString()
+        versionCode = (project.findProperty('versionCode') ?: '30200').toString().toInteger()
+        versionName = (project.findProperty('versionName') ?: '3.2.0').toString()
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         vectorDrawables { useSupportLibrary true }
         buildConfigField 'boolean', 'GITHUB_UPDATES_ENABLED', 'false'

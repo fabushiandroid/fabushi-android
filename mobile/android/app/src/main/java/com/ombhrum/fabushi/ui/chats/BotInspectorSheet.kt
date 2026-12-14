@@ -57,9 +57,10 @@ fun BotInspectorSheet(
 ) {
     val ext = LocalFabushiColors.current
     val bot = state.activeBot
+    val resolvedBotId = state.resolvedBotId
     var activeTab by remember { mutableStateOf(BotInspectorTab.OVERVIEW) }
 
-    LaunchedEffect(chat.chatId, bot?.botId) {
+    LaunchedEffect(chat.chatId, resolvedBotId) {
         viewModel.loadBotInspector()
     }
 
@@ -142,6 +143,37 @@ fun BotInspectorSheet(
             }
             HorizontalDivider(color = ext.divider)
 
+            if (resolvedBotId == null && !state.inspectorLoading && activeTab != BotInspectorTab.OVERVIEW) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ext.warningOrange.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "未能解析机器人 ID",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ext.warningOrange,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "当前对话缺少有效的机器人身份标识，无法读写人格、技能或工具集配置。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.secondaryText,
+                            )
+                        }
+                        FilledTonalButton(onClick = { viewModel.loadBotInspector() }) {
+                            Text("重试")
+                        }
+                    }
+                }
+            }
+
             // Tab Body
             Box(
                 modifier = Modifier
@@ -167,8 +199,11 @@ fun BotInspectorSheet(
                             onOpenBoundApp(botUser, app.shortName, app.url, app.title)
                         },
                         onSelectModel = { modelId ->
-                            val botId = bot?.botId ?: chat.peerUserId
-                            if (botId != null) viewModel.setBotModel(botId, modelId)
+                            if (resolvedBotId != null) {
+                                viewModel.setBotModel(resolvedBotId, modelId)
+                            } else {
+                                onShowMessage("未能解析机器人 ID，请点击右上角刷新重试")
+                            }
                         },
                         onOpenScheduledTasks = {
                             onDismiss()
@@ -200,6 +235,7 @@ fun BotInspectorSheet(
                     BotInspectorTab.SOUL_MEMORY -> BotSoulMemoryTab(
                         soul = state.botSoul,
                         memory = state.botMemory,
+                        enabled = resolvedBotId != null,
                         onSaveSoul = viewModel::saveBotSoul,
                         onSaveMemory = viewModel::saveBotMemory,
                     )
@@ -207,6 +243,18 @@ fun BotInspectorSheet(
                     BotInspectorTab.SKILLS_TOOLS -> BotSkillsToolsTab(
                         skills = state.botSkills,
                         toolsets = state.botToolsets,
+                        botIdResolved = resolvedBotId != null,
+                        onSaveSkill = { name, content, desc, cat, onDone ->
+                            viewModel.saveBotSkill(
+                                name = name,
+                                content = content,
+                                description = desc,
+                                category = cat,
+                                onSaved = onDone,
+                            )
+                        },
+                        onApproveSkill = viewModel::approveBotSkill,
+                        onDeleteSkill = viewModel::deleteBotSkill,
                         onToggleSkill = viewModel::toggleBotSkill,
                         onToggleToolset = viewModel::toggleBotToolset,
                     )
@@ -620,6 +668,7 @@ private fun BotActivityTab(
 private fun BotSoulMemoryTab(
     soul: BotSoulDoc?,
     memory: BotMemoryDoc?,
+    enabled: Boolean = true,
     onSaveSoul: (personaName: String, content: String) -> Unit,
     onSaveMemory: (memoryMarkdown: String, userMarkdown: String?) -> Unit,
 ) {
@@ -641,6 +690,7 @@ private fun BotSoulMemoryTab(
             value = personaName,
             onValueChange = { personaName = it },
             label = { Text("角色名称") },
+            enabled = enabled,
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -648,12 +698,14 @@ private fun BotSoulMemoryTab(
             value = soulContent,
             onValueChange = { soulContent = it },
             label = { Text("SOUL.md 内容") },
+            enabled = enabled,
             minLines = 4,
             maxLines = 8,
             modifier = Modifier.fillMaxWidth(),
         )
         Button(
             onClick = { onSaveSoul(personaName.trim(), soulContent) },
+            enabled = enabled,
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -671,6 +723,7 @@ private fun BotSoulMemoryTab(
             value = memoryMd,
             onValueChange = { memoryMd = it },
             label = { Text("MEMORY.md") },
+            enabled = enabled,
             minLines = 4,
             maxLines = 8,
             modifier = Modifier.fillMaxWidth(),
@@ -679,12 +732,14 @@ private fun BotSoulMemoryTab(
             value = userMd,
             onValueChange = { userMd = it },
             label = { Text("USER.md（用户画像，可选）") },
+            enabled = enabled,
             minLines = 2,
             maxLines = 5,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedButton(
             onClick = { onSaveMemory(memoryMd, userMd.takeIf { it.isNotBlank() }) },
+            enabled = enabled,
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -697,10 +752,18 @@ private fun BotSoulMemoryTab(
 private fun BotSkillsToolsTab(
     skills: List<BotSkillItem>,
     toolsets: List<BotToolsetItem>,
+    botIdResolved: Boolean = true,
+    onSaveSkill: (name: String, content: String, description: String?, category: String?, onDone: () -> Unit) -> Unit,
+    onApproveSkill: (String) -> Unit,
+    onDeleteSkill: (String) -> Unit,
     onToggleSkill: (String, Boolean) -> Unit,
     onToggleToolset: (String, Boolean) -> Unit,
 ) {
     val ext = LocalFabushiColors.current
+    var showCreateSkillDialog by remember { mutableStateOf(false) }
+    var editingSkill by remember { mutableStateOf<BotSkillItem?>(null) }
+    var deletingSkill by remember { mutableStateOf<BotSkillItem?>(null) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -708,22 +771,132 @@ private fun BotSkillsToolsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("机器人技能 (${skills.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("机器人技能 (${skills.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            FilledTonalButton(
+                onClick = {
+                    editingSkill = null
+                    showCreateSkillDialog = true
+                },
+                enabled = botIdResolved,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("新建技能", style = MaterialTheme.typography.labelMedium)
+            }
+        }
         if (skills.isEmpty()) {
-            Text("暂未配置自定义技能，可在「插件 → 技能」中安装。", style = MaterialTheme.typography.bodySmall, color = ext.secondaryText)
+            Text(
+                text = if (botIdResolved) {
+                    "暂未配置自定义技能，可点击上方「新建技能」或在「插件 → 技能」中安装。"
+                } else {
+                    "解析机器人 ID 后可查看并管理自定义技能。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = ext.secondaryText,
+            )
         } else {
             skills.forEach { sk ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ext.cardSurface,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(sk.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        if (sk.description.isNotBlank()) {
-                            Text(sk.description, style = MaterialTheme.typography.bodySmall, color = ext.secondaryText, maxLines = 2)
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(enabled = botIdResolved) {
+                                        editingSkill = sk
+                                        showCreateSkillDialog = true
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(sk.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    if (!sk.approved) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = ext.warningOrange.copy(alpha = 0.16f),
+                                        ) {
+                                            Text(
+                                                text = "待审批",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ext.warningOrange,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    if (sk.category.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = ext.botBadgeBg,
+                                        ) {
+                                            Text(
+                                                text = sk.category,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ext.botBadgeText,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (sk.description.isNotBlank()) {
+                                    Text(sk.description, style = MaterialTheme.typography.bodySmall, color = ext.secondaryText, maxLines = 2)
+                                }
+                            }
+                            Switch(
+                                checked = sk.enabled,
+                                enabled = botIdResolved,
+                                onCheckedChange = { onToggleSkill(sk.name, it) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!sk.approved) {
+                                FilledTonalButton(
+                                    onClick = { onApproveSkill(sk.name) },
+                                    enabled = botIdResolved,
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("批准", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    editingSkill = sk
+                                    showCreateSkillDialog = true
+                                },
+                                enabled = botIdResolved,
+                            ) { Text("编辑") }
+                            TextButton(
+                                onClick = { deletingSkill = sk },
+                                enabled = botIdResolved,
+                            ) { Text("删除", color = ext.dangerRed) }
                         }
                     }
-                    Switch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) })
                 }
             }
         }
@@ -745,10 +918,107 @@ private fun BotSkillsToolsTab(
                             Text(ts.description, style = MaterialTheme.typography.bodySmall, color = ext.secondaryText, maxLines = 2)
                         }
                     }
-                    Switch(checked = ts.enabled, onCheckedChange = { onToggleToolset(ts.name, it) })
+                    Switch(
+                        checked = ts.enabled,
+                        enabled = botIdResolved,
+                        onCheckedChange = { onToggleToolset(ts.name, it) },
+                    )
                 }
             }
         }
+    }
+
+    if (showCreateSkillDialog) {
+        val editing = editingSkill
+        var name by remember(editing) { mutableStateOf(editing?.name.orEmpty()) }
+        var description by remember(editing) { mutableStateOf(editing?.description.orEmpty()) }
+        var category by remember(editing) { mutableStateOf(editing?.category.orEmpty()) }
+        var content by remember(editing) { mutableStateOf(editing?.content.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = {
+                showCreateSkillDialog = false
+                editingSkill = null
+            },
+            title = { Text(if (editing == null) "新建机器人技能" else "编辑技能：${editing.name}") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("技能名称 (slug/标识)") },
+                        placeholder = { Text("例如：daily-briefing") },
+                        enabled = editing == null,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = description,
+                        onValueChange = { description = it },
+                        label = { Text("简介（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text("分类（可选）") },
+                        placeholder = { Text("例如：productivity") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = content,
+                        onValueChange = { content = it },
+                        label = { Text("SKILL.md 指令内容") },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.isNotBlank() && content.isNotBlank(),
+                    onClick = {
+                        onSaveSkill(
+                            name.trim(),
+                            content,
+                            description.trim().takeIf { it.isNotBlank() },
+                            category.trim().takeIf { it.isNotBlank() },
+                        ) {
+                            showCreateSkillDialog = false
+                            editingSkill = null
+                        }
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showCreateSkillDialog = false
+                    editingSkill = null
+                }) { Text("取消") }
+            },
+        )
+    }
+
+    deletingSkill?.let { sk ->
+        AlertDialog(
+            onDismissRequest = { deletingSkill = null },
+            title = { Text("删除技能") },
+            text = { Text("确认删除技能「${sk.name}」吗？删除后机器人将不再加载该技能。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteSkill(sk.name)
+                    deletingSkill = null
+                }) { Text("删除", color = ext.dangerRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSkill = null }) { Text("取消") }
+            },
+        )
     }
 }
 

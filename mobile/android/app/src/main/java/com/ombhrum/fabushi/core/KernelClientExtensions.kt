@@ -721,17 +721,28 @@ suspend fun KernelClient.pluginsUninstall(appId: String): Result<Unit> = callUni
 
 suspend fun KernelClient.pluginsLaunchInfo(
     appId: String,
-    interactiveMode: String = "interactive",
+    interactiveMode: String = "explore",
     autoTour: Boolean = false,
     muted: Boolean = false,
-): Result<PluginLaunchInfo> = call(
-    "plugins.launchInfo",
-    JSONObject()
-        .put("app_id", appId)
-        .put("interaction_mode", interactiveMode)
-        .put("auto_tour", autoTour)
-        .put("muted", muted),
-) { KernelParsers.parsePluginLaunchInfo(it) }
+    dpr: String = "auto",
+): Result<PluginLaunchInfo> {
+    val normalizedInteraction = when (interactiveMode.trim().lowercase()) {
+        "browse" -> "browse"
+        "explore", "interactive" -> "explore"
+        else -> "explore"
+    }
+    return call(
+        "plugins.launchInfo",
+        JSONObject()
+            .put("app_id", appId)
+            .put("interaction", normalizedInteraction)
+            .put("interaction_mode", normalizedInteraction)
+            .put("autoplay_tour", autoTour)
+            .put("auto_tour", autoTour)
+            .put("muted", muted)
+            .put("dpr", dpr),
+    ) { KernelParsers.parsePluginLaunchInfo(it) }
+}
 
 suspend fun KernelClient.pluginsDispatchHostRpc(
     appId: String,
@@ -740,6 +751,18 @@ suspend fun KernelClient.pluginsDispatchHostRpc(
     "plugins.dispatchHostRpc",
     JSONObject().put("app_id", appId).put("request", requestJson),
 ) { it }
+
+suspend fun KernelClient.pluginsApproveOnceRpc(
+    appId: String,
+    method: String,
+    params: JSONObject = JSONObject(),
+): Result<String> = call(
+    "plugins.approveOnceRpc",
+    JSONObject()
+        .put("app_id", appId)
+        .put("method", method)
+        .put("params", params),
+) { it.optString("digest", "") }
 
 suspend fun KernelClient.pluginsInvokeWasmTool(
     appId: String,
@@ -764,6 +787,35 @@ suspend fun KernelClient.pluginsSyncPush(appId: String, sinceRev: Long = 0L): Re
     "plugins.syncPush",
     JSONObject().put("app_id", appId).put("since_rev", sinceRev),
 ) { it }
+
+suspend fun KernelClient.pluginsShortcutsList(): Result<List<PersonalWebShortcut>> = call(
+    "plugins.shortcutsList",
+) {
+    val arr = it.optJSONArray("shortcuts") ?: it.optJSONArray("items")
+    arr.mapObjects(KernelParsers::parsePersonalWebShortcut)
+}
+
+suspend fun KernelClient.pluginsShortcutUpsert(
+    shortcutId: String,
+    name: String,
+    url: String,
+    iconEmoji: String = "🌐",
+    category: String = "web",
+): Result<PersonalWebShortcut> = call(
+    "plugins.shortcutUpsert",
+    JSONObject()
+        .put("shortcut_id", shortcutId)
+        .put("name", name)
+        .put("url", url)
+        .put("iconEmoji", iconEmoji)
+        .put("icon_emoji", iconEmoji)
+        .put("category", category),
+) { KernelParsers.parsePersonalWebShortcut(it.optJSONObject("shortcut") ?: it) }
+
+suspend fun KernelClient.pluginsShortcutDelete(shortcutId: String): Result<Unit> = callUnit(
+    "plugins.shortcutDelete",
+    JSONObject().put("shortcut_id", shortcutId),
+)
 
 // ============================================================================
 // 12. Bot MiniApps (miniapps.*)
@@ -790,29 +842,63 @@ suspend fun KernelClient.miniAppsSendAction(
     actionId: String,
     payload: JSONObject = JSONObject(),
     chatId: Long? = null,
-): Result<JSONObject> = call(
-    "miniapps.sendAction",
-    JSONObject()
+    actionType: String? = null,
+): Result<JSONObject> {
+    val widgetId = payload.optNonBlank("widget_id")
+    val resolvedType = actionType?.takeIf { it.isNotBlank() } ?: when {
+        actionId == "main_button" || widgetId == "main_button" -> "main_button_click"
+        actionId == "secondary_button" || widgetId == "secondary_button" -> "secondary_button_click"
+        actionId == "back_button" || widgetId == "back_button" -> "back_button_click"
+        actionId == "settings_button" || widgetId == "settings_button" -> "settings_button_click"
+        actionId == "copilot_prompt" || widgetId == "copilot_suggestion" -> "ai_copilot"
+        actionId == "send_data" -> "send_data"
+        else -> "widget_event"
+    }
+    val body = JSONObject()
         .put("bot_username", botUsername.removePrefix("@"))
         .put("short_name", shortName)
-        .put("action_id", actionId)
-        .put("payload", payload)
-        .apply { chatId?.let { put("chat_id", it) } },
-) { it }
+        .put("action_type", resolvedType)
+        .apply {
+            (widgetId ?: actionId.takeIf { it.isNotBlank() })?.let { put("widget_id", it) }
+            if (resolvedType == "ai_copilot") {
+                val prompt = payload.optNonBlank("prompt") ?: payload.optNonBlank("value") ?: actionId
+                put("prompt", prompt)
+            } else if (resolvedType == "send_data") {
+                val data = payload.optNonBlank("data") ?: payload.optNonBlank("value") ?: payload.toString()
+                put("data", data)
+            } else if (payload.length() > 0) {
+                val valueField = when {
+                    payload.has("value") && !payload.isNull("value") -> payload.opt("value")
+                    payload.has("checked") && !payload.isNull("checked") -> payload.opt("checked")
+                    payload.has("count") && !payload.isNull("count") -> payload.opt("count")
+                    else -> payload
+                }
+                put("value", valueField)
+            }
+            chatId?.let { put("chat_id", it) }
+        }
+    return call("miniapps.sendAction", body) { it }
+}
 
 suspend fun KernelClient.miniAppsCloudStorageGet(
     botUsername: String,
     keys: List<String>,
+    shortName: String = "app",
 ): Result<Map<String, String>> = call(
     "miniapps.cloudStorageGet",
-    JSONObject().put("bot_username", botUsername.removePrefix("@")).put("keys", JSONArray(keys)),
+    JSONObject()
+        .put("bot_username", botUsername.removePrefix("@"))
+        .put("short_name", shortName.ifBlank { "app" })
+        .put("keys", JSONArray(keys)),
 ) {
-    val valuesObj = it.optJSONObject("values") ?: it
+    val valuesObj = it.optJSONObject("items") ?: it.optJSONObject("values") ?: it
     val out = LinkedHashMap<String, String>()
     val iter = valuesObj.keys()
     while (iter.hasNext()) {
         val k = iter.next()
-        out[k] = valuesObj.optString(k, "")
+        if (keys.isEmpty() || k in keys) {
+            out[k] = valuesObj.optString(k, "")
+        }
     }
     out
 }
@@ -821,9 +907,26 @@ suspend fun KernelClient.miniAppsCloudStorageSet(
     botUsername: String,
     key: String,
     value: String,
+    shortName: String = "app",
 ): Result<Unit> = callUnit(
     "miniapps.cloudStorageSet",
-    JSONObject().put("bot_username", botUsername.removePrefix("@")).put("key", key).put("value", value),
+    JSONObject()
+        .put("bot_username", botUsername.removePrefix("@"))
+        .put("short_name", shortName.ifBlank { "app" })
+        .put("key", key)
+        .put("value", value),
+)
+
+suspend fun KernelClient.miniAppsCloudStorageDelete(
+    botUsername: String,
+    key: String,
+    shortName: String = "app",
+): Result<Unit> = callUnit(
+    "miniapps.cloudStorageDelete",
+    JSONObject()
+        .put("bot_username", botUsername.removePrefix("@"))
+        .put("short_name", shortName.ifBlank { "app" })
+        .put("key", key),
 )
 
 suspend fun KernelClient.miniAppsGetWebMcpBridgeJs(): Result<String> = call(
@@ -839,24 +942,66 @@ suspend fun KernelClient.scenesSwipeFeed(muted: Boolean = false): Result<List<Sw
     JSONObject().put("muted", muted),
 ) { it.optJSONArray("items").mapObjects(KernelParsers::parseSwipeFeedItem) }
 
+suspend fun KernelClient.scenesPrepareSwipeItem(
+    appId: String,
+    version: String? = null,
+    sha256: String? = null,
+    interaction: String = "browse",
+    autoTour: Boolean = true,
+    muted: Boolean = false,
+    dpr: String = "auto",
+): Result<PreparedSwipeItem> = call(
+    "scenes.prepareSwipeItem",
+    JSONObject()
+        .put("app_id", appId)
+        .put("interaction", interaction)
+        .put("autoplay_tour", autoTour)
+        .put("muted", muted)
+        .put("dpr", dpr)
+        .apply {
+            version?.takeIf { it.isNotBlank() }?.let { put("version", it) }
+            sha256?.takeIf { it.isNotBlank() }?.let { put("sha256", it) }
+        },
+) { KernelParsers.parsePreparedSwipeItem(it) }
+
 suspend fun KernelClient.scenesGetBundle(
     sceneId: String,
     autoTour: Boolean = true,
     muted: Boolean = false,
+    dpr: String = "auto",
 ): Result<String> = call(
     "scenes.getBundle",
-    JSONObject().put("scene_id", sceneId).put("auto_tour", autoTour).put("muted", muted),
-) { it.optString("launch_url", "") }
+    JSONObject()
+        .put("scene_id", sceneId)
+        .put("auto_tour", autoTour)
+        .put("autoplay_tour", autoTour)
+        .put("muted", muted)
+        .put("dpr", dpr),
+) { it.optNonBlank("scene_url") ?: it.optString("launch_url", "") }
 
 suspend fun KernelClient.scenesToggleLike(sceneId: String): Result<Pair<Boolean, Long>> = call(
     "scenes.like",
     JSONObject().put("scene_id", sceneId),
-) { Pair(it.optBoolean("liked", true), it.optLong("likes_count", it.optLong("like_count", 0L))) }
+) {
+    val liked = when {
+        it.has("liked_by_me") -> it.optBoolean("liked_by_me", false)
+        it.has("liked") -> it.optBoolean("liked", false)
+        else -> false
+    }
+    Pair(liked, it.optLong("likes_count", it.optLong("like_count", 0L)))
+}
 
 suspend fun KernelClient.scenesToggleBookmark(sceneId: String): Result<Pair<Boolean, Long>> = call(
     "scenes.bookmark",
     JSONObject().put("scene_id", sceneId),
-) { Pair(it.optBoolean("bookmarked", true), it.optLong("bookmarks_count", it.optLong("bookmark_count", 0L))) }
+) {
+    val saved = when {
+        it.has("bookmarked_by_me") -> it.optBoolean("bookmarked_by_me", false)
+        it.has("bookmarked") -> it.optBoolean("bookmarked", false)
+        else -> false
+    }
+    Pair(saved, it.optLong("bookmarks_count", it.optLong("bookmark_count", 0L)))
+}
 
 suspend fun KernelClient.scenesRecordView(sceneId: String): Result<Unit> =
     callUnit("scenes.view", JSONObject().put("scene_id", sceneId))
@@ -869,7 +1014,7 @@ suspend fun KernelClient.scenesListComments(sceneId: String): Result<List<SceneC
         SceneComment(
             commentId = c.optString("id", c.optString("comment_id", "")),
             authorName = c.optString("author_name", c.optString("username", "User")),
-            content = c.optString("content", ""),
+            content = c.optNonBlank("body") ?: c.optString("content", ""),
             createdAtMs = c.optLong("created_at_ms", 0L),
         )
     }
@@ -877,12 +1022,16 @@ suspend fun KernelClient.scenesListComments(sceneId: String): Result<List<SceneC
 
 suspend fun KernelClient.scenesAddComment(sceneId: String, content: String): Result<SceneComment> = call(
     "scenes.commentAdd",
-    JSONObject().put("scene_id", sceneId).put("content", content),
-) { c ->
+    JSONObject()
+        .put("scene_id", sceneId)
+        .put("body", content)
+        .put("text", content),
+) { resp ->
+    val c = resp.optJSONObject("comment") ?: resp
     SceneComment(
         commentId = c.optString("id", c.optString("comment_id", System.currentTimeMillis().toString())),
         authorName = c.optString("author_name", "我"),
-        content = c.optString("content", content),
+        content = c.optNonBlank("body") ?: c.optNonBlank("content") ?: content,
         createdAtMs = c.optLong("created_at_ms", System.currentTimeMillis()),
     )
 }
@@ -892,14 +1041,39 @@ suspend fun KernelClient.moderationReport(
     targetId: String,
     reason: String,
     detail: String = "",
-): Result<Unit> = callUnit(
-    "moderation.report",
-    JSONObject()
-        .put("target_kind", targetKind)
-        .put("target_id", targetId)
-        .put("reason", reason)
-        .put("detail", detail),
-)
+): Result<Unit> {
+    val domain = when (targetKind.trim().lowercase()) {
+        "code_scene", "scene", "scene3d" -> "code_scene"
+        "game", "game2d", "game3d", "web_game", "hosted_web_game" -> "game"
+        "mini_app", "fapp_app", "miniapp_package", "plugin", "app" -> "mini_app"
+        "marketplace_app", "marketplace" -> "marketplace_app"
+        "automation_app", "automation" -> "automation_app"
+        "moment", "post" -> "moment"
+        "community_post" -> "community_post"
+        "music" -> "music"
+        "book" -> "book"
+        "product" -> "product"
+        else -> "mini_app"
+    }
+    val reasonCategory = when (reason.trim().lowercase()) {
+        "spam_or_low_quality", "spam", "ad", "ads", "low_quality" -> "spam_or_low_quality"
+        "harassment_or_hate", "harassment", "abuse", "hate" -> "harassment_or_hate"
+        "nsfw_or_violence", "nsfw", "inappropriate", "adult", "violence" -> "nsfw_or_violence"
+        "scam_or_fraud", "scam", "fraud" -> "scam_or_fraud"
+        "illegal_or_harmful", "illegal", "harmful" -> "illegal_or_harmful"
+        "copyright_or_impersonation", "copyright", "ip", "impersonation" -> "copyright_or_impersonation"
+        "malware_or_privacy", "malware", "privacy" -> "malware_or_privacy"
+        else -> "other"
+    }
+    return callUnit(
+        "moderation.report",
+        JSONObject()
+            .put("domain", domain)
+            .put("target_id", targetId)
+            .put("reason_category", reasonCategory)
+            .put("reason_detail", detail),
+    )
+}
 
 // ============================================================================
 // 14. Hermes Bot Inspector & Activity Timeline (hermes.*, activity.*)
@@ -954,6 +1128,26 @@ suspend fun KernelClient.hermesListSkills(botId: Long? = null): Result<List<BotS
     JSONObject().apply { botId?.let { put("bot_id", it) } },
 ) { it.optJSONArray("skills").mapObjects(KernelParsers::parseBotSkillItem) }
 
+suspend fun KernelClient.hermesSaveSkill(
+    botId: Long? = null,
+    name: String,
+    content: String,
+    description: String? = null,
+    category: String? = null,
+    enabled: Boolean = true,
+): Result<BotSkillItem> = call(
+    "hermes.saveSkill",
+    JSONObject()
+        .put("name", name)
+        .put("content", content)
+        .put("enabled", enabled)
+        .apply {
+            botId?.let { put("bot_id", it) }
+            description?.takeIf { it.isNotBlank() }?.let { put("description", it) }
+            category?.takeIf { it.isNotBlank() }?.let { put("category", it) }
+        },
+) { KernelParsers.parseBotSkillItem(it) }
+
 suspend fun KernelClient.hermesToggleSkill(
     botId: Long? = null,
     name: String,
@@ -964,6 +1158,22 @@ suspend fun KernelClient.hermesToggleSkill(
         botId?.let { put("bot_id", it) }
     },
 ) { KernelParsers.parseBotSkillItem(it) }
+
+suspend fun KernelClient.hermesApproveSkill(
+    botId: Long? = null,
+    name: String,
+): Result<BotSkillItem> = call(
+    "hermes.approveSkill",
+    JSONObject().put("name", name).apply { botId?.let { put("bot_id", it) } },
+) { KernelParsers.parseBotSkillItem(it) }
+
+suspend fun KernelClient.hermesDeleteSkill(
+    botId: Long? = null,
+    name: String,
+): Result<Unit> = callUnit(
+    "hermes.deleteSkill",
+    JSONObject().put("name", name).apply { botId?.let { put("bot_id", it) } },
+)
 
 suspend fun KernelClient.hermesListToolsets(botId: Long? = null): Result<List<BotToolsetItem>> = call(
     "hermes.listToolsets",
@@ -977,6 +1187,16 @@ suspend fun KernelClient.hermesUpdateToolset(
 ): Result<List<BotToolsetItem>> = call(
     "hermes.updateToolsets",
     JSONObject().put("toolset", toolset).put("enabled", enabled).apply {
+        botId?.let { put("bot_id", it) }
+    },
+) { it.optJSONArray("toolsets").mapObjects(KernelParsers::parseBotToolsetItem) }
+
+suspend fun KernelClient.hermesUpdateToolsets(
+    botId: Long? = null,
+    enabledToolsets: List<String>,
+): Result<List<BotToolsetItem>> = call(
+    "hermes.updateToolsets",
+    JSONObject().put("enabled_toolsets", JSONArray(enabledToolsets)).apply {
         botId?.let { put("bot_id", it) }
     },
 ) { it.optJSONArray("toolsets").mapObjects(KernelParsers::parseBotToolsetItem) }

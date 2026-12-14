@@ -35,7 +35,7 @@ internal class MiniAppPlatformBridge(
         const val PRAYER_WHEEL_LIFETIME_SKU = "local-prayer-wheel.lifetime"
         const val PRAYER_WHEEL_LIFETIME_PRODUCT_ID = "prod.global-dharma.local-prayer-wheel.lifetime"
         const val PRAYER_WHEEL_LIFETIME_CNY_MINOR = 108_000L
-        private const val API_BASE = "https://api.ombhrum.com"
+        private const val API_BASE = "https://connect.ombhrum.com"
         private const val MCP_PROTOCOL = "2025-06-18"
         private val PluginId = Regex("^[a-z0-9][a-z0-9-]{1,63}$")
         private val ToolName = Regex("^[A-Za-z0-9_.-]{1,120}$")

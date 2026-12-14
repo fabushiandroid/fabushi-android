@@ -2,31 +2,41 @@
 //! Swipe Feed & Code Scenes (`scenes.*`), AI Moderation (`moderation.*`), and
 //! legacy `platform.request` compatibility adapter.
 //!
-//! Directly reuses Desktop's canonical `fabushi_harness::apps` (`FabushiAppInstaller`,
+//! Directly reuses Desktop v2.64.0's canonical `fabushi_harness::apps` (`FabushiAppInstaller`,
 //! `FabushiHostedAppInstaller`, `HostBridgeDispatcher`, `FabushiEntitlementStore`,
 //! `archive_normalize`), `fabushi_harness::scenes::LocalSceneRuntimeServer` (loopback
-//! multi-file `.fapp` + offline Three.js r180 + Auto-Tour takeover bridge),
+//! multi-file `.fapp` + 32-file offline Three.js r180 + WebGL2 Governor + `hydrate_remote_fapp`
+//! + `SceneDiskCache` + L2 `.fprep` cache + Auto-Tour takeover bridge),
 //! `fabushi_harness::miniapp::FABUSHI_WEBMCP_BRIDGE_JS`, and `fabushi_miniapp`
-//! (official signed `com.fabushi.global-dharma` v1.6.5 flagship builder).
+//! (official signed `com.fabushi.global-dharma` v1.6.7 flagship builder).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
-use fabushi_harness::apps::installer::{InstallOptions, InstalledAppRecord, InstalledAppStatus, InstallerError};
-use fabushi_harness::apps::manifest::{AppPlatform, FABUSHI_HOST_API_VERSION};
-use fabushi_harness::apps::runtime::{HostBridgeRequest, HostBridgeResponse};
+use fabushi_harness::apps::hosted_installer::HostedInstalledAppRecord;
+use fabushi_harness::apps::installer::{
+    InstallOptions, InstalledAppRecord, InstalledAppStatus, InstallerError,
+};
+use fabushi_harness::apps::manifest::{
+    AppPlatform, FABUSHI_HOST_API_VERSION, HostedWebBridgeMode,
+};
+use fabushi_harness::apps::runtime::{HostBridgeDispatcher, HostBridgeRequest, HostBridgeResponse};
 use fabushi_harness::apps::wasm_headless::{HeadlessWasmOp, HeadlessWasmToolRequest};
 use fabushi_harness::miniapp::FABUSHI_WEBMCP_BRIDGE_JS;
 use fabushi_harness::scenes::{
-    DynamicSceneRegistration, FappRpcHandler, LocalSceneRuntimeServer, SceneBridgeEvent,
-    SceneBridgeEventKind, SceneInteractionMode,
+    DEFAULT_SCENE_DISK_CACHE_MAX_BYTES, DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
+    DynamicSceneRegistration, FappRpcHandler, LocalSceneRuntimeServer, RamFetchedFappArchive,
+    RamStreamedAsset, RemoteFappArchiveFetcher, RemoteFappMountRequest, RemoteStreamAssetFetcher,
+    SceneBridgeEvent, SceneBridgeEventKind, SceneDiskCache, SceneDprMode, SceneInteractionMode,
+    SceneRuntimeUrlOptions,
 };
 use fabushi_miniapp::flagship_fapp::{
     FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION, build_flagship_fapp_bytes,
     flagship_runtime_asset_digests,
 };
 use fabushi_subscription::actor_jwt::JwksDocument;
-use gpui_telegram_client::net::api_fapp_apps::FappCatalogQuery;
+use gpui_telegram_client::TelegramClient;
+use gpui_telegram_client::net::api_fapp_apps::{ConditionalFetch, FappCatalogQuery};
 use gpui_telegram_client::net::scenes_client::ScenesClient;
 use gpui_telegram_proto::fabushi_scenes_contracts::ScenesListQuery;
 use gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementIssueRequest;
@@ -34,12 +44,15 @@ use gpui_telegram_proto::miniapp_contracts::{MiniAppActionRequest, MiniAppLaunch
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppDistributionKind, AppSyncDeltaBatch, AppTrustTier, UpsertPersonalWebShortcutRequest,
 };
-use gpui_telegram_proto::moderation_contracts::SubmitContentReportRequest;
+use gpui_telegram_proto::moderation_contracts::{
+    ModerationContentDomain, ReportReasonCategory, SubmitContentReportRequest,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::sync::Arc;
 
+use crate::events::EventRingBuffer;
 use crate::state::{AndroidHost, HostError, HostResult, opt_bool, opt_i64, opt_str, opt_u64};
 
 fn map_installer_error(err: InstallerError) -> HostError {
@@ -64,7 +77,7 @@ fn map_installer_error(err: InstallerError) -> HostError {
     }
 }
 
-/// Ensures Desktop's official flagship "全球法布施 / 禅房" (`com.fabushi.global-dharma` v1.6.5)
+/// Ensures Desktop's official flagship "全球法布施 / 禅房" (`com.fabushi.global-dharma` v1.6.7)
 /// is installed and upgraded whenever bundled runtime asset digests change, respecting user
 /// uninstall tombstone unless `force == true`.
 pub fn ensure_flagship_installed(host: &AndroidHost, force: bool) -> Result<bool, HostError> {
@@ -124,9 +137,102 @@ fn parse_host_bridge_request(app_id: &str, mut raw_req: Value) -> Result<HostBri
     serde_json::from_value::<HostBridgeRequest>(raw_req)
 }
 
+/// Drains host-shell actions (`ui.toast`, `ui.setChrome`, `ui.haptics`, `ui.close`,
+/// `ui.openExternal`, `chat.sendCard`, `chat.sendData`) queued by `HostBridgeDispatcher`
+/// for `app_id` and publishes each onto `AndroidHost.events` as `plugin_shell_action`.
+fn drain_and_publish_shell_actions(
+    bridge: &HostBridgeDispatcher,
+    events: &EventRingBuffer,
+    app_id: &str,
+) {
+    for action in bridge.drain_shell_actions_for_app(app_id) {
+        events.push(json!({
+            "type": "plugin_shell_action",
+            "app_id": action.app_id,
+            "method": action.method,
+            "params": action.payload,
+        }));
+    }
+}
+
+fn build_android_scene_disk_cache(host: &AndroidHost) -> SceneDiskCache {
+    let cache_dir = host.app_data_dir.join("cache").join("scenes");
+    let _ = fs::create_dir_all(&cache_dir);
+    SceneDiskCache::new(
+        cache_dir,
+        DEFAULT_SCENE_DISK_CACHE_MAX_BYTES,
+        DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
+    )
+}
+
+fn build_remote_archive_fetcher(
+    client: Arc<TelegramClient>,
+    token: Option<String>,
+) -> RemoteFappArchiveFetcher {
+    Arc::new(move |app_id: String, version: String| {
+        let client = Arc::clone(&client);
+        let token = token.clone();
+        Box::pin(async move {
+            match client
+                .http_client
+                .download_fapp_package_for_single_rtt(token.as_deref(), &app_id, &version, None)
+                .await
+            {
+                Ok(ConditionalFetch::Modified(pkg)) => Ok(Some(RamFetchedFappArchive {
+                    bytes: pkg.bytes,
+                    sha256: Some(pkg.sha256),
+                    etag: pkg.etag,
+                })),
+                Ok(ConditionalFetch::NotModified { .. }) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    })
+}
+
+fn build_remote_stream_fetcher(
+    client: Arc<TelegramClient>,
+    token: Option<String>,
+) -> RemoteStreamAssetFetcher {
+    Arc::new(move |app_id: String, version: String, rel_path: String| {
+        let client = Arc::clone(&client);
+        let token = token.clone();
+        Box::pin(async move {
+            let rel_opt = (!rel_path.trim().is_empty()).then_some(rel_path.as_str());
+            match client
+                .http_client
+                .fetch_fapp_stream_asset(token.as_deref(), &app_id, &version, rel_opt)
+                .await
+            {
+                Ok(Some(asset)) => Ok(Some(RamStreamedAsset {
+                    bytes: asset.bytes,
+                    content_type: Some(asset.content_type),
+                    sha256: asset.sha256,
+                })),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    })
+}
+
+fn parse_interaction_mode(raw: Option<&str>, default_mode: SceneInteractionMode) -> SceneInteractionMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("browse") => SceneInteractionMode::Browse,
+        Some("explore" | "interactive") => SceneInteractionMode::Explore,
+        _ => default_mode,
+    }
+}
+
+fn parse_dpr_mode(raw: Option<&str>) -> SceneDprMode {
+    raw.map(SceneDprMode::parse_str).unwrap_or(SceneDprMode::Auto)
+}
+
 /// Lazily starts Desktop's `LocalSceneRuntimeServer` on `127.0.0.1:0` with a 128-bit
-/// capability token, binding `FabushiAppInstaller` + `HostBridgeDispatcher` (`POST fapp-rpc`)
-/// and pumping `SceneBridgeEvent`s into both `scene_events` and `AndroidHost::events`.
+/// capability token, Android-writable `cache/scenes` & `cache/scenes_prepared` dirs,
+/// dynamic host server CSP origins, `FabushiAppInstaller` + `HostBridgeDispatcher`
+/// (`POST fapp-rpc`, draining shell actions into `AndroidHost::events`), and pumping
+/// `SceneBridgeEvent`s into both `scene_events` and `AndroidHost::events`.
 pub fn ensure_scene_server(host: &AndroidHost) -> Result<Arc<LocalSceneRuntimeServer>, HostError> {
     {
         let guard = host.scene_server.lock();
@@ -140,9 +246,27 @@ pub fn ensure_scene_server(host: &AndroidHost) -> Result<Arc<LocalSceneRuntimeSe
         .block_on(LocalSceneRuntimeServer::start())
         .map_err(|e| HostError::internal(format!("Failed starting LocalSceneRuntimeServer: {e}")))?;
 
+    // Explicitly bind Android-writable sandbox cache dirs (never rely on `$HOME/.fabushi`).
+    let prepared_dir = host.app_data_dir.join("cache").join("scenes_prepared");
+    let _ = fs::create_dir_all(&prepared_dir);
+    server.set_prepared_cache_dir(Some(prepared_dir));
+    server.set_scene_disk_cache(Some(build_android_scene_disk_cache(host)));
+    server.set_ram_verification_policy(host.plugin_policy.read().clone());
+
+    let current_server_url = host.state.lock().server_url.clone();
+    if !current_server_url.trim().is_empty() {
+        server.set_extra_connect_origins(vec![current_server_url]);
+    }
+    server.set_remote_fapp_archive_fetcher(Some(build_remote_archive_fetcher(
+        host.client(),
+        host.optional_token(),
+    )));
+
     let bridge = Arc::clone(&host.plugin_bridge);
+    let rpc_events = Arc::clone(&host.events);
     let rpc_handler: FappRpcHandler = Arc::new(move |app_id: String, raw_req: Value| {
         let bridge = Arc::clone(&bridge);
+        let rpc_events = Arc::clone(&rpc_events);
         Box::pin(async move {
             let req = match parse_host_bridge_request(&app_id, raw_req) {
                 Ok(r) => r,
@@ -158,6 +282,7 @@ pub fn ensure_scene_server(host: &AndroidHost) -> Result<Arc<LocalSceneRuntimeSe
                 }
             };
             let resp = bridge.dispatch(&req).await;
+            drain_and_publish_shell_actions(&bridge, &rpc_events, &app_id);
             serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": false }))
         })
     });
@@ -192,6 +317,7 @@ fn scene_bridge_event_json(ev: &SceneBridgeEvent) -> Value {
         SceneBridgeEventKind::SwipeNext => "swipe_next",
         SceneBridgeEventKind::SwipePrev => "swipe_prev",
         SceneBridgeEventKind::Ready => "ready",
+        SceneBridgeEventKind::FirstFrameReady => "first_frame_ready",
         SceneBridgeEventKind::ModeChanged => "mode_changed",
         SceneBridgeEventKind::Error => "error",
         SceneBridgeEventKind::TourStateChanged => "tour_state_changed",
@@ -200,12 +326,20 @@ fn scene_bridge_event_json(ev: &SceneBridgeEvent) -> Value {
     json!({
         "type": "scene_bridge_event",
         "slug": ev.slug,
+        "scene_id": ev.slug,
         "kind": kind_str,
         "detail": ev.detail,
         "tour_supported": ev.tour_supported,
         "tour_state": ev.tour_state,
         "tour_elapsed_secs": ev.tour_elapsed_secs,
         "tour_duration_secs": ev.tour_duration_secs,
+        "capability": ev.capability,
+        "fps": ev.fps,
+        "dpr_scale": ev.dpr_scale,
+        "frame_ms": ev.frame_ms,
+        "drs_scale": ev.drs_scale,
+        "governor_active": ev.governor_active,
+        "boot_ms": Value::Null,
     })
 }
 
@@ -288,7 +422,8 @@ fn installed_record_projection(rec: &InstalledAppRecord) -> Value {
     let has_web_ui = m.entry.web_index.is_some();
     let has_ui_schema = m.entry.ui_schema.is_some();
     let has_wasm = m.entry.logic_wasm.is_some();
-    let requires_desktop = !m.platforms.is_empty()
+    let requires_desktop = !has_web_ui
+        && !m.platforms.is_empty()
         && !m.platforms.contains(&AppPlatform::Android)
         && m.platforms.contains(&AppPlatform::Desktop);
     let slash_commands: Vec<Value> = m
@@ -350,7 +485,11 @@ fn installed_record_projection(rec: &InstalledAppRecord) -> Value {
 }
 
 fn read_archive_bytes(params: &Value) -> Result<(Vec<u8>, Option<String>), HostError> {
-    let file_name = opt_str(params, &["file_name", "fileName", "filename"]).map(str::to_string);
+    let file_name = opt_str(
+        params,
+        &["file_name", "fileName", "filename", "filename_hint", "filenameHint"],
+    )
+    .map(str::to_string);
     if let Some(b64) = opt_str(params, &["archive_base64", "archiveBase64", "bytes_base64", "data_base64"]) {
         let bytes = B64
             .decode(b64)
@@ -373,21 +512,92 @@ fn read_archive_bytes(params: &Value) -> Result<(Vec<u8>, Option<String>), HostE
     ))
 }
 
+fn hosted_launch_info_json(hosted: &HostedInstalledAppRecord) -> Value {
+    let bridge_str = hosted.bridge_injection.as_str();
+    let cover_url = hosted
+        .manifest
+        .hosted_web
+        .as_ref()
+        .and_then(|hw| hw.icon_url.clone());
+    let allowed = if hosted.allowed_nav_origins.is_empty() {
+        vec![hosted.canonical_origin.clone()]
+    } else {
+        hosted.allowed_nav_origins.clone()
+    };
+    json!({
+        "app_id": hosted.app_id,
+        "slug": hosted.slug,
+        "name": hosted.name,
+        "version": hosted.version,
+        "distribution_kind": "hostedUrl",
+        "launch_url": hosted.launch_url,
+        "base_origin": hosted.canonical_origin,
+        "canonical_origin": hosted.canonical_origin,
+        "allowed_nav_origins": allowed,
+        "bridge_mode": bridge_str,
+        "bridge_injection": bridge_str,
+        "attribution_text": hosted.attribution_text,
+        "has_ui": true,
+        "has_web_ui": true,
+        "has_ui_schema": false,
+        "l1_schema": Value::Null,
+        "interactive": Value::Null,
+        "asset_kind": "web_game",
+        "render_engine": "dom",
+        "tour_supported": false,
+        "auto_play_tour": false,
+        "controls_hint": Value::Null,
+        "has_audio": false,
+        "cover_url": cover_url,
+        "source_protected": false,
+        "granted_capabilities": [],
+        "companion_bot_username": Value::Null,
+        "compat_short_name": Value::Null,
+        "webmcp_bridge_js": if hosted.bridge_injection == HostedWebBridgeMode::None { "" } else { FABUSHI_WEBMCP_BRIDGE_JS },
+        "offline_mode": false,
+    })
+}
+
 fn build_plugin_launch_info(
     host: &AndroidHost,
     app_id: &str,
     interaction_str: Option<&str>,
     autoplay_tour_opt: Option<bool>,
+    muted: bool,
+    dpr: SceneDprMode,
 ) -> HostResult {
     let trimmed = app_id.trim();
     if trimmed == FLAGSHIP_APP_ID && host.plugin_installer.get_installed(FLAGSHIP_APP_ID).is_none() {
         let _ = ensure_flagship_installed(host, true);
     }
 
-    let rec = host
-        .plugin_installer
-        .get_installed(trimmed)
-        .ok_or_else(|| HostError::new("not_found", format!("Plugin `{trimmed}` is not installed"), false, Some(404)))?;
+    let Some(rec) = host.plugin_installer.get_installed(trimmed) else {
+        if let Some(hosted) = host.hosted_installer.get_installed(trimmed) {
+            if hosted.status == InstalledAppStatus::Disabled {
+                return Err(HostError::new(
+                    "plugin_disabled",
+                    format!("Hosted Web App `{trimmed}` is disabled"),
+                    false,
+                    None,
+                ));
+            }
+            if hosted.status == InstalledAppStatus::Quarantined {
+                return Err(HostError::new(
+                    "app_quarantined",
+                    format!("Hosted Web App `{trimmed}` is quarantined"),
+                    false,
+                    None,
+                ));
+            }
+            return Ok(hosted_launch_info_json(&hosted));
+        }
+        return Err(HostError::new(
+            "not_found",
+            format!("Plugin `{trimmed}` is not installed"),
+            false,
+            Some(404),
+        ));
+    };
 
     if rec.status == InstalledAppStatus::Disabled {
         return Err(HostError::new(
@@ -413,28 +623,32 @@ fn build_plugin_launch_info(
         .check_launch_entitlement(&rec.manifest, None, None, Some(&device_id), now_secs)
         .map_err(|e| HostError::new("entitlement_required", e.to_string(), false, Some(402)))?;
 
-    let interaction = match interaction_str.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("browse") => SceneInteractionMode::Browse,
-        Some("explore") => SceneInteractionMode::Explore,
-        _ => {
-            let has_auto_tour = rec
-                .manifest
-                .interactive
-                .as_ref()
-                .and_then(|i| i.tour.as_ref())
-                .is_some_and(|t| t.supported && t.auto_play_on_feed);
-            if has_auto_tour {
-                SceneInteractionMode::Browse
-            } else {
-                SceneInteractionMode::Explore
-            }
-        }
+    let interactive = rec.manifest.interactive.as_ref();
+    let tour = interactive.and_then(|i| i.tour.as_ref());
+    let tour_supported = tour.is_some_and(|t| t.supported);
+    let default_auto_tour = tour.is_some_and(|t| t.supported && t.auto_play_on_feed);
+    let default_mode = if default_auto_tour {
+        SceneInteractionMode::Browse
+    } else {
+        SceneInteractionMode::Explore
     };
-    let autoplay_tour = autoplay_tour_opt.unwrap_or(interaction == SceneInteractionMode::Browse);
+    let interaction = parse_interaction_mode(interaction_str, default_mode);
+    let autoplay_tour = autoplay_tour_opt.unwrap_or(
+        default_auto_tour && interaction == SceneInteractionMode::Browse,
+    );
 
     let server = ensure_scene_server(host)?;
     let launch_url = if rec.manifest.entry.web_index.is_some() {
-        Some(server.fapp_entry_url(&rec.app_id, interaction, autoplay_tour))
+        Some(server.fapp_entry_url_with_options(
+            &rec.app_id,
+            SceneRuntimeUrlOptions {
+                mode: interaction,
+                autoplay_tour,
+                muted,
+                preload: false,
+                dpr,
+            },
+        ))
     } else {
         rec.manifest.entry.fallback_web_url.clone()
     };
@@ -446,18 +660,45 @@ fn build_plugin_launch_info(
             .and_then(|asset| serde_json::from_slice::<Value>(&asset.bytes).ok())
     });
 
+    let server_base = host.state.lock().server_url.trim_end_matches('/').to_string();
+    let cover_url = interactive
+        .and_then(|i| i.cover_asset.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| server.fapp_cover_url(&rec.app_id))
+        .or_else(|| {
+            (!server_base.is_empty())
+                .then(|| format!("{server_base}/api/v1/fabushi/apps/packages/{}/cover", rec.app_id))
+        });
+    let source_protected = rec.manifest.source_policy.as_ref().is_some_and(|p| {
+        p.visibility != fabushi_harness::apps::AppSourceVisibility::Open
+    });
+
     Ok(json!({
         "app_id": rec.app_id,
         "slug": rec.slug,
         "name": rec.name,
         "version": rec.version,
+        "distribution_kind": "fappBundle",
         "launch_url": launch_url,
         "base_origin": server.base_origin(),
+        "canonical_origin": server.base_origin(),
+        "allowed_nav_origins": [],
+        "bridge_mode": "fabushi_host_v1",
+        "bridge_injection": "fabushi_host_v1",
+        "attribution_text": interactive.and_then(|i| i.source_attribution.clone()),
+        "has_ui": rec.manifest.has_ui(),
         "has_web_ui": rec.manifest.entry.web_index.is_some(),
         "has_ui_schema": l1_schema.is_some(),
         "l1_schema": l1_schema,
         "interactive": rec.manifest.interactive,
-        "tour_supported": rec.manifest.interactive.as_ref().and_then(|i| i.tour.as_ref()).is_some_and(|t| t.supported),
+        "asset_kind": interactive.map(|i| i.asset_kind.as_str()).unwrap_or("ui_plugin"),
+        "render_engine": interactive.map(|i| i.render_engine.as_str()).unwrap_or("dom"),
+        "tour_supported": tour_supported,
+        "auto_play_tour": autoplay_tour,
+        "controls_hint": interactive.and_then(|i| i.controls_hint.clone()),
+        "has_audio": interactive.is_some_and(|i| i.has_audio),
+        "cover_url": cover_url,
+        "source_protected": source_protected,
         "granted_capabilities": rec.granted_capabilities,
         "companion_bot_username": rec.manifest.compat.as_ref().and_then(|c| c.bot_username.clone()),
         "compat_short_name": rec.manifest.compat.as_ref().and_then(|c| c.short_name.clone()),
@@ -541,6 +782,7 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
                 .map(|h| h.app_id)
                 .collect();
 
+            let server_base = client.http_client.base_url.trim_end_matches('/').to_string();
             let items: Vec<Value> = resp
                 .items
                 .into_iter()
@@ -557,12 +799,25 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
                     let installed_ver = installed_map.get(&item.id).cloned();
                     let is_installed = installed_ver.is_some() || hosted_ids.contains(&item.id);
                     let swipe_eligible = item.is_swipe_feed_eligible();
+                    let cover_url = if item.distribution_kind == AppDistributionKind::HostedUrl {
+                        item.hosted_web.as_ref().and_then(|h| h.icon_url.clone())
+                    } else if !server_base.is_empty() {
+                        Some(format!(
+                            "{server_base}/api/v1/fabushi/apps/packages/{}/cover",
+                            item.id
+                        ))
+                    } else {
+                        None
+                    };
                     let mut val = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("app_id".to_string(), json!(item.id));
                         obj.insert("is_installed".to_string(), json!(is_installed));
                         obj.insert("installed_version".to_string(), json!(installed_ver));
                         obj.insert("swipe_feed_eligible".to_string(), json!(swipe_eligible));
+                        if let Some(cu) = cover_url {
+                            obj.insert("cover_url".to_string(), json!(cu));
+                        }
                     }
                     val
                 })
@@ -697,13 +952,40 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
                 .ok_or_else(|| HostError::invalid_params("plugins.setEnabled requires 'app_id'"))?;
             let enabled = opt_bool(params, &["enabled"])
                 .ok_or_else(|| HostError::invalid_params("plugins.setEnabled requires 'enabled'"))?;
-            let rec = if enabled {
-                host.plugin_installer.reenable_app(app_id)
-            } else {
-                host.plugin_installer.disable_app(app_id)
+            if host.plugin_installer.get_installed(app_id).is_some() {
+                let rec = if enabled {
+                    host.plugin_installer.reenable_app(app_id)
+                } else {
+                    host.plugin_installer.disable_app(app_id)
+                }
+                .map_err(map_installer_error)?;
+                return Ok(json!({ "plugin": installed_record_projection(&rec) }));
             }
-            .map_err(map_installer_error)?;
-            Ok(json!({ "plugin": installed_record_projection(&rec) }))
+            if host.hosted_installer.get_installed(app_id).is_some() {
+                let rec = host
+                    .hosted_installer
+                    .set_enabled(app_id, enabled)
+                    .map_err(|e| HostError::new("hosted_install_error", e.to_string(), false, None))?;
+                let hosted_val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+                return Ok(json!({
+                    "plugin": {
+                        "app_id": rec.app_id,
+                        "slug": rec.slug,
+                        "name": rec.name,
+                        "version": rec.version,
+                        "distribution_kind": "hostedUrl",
+                        "status": format!("{:?}", rec.status).to_ascii_lowercase(),
+                        "enabled": rec.status == InstalledAppStatus::Active,
+                    },
+                    "hosted_app": hosted_val,
+                }));
+            }
+            Err(HostError::new(
+                "not_found",
+                format!("Plugin not found: {app_id}"),
+                false,
+                Some(404),
+            ))
         }
 
         "rollback" => {
@@ -742,9 +1024,14 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
         "launchInfo" => {
             let app_id = opt_str(params, &["app_id", "appId"])
                 .ok_or_else(|| HostError::invalid_params("plugins.launchInfo requires 'app_id'"))?;
-            let interaction = opt_str(params, &["interaction"]);
-            let autoplay_tour = opt_bool(params, &["autoplay_tour", "autoplayTour"]);
-            build_plugin_launch_info(host, app_id, interaction, autoplay_tour)
+            let interaction = opt_str(
+                params,
+                &["interaction", "interaction_mode", "interactive_mode", "mode"],
+            );
+            let autoplay_tour = opt_bool(params, &["autoplay_tour", "autoplayTour", "auto_tour"]);
+            let muted = opt_bool(params, &["muted"]).unwrap_or(false);
+            let dpr = parse_dpr_mode(opt_str(params, &["dpr", "perf_tier", "perfTier"]));
+            build_plugin_launch_info(host, app_id, interaction, autoplay_tour, muted, dpr)
         }
 
         "dispatchHostRpc" => {
@@ -761,7 +1048,23 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
             let req = parse_host_bridge_request(app_id, req_val)
                 .map_err(|e| HostError::invalid_params(format!("Invalid fabushi.host.v1 RPC: {e}")))?;
             let resp = host.runtime.block_on(host.plugin_bridge.dispatch(&req));
+            drain_and_publish_shell_actions(&host.plugin_bridge, &host.events, app_id);
             serde_json::to_value(resp).map_err(|e| HostError::internal(e.to_string()))
+        }
+
+        "approveOnceRpc" => {
+            let app_id = opt_str(params, &["app_id", "appId"])
+                .ok_or_else(|| HostError::invalid_params("plugins.approveOnceRpc requires 'app_id'"))?;
+            let method = opt_str(params, &["method"])
+                .ok_or_else(|| HostError::invalid_params("plugins.approveOnceRpc requires 'method'"))?;
+            let rpc_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+            let digest = host
+                .plugin_bridge
+                .approve_once_rpc(app_id, method, &rpc_params);
+            Ok(json!({
+                "approved": true,
+                "digest": digest,
+            }))
         }
 
         "invokeWasmTool" => {
@@ -868,8 +1171,22 @@ pub fn handle_plugins_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Host
             let token = host.require_token()?;
             let shortcut_id = opt_str(params, &["shortcut_id", "shortcutId", "id"])
                 .ok_or_else(|| HostError::invalid_params("plugins.shortcutUpsert requires 'shortcut_id'"))?;
-            let req: UpsertPersonalWebShortcutRequest = serde_json::from_value(params.clone())
-                .map_err(|e| HostError::invalid_params(format!("Invalid shortcut params: {e}")))?;
+            let title = opt_str(params, &["title", "name"])
+                .ok_or_else(|| HostError::invalid_params("plugins.shortcutUpsert requires 'title' or 'name'"))?
+                .to_string();
+            let url = opt_str(params, &["url"])
+                .ok_or_else(|| HostError::invalid_params("plugins.shortcutUpsert requires 'url'"))?
+                .to_string();
+            let req = UpsertPersonalWebShortcutRequest {
+                shortcut_id: Some(shortcut_id.to_string()),
+                title,
+                url,
+                icon_url: opt_str(params, &["icon_url", "iconUrl"]).map(str::to_string),
+                icon_emoji: opt_str(params, &["icon_emoji", "iconEmoji"]).map(str::to_string),
+                category: opt_str(params, &["category"]).map(str::to_string),
+                description: opt_str(params, &["description"]).map(str::to_string),
+                pinned: opt_bool(params, &["pinned"]),
+            };
             let res = host
                 .runtime
                 .block_on(client.http_client.upsert_personal_web_shortcut(&token, shortcut_id, &req))
@@ -1011,7 +1328,7 @@ pub fn handle_miniapps_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
                     (!bot_username.is_empty()).then_some(bot_username.as_str()),
                     Some(short_name.as_str()),
                 ) {
-                    let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false))?;
+                    let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false), false, SceneDprMode::Auto)?;
                     return Ok(build_offline_resp(&rec, info, Some("prefer_offline")));
                 }
             }
@@ -1070,7 +1387,7 @@ pub fn handle_miniapps_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
                                 Some(&bot_username),
                                 Some(&short_name),
                             ) {
-                                let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false))?;
+                                let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false), false, SceneDprMode::Auto)?;
                                 return Ok(build_offline_resp(&rec, info, Some(&err.to_string())));
                             }
                             return Err(HostError::from_http(err));
@@ -1086,7 +1403,7 @@ pub fn handle_miniapps_rpc(host: &AndroidHost, sub: &str, params: &Value) -> Hos
                     (!bot_username.is_empty()).then_some(bot_username.as_str()),
                     Some(short_name.as_str()),
                 ) {
-                    let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false))?;
+                    let info = build_plugin_launch_info(host, &rec.app_id, Some("explore"), Some(false), false, SceneDprMode::Auto)?;
                     return Ok(build_offline_resp(&rec, info, Some("offline_local_bundle")));
                 }
             }
@@ -1247,22 +1564,334 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
                 video_url: opt_str(params, &["video_url", "videoUrl"]).map(str::to_string),
                 cover_image_url: opt_str(params, &["cover_image_url", "coverImageUrl"]).map(str::to_string),
             });
-            let interaction = match opt_str(params, &["interaction"]).unwrap_or("browse") {
-                "explore" => SceneInteractionMode::Explore,
-                _ => SceneInteractionMode::Browse,
-            };
-            let url = server.scene_url(&slug, false, true, interaction);
+            let interaction = parse_interaction_mode(
+                opt_str(params, &["interaction", "interaction_mode", "interactive_mode", "mode"]),
+                SceneInteractionMode::Browse,
+            );
+            let autoplay_tour = opt_bool(params, &["autoplay_tour", "autoplayTour", "auto_tour"])
+                .unwrap_or(interaction == SceneInteractionMode::Browse);
+            let muted = opt_bool(params, &["muted"]).unwrap_or(false);
+            let dpr = parse_dpr_mode(opt_str(params, &["dpr", "perf_tier", "perfTier"]));
+            let url = server.scene_url_with_options(
+                &slug,
+                false,
+                SceneRuntimeUrlOptions {
+                    mode: interaction,
+                    autoplay_tour,
+                    muted,
+                    preload: false,
+                    dpr,
+                },
+            );
             Ok(json!({
                 "scene_id": scene_id,
                 "slug": slug,
                 "scene_url": url,
+                "launch_url": url,
                 "base_origin": server.base_origin(),
+            }))
+        }
+
+        "prepareSwipeItem" => {
+            let app_id = opt_str(params, &["app_id", "appId"])
+                .ok_or_else(|| HostError::invalid_params("scenes.prepareSwipeItem requires 'app_id'"))?
+                .trim();
+            if app_id.is_empty() {
+                return Err(HostError::invalid_params("scenes.prepareSwipeItem requires non-empty 'app_id'"));
+            }
+            let req_version = opt_str(params, &["version"]).map(str::trim).filter(|s| !s.is_empty());
+            let req_sha256 = opt_str(params, &["sha256", "package_sha256", "packageSha256"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let req_interaction = opt_str(
+                params,
+                &["interaction", "interaction_mode", "interactive_mode", "mode"],
+            );
+            let req_autoplay = opt_bool(params, &["autoplay_tour", "autoplayTour", "auto_tour"]);
+            let muted = opt_bool(params, &["muted"]).unwrap_or(false);
+            let dpr = parse_dpr_mode(opt_str(params, &["dpr", "perf_tier", "perfTier"]));
+
+            let server = ensure_scene_server(host)?;
+            let server_base = host.state.lock().server_url.trim_end_matches('/').to_string();
+            let default_cover_url = (!server_base.is_empty())
+                .then(|| format!("{server_base}/api/v1/fabushi/apps/packages/{app_id}/cover"));
+
+            // 1. Installed `.fapp` bundle in plugin_installer (active)
+            if app_id == FLAGSHIP_APP_ID && host.plugin_installer.get_installed(FLAGSHIP_APP_ID).is_none() {
+                let _ = ensure_flagship_installed(host, true);
+            }
+            if let Some(rec) = host.plugin_installer.get_installed(app_id) {
+                if rec.status == InstalledAppStatus::Active {
+                    let interactive = rec.manifest.interactive.as_ref();
+                    let tour = interactive.and_then(|i| i.tour.as_ref());
+                    let tour_supported = tour.is_some_and(|t| t.supported);
+                    let default_auto_tour = tour.is_some_and(|t| t.supported && t.auto_play_on_feed);
+                    let default_mode = if default_auto_tour {
+                        SceneInteractionMode::Browse
+                    } else {
+                        SceneInteractionMode::Explore
+                    };
+                    let mode = parse_interaction_mode(req_interaction, default_mode);
+                    let autoplay_tour = req_autoplay.unwrap_or(
+                        default_auto_tour && mode == SceneInteractionMode::Browse,
+                    );
+                    let url = if rec.manifest.entry.web_index.is_some() {
+                        server.fapp_entry_url_with_options(
+                            &rec.app_id,
+                            SceneRuntimeUrlOptions {
+                                mode,
+                                autoplay_tour,
+                                muted,
+                                preload: false,
+                                dpr,
+                            },
+                        )
+                    } else {
+                        rec.manifest
+                            .entry
+                            .fallback_web_url
+                            .clone()
+                            .unwrap_or_default()
+                    };
+                    let cover_url = interactive
+                        .and_then(|i| i.cover_asset.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|_| server.fapp_cover_url(&rec.app_id))
+                        .or(default_cover_url);
+                    return Ok(json!({
+                        "app_id": rec.app_id,
+                        "version": rec.version,
+                        "distribution_kind": "fappBundle",
+                        "launch_url": url,
+                        "scene_url": url,
+                        "base_origin": server.base_origin(),
+                        "bridge_mode": "fabushi_host_v1",
+                        "allowed_nav_origins": [],
+                        "hydrated_ephemeral": false,
+                        "tour_supported": tour_supported,
+                        "auto_play_tour": autoplay_tour,
+                        "controls_hint": interactive.and_then(|i| i.controls_hint.clone()),
+                        "asset_kind": interactive.map(|i| i.asset_kind.as_str()).unwrap_or("ui_plugin"),
+                        "render_engine": interactive.map(|i| i.render_engine.as_str()).unwrap_or("dom"),
+                        "has_audio": interactive.is_some_and(|i| i.has_audio),
+                        "cover_url": cover_url,
+                    }));
+                }
+            }
+
+            // 2. Locally installed HostedUrl Web App
+            if let Some(hosted) = host.hosted_installer.get_installed(app_id) {
+                let bridge_str = hosted.bridge_injection.as_str();
+                let allowed = if hosted.allowed_nav_origins.is_empty() {
+                    vec![hosted.canonical_origin.clone()]
+                } else {
+                    hosted.allowed_nav_origins.clone()
+                };
+                let cover_url = hosted
+                    .manifest
+                    .hosted_web
+                    .as_ref()
+                    .and_then(|hw| hw.icon_url.clone());
+                return Ok(json!({
+                    "app_id": hosted.app_id,
+                    "version": hosted.version,
+                    "distribution_kind": "hostedUrl",
+                    "launch_url": hosted.launch_url,
+                    "scene_url": hosted.launch_url,
+                    "base_origin": hosted.canonical_origin,
+                    "canonical_origin": hosted.canonical_origin,
+                    "attribution_text": hosted.attribution_text,
+                    "bridge_mode": bridge_str,
+                    "allowed_nav_origins": allowed,
+                    "hydrated_ephemeral": false,
+                    "tour_supported": false,
+                    "auto_play_tour": false,
+                    "controls_hint": Value::Null,
+                    "asset_kind": "web_game",
+                    "render_engine": "dom",
+                    "has_audio": false,
+                    "cover_url": cover_url,
+                }));
+            }
+
+            // 3. Remote catalog item: fetch metadata if needed, then hydrate ephemerally in RAM + SceneDiskCache
+            let token = host.optional_token();
+            let catalog_item = host
+                .runtime
+                .block_on(client.http_client.get_fapp_catalog_item(token.as_deref(), app_id))
+                .ok();
+
+            if let Some(ref item) = catalog_item {
+                if item.distribution_kind == AppDistributionKind::HostedUrl {
+                    let hw = item.hosted_web.as_ref().ok_or_else(|| {
+                        HostError::new(
+                            "invalid_manifest",
+                            format!("HostedUrl catalog item `{app_id}` missing hostedWeb metadata"),
+                            false,
+                            None,
+                        )
+                    })?;
+                    let bridge_str = match hw.bridge_injection {
+                        gpui_telegram_proto::miniapp_package_contracts::HostedWebBridgeMode::None => "none",
+                        gpui_telegram_proto::miniapp_package_contracts::HostedWebBridgeMode::CompatReadOnly => "compatReadOnly",
+                    };
+                    let allowed = if hw.allowed_nav_origins.is_empty() {
+                        vec![hw.canonical_origin.clone()]
+                    } else {
+                        hw.allowed_nav_origins.clone()
+                    };
+                    return Ok(json!({
+                        "app_id": item.id,
+                        "version": item.version,
+                        "distribution_kind": "hostedUrl",
+                        "launch_url": hw.launch_url,
+                        "scene_url": hw.launch_url,
+                        "base_origin": hw.canonical_origin,
+                        "canonical_origin": hw.canonical_origin,
+                        "attribution_text": hw.attribution_text,
+                        "bridge_mode": bridge_str,
+                        "allowed_nav_origins": allowed,
+                        "hydrated_ephemeral": false,
+                        "tour_supported": false,
+                        "auto_play_tour": false,
+                        "controls_hint": Value::Null,
+                        "asset_kind": "web_game",
+                        "render_engine": "dom",
+                        "has_audio": false,
+                        "cover_url": hw.icon_url,
+                    }));
+                }
+            }
+
+            let target_version = req_version
+                .map(str::to_string)
+                .or_else(|| catalog_item.as_ref().map(|i| i.version.clone()))
+                .ok_or_else(|| {
+                    HostError::new(
+                        "not_found",
+                        format!("Unable to resolve version for swipe item `{app_id}`"),
+                        true,
+                        Some(404),
+                    )
+                })?;
+            let target_sha256 = req_sha256
+                .map(str::to_string)
+                .or_else(|| catalog_item.as_ref().map(|i| i.sha256.clone()))
+                .unwrap_or_default();
+            let slug = catalog_item
+                .as_ref()
+                .map(|i| i.slug.clone())
+                .unwrap_or_else(|| app_id.to_string());
+            let parsed_manifest: Option<fabushi_harness::apps::FabushiAppManifestV1> = catalog_item
+                .as_ref()
+                .and_then(|i| i.manifest.as_ref())
+                .and_then(|m| serde_json::to_value(m).ok())
+                .and_then(|v| serde_json::from_value(v).ok());
+            let parsed_interactive: Option<fabushi_harness::apps::interactive_spec::InteractivePluginSpec> =
+                catalog_item
+                    .as_ref()
+                    .and_then(|i| i.interactive.as_ref())
+                    .and_then(|spec| serde_json::to_value(spec).ok())
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .or_else(|| parsed_manifest.as_ref().and_then(|m| m.interactive.clone()));
+            let category = catalog_item
+                .as_ref()
+                .map(|i| i.category.clone())
+                .or_else(|| parsed_manifest.as_ref().map(|m| m.category.clone()));
+
+            let already_mounted = server.has_ram_mounted_app(app_id)
+                && server
+                    .ram_mounted_app_version(app_id)
+                    .as_deref()
+                    .is_some_and(|v| v == target_version);
+
+            if !already_mounted {
+                let policy = host.plugin_policy.read().clone();
+                let disk_cache = build_android_scene_disk_cache(host);
+                let archive_fetcher = build_remote_archive_fetcher(Arc::clone(&client), token.clone());
+                let stream_fetcher = build_remote_stream_fetcher(Arc::clone(&client), token);
+                let mount_req = RemoteFappMountRequest {
+                    app_id: app_id.to_string(),
+                    version: target_version.clone(),
+                    slug: slug.clone(),
+                    package_sha256: target_sha256,
+                    file_count: Some(2),
+                    archive_size_bytes: None,
+                    manifest: parsed_manifest.clone(),
+                    interactive: parsed_interactive.clone(),
+                    category: category.clone(),
+                    verification_policy: policy,
+                    archive_fetcher: Some(archive_fetcher),
+                    stream_fetcher: Some(stream_fetcher),
+                    disk_cache: Some(disk_cache),
+                };
+                host.runtime
+                    .block_on(server.hydrate_remote_fapp(mount_req))
+                    .map_err(|e| {
+                        HostError::new(
+                            "swipe_hydrate_failed",
+                            format!("Failed hydrating swipe item `{app_id}@{target_version}`: {e}"),
+                            true,
+                            None,
+                        )
+                    })?;
+            }
+
+            server.set_ram_pinned_apps(&[app_id]);
+
+            let tour = parsed_interactive.as_ref().and_then(|i| i.tour.as_ref());
+            let tour_supported = tour.is_some_and(|t| t.supported);
+            let default_auto_tour = tour.is_some_and(|t| t.supported && t.auto_play_on_feed);
+            let default_mode = if default_auto_tour {
+                SceneInteractionMode::Browse
+            } else {
+                SceneInteractionMode::Explore
+            };
+            let mode = parse_interaction_mode(req_interaction, default_mode);
+            let autoplay_tour = req_autoplay.unwrap_or(
+                default_auto_tour && mode == SceneInteractionMode::Browse,
+            );
+            let url = server.fapp_entry_url_with_options(
+                app_id,
+                SceneRuntimeUrlOptions {
+                    mode,
+                    autoplay_tour,
+                    muted,
+                    preload: false,
+                    dpr,
+                },
+            );
+            let cover_url = parsed_interactive
+                .as_ref()
+                .and_then(|i| i.cover_asset.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|_| server.fapp_cover_url(app_id))
+                .or(default_cover_url);
+
+            Ok(json!({
+                "app_id": app_id,
+                "version": target_version,
+                "distribution_kind": "fappBundle",
+                "launch_url": url,
+                "scene_url": url,
+                "base_origin": server.base_origin(),
+                "bridge_mode": "fabushi_host_v1",
+                "allowed_nav_origins": [],
+                "hydrated_ephemeral": true,
+                "tour_supported": tour_supported,
+                "auto_play_tour": autoplay_tour,
+                "controls_hint": parsed_interactive.as_ref().and_then(|i| i.controls_hint.clone()),
+                "asset_kind": parsed_interactive.as_ref().map(|i| i.asset_kind.as_str()).unwrap_or("scene3d"),
+                "render_engine": parsed_interactive.as_ref().map(|i| i.render_engine.as_str()).unwrap_or("three_js"),
+                "has_audio": parsed_interactive.as_ref().is_some_and(|i| i.has_audio),
+                "cover_url": cover_url,
             }))
         }
 
         "swipeFeed" => {
             let token = host.optional_token();
             let server = ensure_scene_server(host)?;
+            let server_base = client.http_client.base_url.trim_end_matches('/').to_string();
             let mut feed_items: Vec<Value> = Vec::new();
             let mut seen_app_ids: HashSet<String> = HashSet::new();
 
@@ -1293,6 +1922,15 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
                 } else {
                     rec.manifest.entry.fallback_web_url.clone()
                 };
+                let cover_url = interactive
+                    .and_then(|i| i.cover_asset.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| server.fapp_cover_url(&rec.app_id))
+                    .or_else(|| {
+                        (!server_base.is_empty()).then(|| {
+                            format!("{server_base}/api/v1/fabushi/apps/packages/{}/cover", rec.app_id)
+                        })
+                    });
                 feed_items.push(json!({
                     "id": format!("plugin:{}", rec.app_id),
                     "source_kind": "installed_plugin",
@@ -1301,19 +1939,69 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
                     "title": rec.name,
                     "description": rec.manifest.description,
                     "version": rec.version,
+                    "sha256": rec.package_sha256,
                     "category": rec.manifest.category,
-                    "distribution_kind": rec.manifest.distribution_kind,
+                    "distribution_kind": "fappBundle",
+                    "bridge_mode": "fabushi_host_v1",
+                    "allowed_nav_origins": [],
+                    "hosted_launch_url": Value::Null,
                     "installed": true,
                     "launch_url": launch_url,
                     "interactive": rec.manifest.interactive,
+                    "asset_kind": interactive.map(|i| i.asset_kind.as_str()).unwrap_or("ui_plugin"),
+                    "render_engine": interactive.map(|i| i.render_engine.as_str()).unwrap_or("dom"),
+                    "has_audio": interactive.is_some_and(|i| i.has_audio),
                     "tour_supported": tour.is_some_and(|t| t.supported),
                     "auto_play_tour": auto_tour,
                     "controls_hint": interactive.and_then(|i| i.controls_hint.clone()),
                     "companion_bot_username": rec.manifest.compat.as_ref().and_then(|c| c.bot_username.clone()),
+                    "cover_url": cover_url,
                 }));
             }
 
-            // 2. Public catalog interactive `.fapp` & `hostedUrl` items (graceful offline fallback)
+            // 1b. Locally installed HostedUrl Web Apps
+            for hosted in host.hosted_installer.list_installed() {
+                if hosted.status != InstalledAppStatus::Active || seen_app_ids.contains(&hosted.app_id) {
+                    continue;
+                }
+                seen_app_ids.insert(hosted.app_id.clone());
+                let allowed = if hosted.allowed_nav_origins.is_empty() {
+                    vec![hosted.canonical_origin.clone()]
+                } else {
+                    hosted.allowed_nav_origins.clone()
+                };
+                let cover_url = hosted
+                    .manifest
+                    .hosted_web
+                    .as_ref()
+                    .and_then(|hw| hw.icon_url.clone());
+                feed_items.push(json!({
+                    "id": format!("hosted:{}", hosted.app_id),
+                    "source_kind": "hosted_web_game",
+                    "app_id": hosted.app_id,
+                    "slug": hosted.slug,
+                    "title": hosted.name,
+                    "description": hosted.manifest.description,
+                    "version": hosted.version,
+                    "category": hosted.manifest.category,
+                    "distribution_kind": "hostedUrl",
+                    "bridge_mode": hosted.bridge_injection.as_str(),
+                    "allowed_nav_origins": allowed,
+                    "hosted_launch_url": hosted.launch_url,
+                    "installed": true,
+                    "launch_url": hosted.launch_url,
+                    "interactive": Value::Null,
+                    "asset_kind": "web_game",
+                    "render_engine": "dom",
+                    "has_audio": false,
+                    "tour_supported": false,
+                    "auto_play_tour": false,
+                    "controls_hint": Value::Null,
+                    "cover_url": cover_url,
+                }));
+            }
+
+            // 2. Public catalog interactive `.fapp` & `hostedUrl` items (NO platform=android filter!)
             let catalog_query = FappCatalogQuery::default();
             if let Ok(cat) = host.runtime.block_on(
                 client
@@ -1325,34 +2013,75 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
                         continue;
                     }
                     seen_app_ids.insert(item.id.clone());
-                    let tour = item.interactive.as_ref().and_then(|i| i.tour.as_ref());
+                    let interactive = item.interactive.as_ref();
+                    let tour = interactive.and_then(|i| i.tour.as_ref());
                     let auto_tour = tour.is_some_and(|t| t.supported && t.auto_play_on_feed);
-                    let launch_url = if item.distribution_kind == AppDistributionKind::HostedUrl {
-                        item.hosted_web.as_ref().map(|h| h.launch_url.clone())
+                    let is_hosted = item.distribution_kind == AppDistributionKind::HostedUrl;
+                    let hosted_launch_url = is_hosted
+                        .then(|| item.hosted_web.as_ref().map(|h| h.launch_url.clone()))
+                        .flatten();
+                    let allowed_nav_origins: Vec<String> = if is_hosted {
+                        item.hosted_web
+                            .as_ref()
+                            .map(|h| {
+                                if h.allowed_nav_origins.is_empty() {
+                                    vec![h.canonical_origin.clone()]
+                                } else {
+                                    h.allowed_nav_origins.clone()
+                                }
+                            })
+                            .unwrap_or_default()
                     } else {
-                        None
+                        Vec::new()
+                    };
+                    let bridge_mode = if is_hosted {
+                        match item.hosted_web.as_ref().map(|h| h.bridge_injection) {
+                            Some(gpui_telegram_proto::miniapp_package_contracts::HostedWebBridgeMode::CompatReadOnly) => "compatReadOnly",
+                            _ => "none",
+                        }
+                    } else {
+                        "fabushi_host_v1"
+                    };
+                    let cover_url = if is_hosted {
+                        item.hosted_web.as_ref().and_then(|h| h.icon_url.clone())
+                    } else {
+                        Some(format!(
+                            "{server_base}/api/v1/fabushi/apps/packages/{}/cover",
+                            item.id
+                        ))
                     };
                     feed_items.push(json!({
                         "id": format!("catalog:{}", item.id),
-                        "source_kind": if item.distribution_kind == AppDistributionKind::HostedUrl {
-                            "hosted_web_game"
-                        } else {
-                            "catalog_plugin"
-                        },
+                        "source_kind": if is_hosted { "hosted_web_game" } else { "catalog_plugin" },
                         "app_id": item.id,
                         "slug": item.slug,
                         "title": item.name,
                         "description": item.description,
                         "version": item.version,
+                        "sha256": item.sha256,
                         "category": item.category,
-                        "distribution_kind": item.distribution_kind,
+                        "distribution_kind": if is_hosted { "hostedUrl" } else { "fappBundle" },
+                        "bridge_mode": bridge_mode,
+                        "allowed_nav_origins": allowed_nav_origins,
+                        "hosted_launch_url": hosted_launch_url,
                         "installed": false,
-                        "launch_url": launch_url,
+                        "launch_url": hosted_launch_url,
                         "interactive": item.interactive,
+                        "asset_kind": if is_hosted {
+                            "web_game"
+                        } else {
+                            interactive.map(|i| i.asset_kind.as_str()).unwrap_or("scene3d")
+                        },
+                        "render_engine": if is_hosted {
+                            "dom"
+                        } else {
+                            interactive.map(|i| i.render_engine.as_str()).unwrap_or("three_js")
+                        },
+                        "has_audio": interactive.is_some_and(|i| i.has_audio),
                         "tour_supported": tour.is_some_and(|t| t.supported),
                         "auto_play_tour": auto_tour,
-                        "controls_hint": item.interactive.as_ref().and_then(|i| i.controls_hint.clone()),
-                        "cover_url": format!("{}/api/v1/fabushi/apps/packages/{}/cover", client.http_client.base_url.trim_end_matches('/'), item.id),
+                        "controls_hint": interactive.and_then(|i| i.controls_hint.clone()),
+                        "cover_url": cover_url,
                     }));
                 }
             }
@@ -1372,9 +2101,17 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
                         "title": sc.title,
                         "description": sc.description,
                         "category": "scene3d",
+                        "distribution_kind": "codeScene",
+                        "bridge_mode": "scene_host",
+                        "allowed_nav_origins": [],
+                        "hosted_launch_url": Value::Null,
                         "installed": false,
+                        "asset_kind": "scene3d",
+                        "render_engine": sc.runtime_kind,
+                        "has_audio": false,
                         "tour_supported": true,
                         "auto_play_tour": true,
+                        "controls_hint": sc.controls_hint,
                         "like_count": sc.likes_count,
                         "bookmark_count": sc.bookmarks_count,
                         "viewer_liked": sc.liked_by_me,
@@ -1461,14 +2198,94 @@ pub fn handle_scenes_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostR
     }
 }
 
+/// Parses `moderation.report` params accepting both canonical `ModerationContentDomain` /
+/// `ReportReasonCategory` wire values and legacy/shorthand aliases (`fapp_app`, `spam`, `nsfw`,
+/// `harassment`, `scam`, `copyright`, `malware`, `illegal`, `misinformation`, etc.).
+pub fn parse_moderation_report_request(
+    params: &Value,
+) -> Result<SubmitContentReportRequest, HostError> {
+    let raw_domain = opt_str(params, &["domain", "target_kind", "targetKind"])
+        .ok_or_else(|| HostError::invalid_params("moderation.report requires 'domain'"))?;
+    let domain = ModerationContentDomain::parse(raw_domain)
+        .or_else(|| {
+            match raw_domain
+                .trim()
+                .to_ascii_lowercase()
+                .replace('-', "_")
+                .as_str()
+            {
+                "fapp_app" | "plugin" | "hosted_app" | "hosted_web" | "hosted_web_game"
+                | "catalog_plugin" | "installed_plugin" => Some(ModerationContentDomain::MiniApp),
+                "bot" | "agent" | "skill" => Some(ModerationContentDomain::MarketplaceApp),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| {
+            HostError::invalid_params(format!("Unsupported moderation.report domain `{raw_domain}`"))
+        })?;
+
+    let target_id = opt_str(params, &["target_id", "targetId", "id"])
+        .ok_or_else(|| HostError::invalid_params("moderation.report requires 'target_id'"))?
+        .to_string();
+
+    let reason_category = match opt_str(params, &["reason_category", "reasonCategory", "reason"]) {
+        Some(raw) => ReportReasonCategory::parse(raw)
+            .or_else(|| {
+                match raw
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace('-', "_")
+                    .as_str()
+                {
+                    "misinformation" | "disinformation" => Some(ReportReasonCategory::ScamOrFraud),
+                    "spam" => Some(ReportReasonCategory::SpamOrLowQuality),
+                    "nsfw" | "violence" => Some(ReportReasonCategory::NsfwOrViolence),
+                    "harassment" | "hate" => Some(ReportReasonCategory::HarassmentOrHate),
+                    "scam" | "fraud" => Some(ReportReasonCategory::ScamOrFraud),
+                    "copyright" => Some(ReportReasonCategory::CopyrightOrImpersonation),
+                    "malware" | "privacy" => Some(ReportReasonCategory::MalwareOrPrivacy),
+                    "illegal" => Some(ReportReasonCategory::IllegalOrHarmful),
+                    _ => None,
+                }
+            })
+            .unwrap_or(ReportReasonCategory::Other),
+        None => ReportReasonCategory::Other,
+    };
+
+    let reason_detail = opt_str(params, &["reason_detail", "reasonDetail", "detail"])
+        .unwrap_or("")
+        .to_string();
+
+    let evidence_urls: Vec<String> = params
+        .get("evidence_urls")
+        .or_else(|| params.get("evidenceUrls"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(SubmitContentReportRequest {
+        domain,
+        target_id,
+        reason_category,
+        reason_detail,
+        evidence_urls,
+    })
+}
+
 pub fn handle_moderation_rpc(host: &AndroidHost, sub: &str, params: &Value) -> HostResult {
     let client = host.client();
 
     match sub {
         "report" => {
             let token = host.require_token()?;
-            let req: SubmitContentReportRequest = serde_json::from_value(params.clone())
-                .map_err(|e| HostError::invalid_params(format!("Invalid moderation.report params: {e}")))?;
+            let req = parse_moderation_report_request(params)?;
             let resp = host
                 .runtime
                 .block_on(client.http_client.submit_content_report(&token, &req))

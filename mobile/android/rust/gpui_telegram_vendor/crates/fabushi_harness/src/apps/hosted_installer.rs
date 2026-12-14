@@ -205,6 +205,30 @@ impl FabushiHostedAppInstaller {
         Ok(cloned)
     }
 
+    /// Enables or disables an installed `hostedUrl` MiniApp (`Active` vs `Disabled`).
+    pub fn set_enabled(
+        &self,
+        app_id: &str,
+        enabled: bool,
+    ) -> Result<HostedInstalledAppRecord, HostedInstallerError> {
+        let mut reg = self.registry.lock();
+        let rec = reg
+            .apps
+            .get_mut(app_id)
+            .ok_or_else(|| HostedInstallerError::AppNotFound {
+                app_id: app_id.to_string(),
+            })?;
+        rec.status = if enabled {
+            InstalledAppStatus::Active
+        } else {
+            InstalledAppStatus::Disabled
+        };
+        rec.updated_at_ms = Utc::now().timestamp_millis();
+        let cloned = rec.clone();
+        self.persist_locked(&reg)?;
+        Ok(cloned)
+    }
+
     fn persist_locked(&self, reg: &HostedRegistryFile) -> Result<(), HostedInstallerError> {
         let bytes = serde_json::to_vec_pretty(reg)?;
         write_file_atomic(&self.apps_root.join(HOSTED_REGISTRY_FILE_NAME), &bytes, true)?;

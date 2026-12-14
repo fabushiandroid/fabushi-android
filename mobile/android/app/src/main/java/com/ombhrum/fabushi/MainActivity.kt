@@ -22,7 +22,7 @@ import com.ombhrum.fabushi.viewmodel.SwipeViewModel
 import com.ombhrum.fabushi.viewmodel.TasksViewModel
 
 /**
- * Single root Activity for Fabushi Android v3.1.0 (Desktop v2.60.2 parity).
+ * Single root Activity for Fabushi Android v3.2.0 (Desktop v2.64.0 parity).
  * Wires the unified Rust [MahayanaHost] + [KernelClient], headless [AndroidPhoneControlDriver]
  * + [PhoneControlBridge], deep-link routing (`fabushi://`, `fabushi-app://`), modular ViewModels,
  * and the guest-first 4-tab [FabushiAppShell].

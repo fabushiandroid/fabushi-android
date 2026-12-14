@@ -34,6 +34,10 @@ data class ChatsUiState(
     val members: List<ChatMember> = emptyList(),
     val typingUsers: Map<Long, Set<Long>> = emptyMap(),
     val botActivityStatus: Map<Long, String> = emptyMap(),
+    val agentFloorStatus: Map<Long, String> = emptyMap(),
+    val pendingCallbackAlert: String? = null,
+    val pendingCallbackUrl: String? = null,
+    val downloadedMediaPaths: Map<String, String> = emptyMap(),
     val replyToMessage: MessageRecord? = null,
     val editingMessage: MessageRecord? = null,
     val composerText: String = "",
@@ -61,6 +65,22 @@ data class ChatsUiState(
     val activeChat: ChatSummary?
         get() = activeChatId?.let { id -> chats.firstOrNull { it.chatId == id } }
 
+    /**
+     * Authoritative Bot user ID for Hermes/Bot RPCs.
+     * Never falls back to `chat.chatId` (which is a chat ID, not a bot user ID).
+     */
+    val resolvedBotId: Long?
+        get() {
+            val chat = activeChat ?: return null
+            activeBotProfile?.botId?.takeIf { it > 0L }?.let { return it }
+            bots.firstOrNull {
+                (chat.peerUserId != null && it.botId == chat.peerUserId) ||
+                    (it.companionChatId == chat.chatId) ||
+                    (!chat.username.isNullOrBlank() && it.username.equals(chat.username, ignoreCase = true))
+            }?.botId?.takeIf { it > 0L }?.let { return it }
+            return chat.peerUserId?.takeIf { it > 0L }
+        }
+
     val activeBot: BotSummary?
         get() {
             val chat = activeChat ?: return null
@@ -70,10 +90,10 @@ data class ChatsUiState(
                     (it.companionChatId == chat.chatId) ||
                     (!chat.username.isNullOrBlank() && it.username.equals(chat.username, ignoreCase = true))
             }
-            val prof = activeBotProfile?.takeIf { it.botId != 0L || it.username.isNotBlank() }
+            val prof = activeBotProfile?.takeIf { it.botId > 0L || it.username.isNotBlank() }
             val base = when {
                 prof != null && listed != null -> listed.copy(
-                    botId = if (prof.botId != 0L) prof.botId else listed.botId,
+                    botId = if (prof.botId > 0L) prof.botId else listed.botId,
                     username = prof.username.ifBlank { listed.username },
                     displayName = prof.displayName.ifBlank { listed.displayName },
                     description = prof.description.ifBlank { listed.description },
@@ -103,7 +123,7 @@ data class ChatsUiState(
                 )
             }
             return BotSummary(
-                botId = chat.peerUserId ?: chat.chatId,
+                botId = chat.peerUserId?.takeIf { it > 0L } ?: 0L,
                 username = chat.username.orEmpty(),
                 displayName = chat.title,
                 preferredModel = chat.preferredModel,
@@ -159,6 +179,7 @@ class ChatsViewModel(
 
     private var eventsJob: Job? = null
     private var draftSaveJob: Job? = null
+    private val inflightMediaDownloads = mutableSetOf<String>()
 
     init {
         eventsJob = scope.launch {
@@ -169,6 +190,7 @@ class ChatsViewModel(
     /** Clears conversation state on account switch / logout so stale account data never leaks. */
     fun resetForAccountSwitch() {
         draftSaveJob?.cancel()
+        inflightMediaDownloads.clear()
         _uiState.value = ChatsUiState()
     }
 
@@ -296,12 +318,19 @@ class ChatsViewModel(
             }
 
             if (_uiState.value.activeChatId == chatId) {
+                val livePage = liveRes.getOrNull()
                 _uiState.update { st ->
+                    val nextMessages = livePage?.messages ?: st.messages
+                    val nextHasMore = if (livePage != null) {
+                        livePage.hasMore && livePage.messages.isNotEmpty()
+                    } else {
+                        st.hasMoreMessages && nextMessages.isNotEmpty()
+                    }
                     st.copy(
                         loadingMessages = false,
                         activeBotProfile = resolvedProfile ?: st.activeBotProfile,
-                        messages = liveRes.getOrNull()?.messages ?: st.messages,
-                        hasMoreMessages = liveRes.getOrNull()?.hasMore ?: st.hasMoreMessages,
+                        messages = nextMessages,
+                        hasMoreMessages = nextHasMore,
                         pinnedMessages = pinned,
                         sideChats = sideChats,
                         pendingApprovals = approvals,
@@ -319,6 +348,7 @@ class ChatsViewModel(
             it.copy(
                 activeChatId = null,
                 messages = emptyList(),
+                hasMoreMessages = false,
                 replyToMessage = null,
                 editingMessage = null,
                 composerText = "",
@@ -342,7 +372,14 @@ class ChatsViewModel(
                     _uiState.update { cur ->
                         val merged = (page.messages + cur.messages).distinctBy { it.messageId }
                             .sortedBy { it.messageId }
-                        cur.copy(loadingMessages = false, messages = merged, hasMoreMessages = page.hasMore)
+                        val newOldestId = merged.minOfOrNull { it.messageId }
+                        val madeProgress = page.messages.isNotEmpty() &&
+                            (merged.size > cur.messages.size || (newOldestId != null && newOldestId < oldestId))
+                        cur.copy(
+                            loadingMessages = false,
+                            messages = merged,
+                            hasMoreMessages = page.hasMore && madeProgress,
+                        )
                     }
                 }
             }.onFailure { err ->
@@ -465,7 +502,16 @@ class ChatsViewModel(
                             fileName = fileName,
                         ),
                     )
-                    _uiState.update { it.copy(sending = false) }
+                    _uiState.update { st ->
+                        st.copy(
+                            sending = false,
+                            downloadedMediaPaths = if (mediaKind == "image" && media.fileId.isNotBlank()) {
+                                st.downloadedMediaPaths + (media.fileId to filePath)
+                            } else {
+                                st.downloadedMediaPaths
+                            },
+                        )
+                    }
                 }.onFailure { err ->
                     _uiState.update { it.copy(sending = false, errorMessage = err.message) }
                 }
@@ -565,7 +611,12 @@ class ChatsViewModel(
         val chatId = _uiState.value.activeChatId ?: return
         scope.launch {
             client.sendCallback(chatId, messageId, callbackData).onSuccess { ans ->
-                ans.alertText?.let { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                _uiState.update { st ->
+                    st.copy(
+                        statusMessage = ans.alertText?.takeIf { it.isNotBlank() } ?: st.statusMessage,
+                        pendingCallbackUrl = ans.url?.takeIf { it.isNotBlank() } ?: st.pendingCallbackUrl,
+                    )
+                }
             }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
         }
     }
@@ -810,10 +861,40 @@ class ChatsViewModel(
     // ========================================================================
 
     fun loadBotInspector() {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
-        val filter = _uiState.value.activityFilter
+        val snapshot = _uiState.value
+        val chat = snapshot.activeChat
+        val filter = snapshot.activityFilter
         scope.launch {
             _uiState.update { it.copy(inspectorLoading = true) }
+            var botId = _uiState.value.resolvedBotId
+            if (botId == null && chat != null && !chat.username.isNullOrBlank()) {
+                val prof = client.botProfile(username = chat.username).getOrNull()
+                if (prof != null && prof.botId > 0L) {
+                    _uiState.update { it.copy(activeBotProfile = prof) }
+                    botId = prof.botId
+                } else {
+                    val peer = client.resolvePeer(chat.username).getOrNull()
+                    val peerBotId = peer?.userId?.takeIf { it > 0L }
+                    if (peerBotId != null) {
+                        val fallbackProf = client.botProfile(botId = peerBotId).getOrNull()
+                        _uiState.update {
+                            it.copy(
+                                activeBotProfile = fallbackProf ?: BotSummary(
+                                    botId = peerBotId,
+                                    username = chat.username,
+                                    displayName = chat.title,
+                                    companionChatId = chat.chatId,
+                                ),
+                            )
+                        }
+                        botId = peerBotId
+                    }
+                }
+            }
+            if (botId == null || botId <= 0L) {
+                _uiState.update { it.copy(inspectorLoading = false) }
+                return@launch
+            }
             val soul = client.hermesGetSoul(botId).getOrNull()
             val memory = client.hermesGetMemory(botId).getOrNull()
             val skills = client.hermesListSkills(botId).getOrDefault(emptyList())
@@ -836,7 +917,11 @@ class ChatsViewModel(
     }
 
     fun saveBotSoul(personaName: String, content: String) {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
         scope.launch {
             client.hermesSaveSoul(
                 botId = botId,
@@ -850,7 +935,11 @@ class ChatsViewModel(
     }
 
     fun saveBotMemory(memoryMarkdown: String, userMarkdown: String? = null) {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
         scope.launch {
             client.hermesSaveMemory(botId, memoryMarkdown, userMarkdown).onSuccess { saved ->
                 _uiState.update { it.copy(botMemory = saved, statusMessage = "MEMORY.md 已保存") }
@@ -858,8 +947,97 @@ class ChatsViewModel(
         }
     }
 
+    fun saveBotSkill(
+        name: String,
+        content: String,
+        description: String? = null,
+        category: String? = null,
+        enabled: Boolean = true,
+        onSaved: () -> Unit = {},
+    ) {
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
+        val cleanName = name.trim()
+        if (cleanName.isBlank() || content.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "技能名称与内容不能为空") }
+            return
+        }
+        scope.launch {
+            client.hermesSaveSkill(
+                botId = botId,
+                name = cleanName,
+                content = content,
+                description = description?.trim()?.takeIf { it.isNotBlank() },
+                category = category?.trim()?.takeIf { it.isNotBlank() },
+                enabled = enabled,
+            ).onSuccess { saved ->
+                _uiState.update { st ->
+                    val replaced = st.botSkills.any { it.name.equals(saved.name, ignoreCase = true) }
+                    val next = if (replaced) {
+                        st.botSkills.map { if (it.name.equals(saved.name, ignoreCase = true)) saved else it }
+                    } else {
+                        listOf(saved) + st.botSkills
+                    }
+                    st.copy(botSkills = next, statusMessage = "技能「${saved.name}」已保存")
+                }
+                onSaved()
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "保存技能失败") }
+            }
+        }
+    }
+
+    fun approveBotSkill(name: String) {
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
+        scope.launch {
+            client.hermesApproveSkill(botId, name).onSuccess { updated ->
+                _uiState.update { st ->
+                    st.copy(
+                        botSkills = st.botSkills.map {
+                            if (it.name == name) updated.copy(approved = true) else it
+                        },
+                        statusMessage = "已批准技能「$name」",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "批准技能失败") }
+            }
+        }
+    }
+
+    fun deleteBotSkill(name: String) {
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
+        scope.launch {
+            client.hermesDeleteSkill(botId, name).onSuccess {
+                _uiState.update { st ->
+                    st.copy(
+                        botSkills = st.botSkills.filterNot { it.name == name },
+                        statusMessage = "已删除技能「$name」",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "删除技能失败") }
+            }
+        }
+    }
+
     fun toggleBotSkill(name: String, enabled: Boolean) {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
         scope.launch {
             client.hermesToggleSkill(botId, name, enabled).onSuccess { updated ->
                 _uiState.update { st ->
@@ -873,11 +1051,30 @@ class ChatsViewModel(
     }
 
     fun toggleBotToolset(toolset: String, enabled: Boolean) {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId
+        if (botId == null) {
+            _uiState.update { it.copy(errorMessage = "未能解析机器人 ID，请刷新后重试") }
+            return
+        }
+        val current = _uiState.value.botToolsets
+        val nextEnabled = buildList {
+            current.forEach { ts ->
+                val isOn = if (ts.name == toolset) enabled else ts.enabled
+                if (isOn) add(ts.name)
+            }
+            if (enabled && current.none { it.name == toolset }) {
+                add(toolset)
+            }
+        }
         scope.launch {
-            client.hermesUpdateToolset(botId, toolset, enabled).onSuccess { list ->
-                _uiState.update { it.copy(botToolsets = list, statusMessage = "工具集已更新") }
-            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+            client.hermesUpdateToolsets(botId, nextEnabled).onSuccess { list ->
+                _uiState.update { st ->
+                    val nextList = list.ifEmpty {
+                        st.botToolsets.map { if (it.name == toolset) it.copy(enabled = enabled) else it }
+                    }
+                    st.copy(botToolsets = nextList, statusMessage = "工具集已更新")
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message ?: "更新工具集失败") } }
         }
     }
 
@@ -896,7 +1093,7 @@ class ChatsViewModel(
 
     fun setActivityFilter(filter: String) {
         _uiState.update { it.copy(activityFilter = filter) }
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId ?: return
         scope.launch {
             val topics = client.activityListTopics(botId.toString(), filter = filter).getOrDefault(emptyList())
             _uiState.update { it.copy(activityTopics = topics) }
@@ -904,7 +1101,7 @@ class ChatsViewModel(
     }
 
     fun deleteActivityTopic(topic: ActivityTopicSummary) {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId ?: return
         scope.launch {
             val eventIds = if (topic.isSynthetic) topic.steps.map { it.eventId } else emptyList()
             client.activityDeleteTopic(botId.toString(), topic.topicId, eventIds).onSuccess {
@@ -916,7 +1113,7 @@ class ChatsViewModel(
     }
 
     fun clearBotActivity() {
-        val botId = _uiState.value.activeBot?.botId ?: _uiState.value.activeChat?.peerUserId ?: return
+        val botId = _uiState.value.resolvedBotId ?: return
         scope.launch {
             client.activityClearForBot(botId.toString()).onSuccess {
                 _uiState.update { it.copy(activityTopics = emptyList(), statusMessage = "已清空动态记录") }
@@ -933,10 +1130,46 @@ class ChatsViewModel(
     }
 
     fun downloadMedia(fileId: String, onDone: (String?) -> Unit) {
+        val cached = _uiState.value.downloadedMediaPaths[fileId]
+        if (!cached.isNullOrBlank()) {
+            onDone(cached)
+            return
+        }
         scope.launch {
-            val path = client.downloadMedia(fileId).getOrNull()?.localPath
+            val path = client.downloadMedia(fileId).getOrNull()?.localPath?.takeIf { it.isNotBlank() }
+            if (path != null) {
+                _uiState.update { st ->
+                    st.copy(downloadedMediaPaths = st.downloadedMediaPaths + (fileId to path))
+                }
+            }
             onDone(path)
         }
+    }
+
+    fun prefetchImageMedia(fileId: String) {
+        if (fileId.isBlank()) return
+        if (_uiState.value.downloadedMediaPaths.containsKey(fileId)) return
+        if (!inflightMediaDownloads.add(fileId)) return
+        scope.launch {
+            try {
+                val path = client.downloadMedia(fileId).getOrNull()?.localPath?.takeIf { it.isNotBlank() }
+                if (path != null) {
+                    _uiState.update { st ->
+                        st.copy(downloadedMediaPaths = st.downloadedMediaPaths + (fileId to path))
+                    }
+                }
+            } finally {
+                inflightMediaDownloads.remove(fileId)
+            }
+        }
+    }
+
+    fun dismissCallbackAlert() {
+        _uiState.update { it.copy(pendingCallbackAlert = null) }
+    }
+
+    fun consumeCallbackUrl() {
+        _uiState.update { it.copy(pendingCallbackUrl = null) }
     }
 
     fun clearNotices() {
@@ -975,19 +1208,58 @@ class ChatsViewModel(
                 }
             }
             is HostEvent.BotActivityChanged -> {
-                val label = event.detail?.takeIf { it.isNotBlank() } ?: event.state
-                val cleared = event.state.equals("idle", ignoreCase = true) ||
-                    event.state.equals("done", ignoreCase = true) ||
-                    event.state.equals("completed", ignoreCase = true)
+                val normalized = event.state.trim().lowercase()
+                val cleared = normalized in setOf("idle", "done", "completed", "finished", "cleared", "none")
+                val label = event.detail?.takeIf { it.isNotBlank() } ?: when (normalized) {
+                    "thinking", "reasoning" -> "正在思考..."
+                    "tool_use", "calling_tool", "running_tool", "executing" -> "正在调用工具..."
+                    "searching", "web_search" -> "正在检索资料..."
+                    "typing", "streaming", "responding" -> "正在回复..."
+                    else -> event.state
+                }
                 _uiState.update { st ->
-                    val nextMap = if (cleared) st.botActivityStatus - event.chatId
+                    val nextMap = if (cleared || label.isBlank()) st.botActivityStatus - event.chatId
                     else st.botActivityStatus + (event.chatId to label)
                     st.copy(botActivityStatus = nextMap)
                 }
             }
+            is HostEvent.AgentFloorChanged -> {
+                val speaker = event.currentSpeaker?.trim().orEmpty()
+                _uiState.update { st ->
+                    val nextFloor = if (speaker.isBlank() && event.queuedCount <= 0) {
+                        st.agentFloorStatus - event.chatId
+                    } else {
+                        val parts = buildList {
+                            if (speaker.isNotBlank()) add("发言中: $speaker")
+                            if (event.queuedCount > 0) add("排队 ${event.queuedCount}")
+                            if (event.loopHops > 0) add("轮次 ${event.loopHops}")
+                        }
+                        st.agentFloorStatus + (event.chatId to parts.joinToString(" · "))
+                    }
+                    st.copy(agentFloorStatus = nextFloor)
+                }
+            }
+            is HostEvent.AgentHandoff -> {
+                val hopSuffix = if (event.maxHops > 0) " (${event.hop}/${event.maxHops})" else ""
+                val summary = "智能体接力：${event.fromAgent} → ${event.toAgent}$hopSuffix"
+                _uiState.update { st ->
+                    st.copy(
+                        agentFloorStatus = st.agentFloorStatus + (event.chatId to summary),
+                        statusMessage = if (st.activeChatId == event.chatId) summary else st.statusMessage,
+                    )
+                }
+            }
             is HostEvent.CallbackQueryAnswered -> {
-                event.text?.takeIf { it.isNotBlank() }?.let { msg ->
-                    _uiState.update { it.copy(statusMessage = msg) }
+                val text = event.text?.takeIf { it.isNotBlank() }
+                val url = event.url?.takeIf { it.isNotBlank() }
+                if (text != null || url != null) {
+                    _uiState.update { st ->
+                        st.copy(
+                            pendingCallbackAlert = if (event.showAlert && text != null) text else st.pendingCallbackAlert,
+                            statusMessage = if (!event.showAlert && text != null) text else st.statusMessage,
+                            pendingCallbackUrl = url ?: st.pendingCallbackUrl,
+                        )
+                    }
                 }
             }
             is HostEvent.ReactionUpdated -> {

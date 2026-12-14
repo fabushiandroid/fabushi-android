@@ -24,6 +24,7 @@ pub mod integrations_client;
 pub mod m2_dtos;
 pub mod moments_client;
 pub mod orca_client;
+pub mod proactive_client;
 pub mod proxy;
 pub mod scenes_client;
 pub mod shop_client;
@@ -110,7 +111,9 @@ pub use gpui_telegram_proto::computer_contracts::{
     WindowInfoDto, WindowStateSnapshotDto,
 };
 pub use api_fapp_apps::{
-    DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES,
+    DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_ASSET_SHA256,
+    HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES, MAX_FAPP_STREAM_ASSET_BYTES,
+    StreamedFappAsset,
 };
 pub use api_fapp_repo::{open_developer_key_vault_payload, seal_developer_key_vault_payload};
 pub use gpui_telegram_proto::miniapp_package_contracts::{
@@ -262,11 +265,23 @@ pub use fabushi_client::{FabushiClient, FabushiClientError};
 pub use moments_client::MomentsClient;
 pub use gpui_telegram_proto::fabushi_moments_contracts::{
     FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentAuthorKindDto,
-    FabushiMomentCommentDto, FabushiMomentDeleteResponse, FabushiMomentLikeDto,
-    FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto, FabushiMomentProfileDto,
-    FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
-    FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
+    FabushiMomentCandidateHintsDto, FabushiMomentCommentDto, FabushiMomentDeleteResponse,
+    FabushiMomentFeedbackKindDto, FabushiMomentFeedbackRequest, FabushiMomentFeedbackResponse,
+    FabushiMomentLikeDto, FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto,
+    FabushiMomentProfileDto, FabushiMomentProfileResponse, FabushiMomentProfileSummaryDto,
+    FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest, FabushiMomentPublishResponse,
+    FabushiMomentRankModeDto, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
     FabushiMomentsListResponse,
+};
+pub use proactive_client::ProactiveClient;
+pub use gpui_telegram_proto::fabushi_proactive_contracts::{
+    FABUSHI_PROACTIVE_API_PREFIX, FabushiProactiveBudgetDto, FabushiProactiveCheckRunDto,
+    FabushiProactiveCommitmentDto, FabushiProactiveCommitmentResponse,
+    FabushiProactiveCreateRequest, FabushiProactiveDreamingResponse,
+    FabushiProactiveFeedbackRequest, FabushiProactiveFeedbackResponse,
+    FabushiProactiveListResponse, FabushiProactivePolicyDto, FabushiProactivePolicyResponse,
+    FabushiProactiveProbeDto, FabushiProactiveSnoozeRequest, FabushiProactiveStatusResponse,
+    FabushiProactiveTriggerResponse,
 };
 pub use scenes_client::ScenesClient;
 pub use gpui_telegram_proto::fabushi_scenes_contracts::{

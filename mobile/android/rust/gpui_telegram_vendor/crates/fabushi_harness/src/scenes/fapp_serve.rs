@@ -1,31 +1,70 @@
-//! Loopback multi-file `.fapp` asset & JSON-RPC serving for [`super::runtime_server::LocalSceneRuntimeServer`].
+//! Loopback multi-file `.fapp` asset, cover thumbnail, & JSON-RPC serving for
+//! [`super::runtime_server::LocalSceneRuntimeServer`].
 //!
-//! Serves SHA-256 verified offline `.fapp` bundles (UI plugins such as `com.fabushi.global-dharma`,
-//! 3D worlds, 3D/2D games, and interactive animations) on `http://127.0.0.1:<port>/s/<token>/fapp/<app_id>/`
-//! with per-app Content-Security-Policy, automatic `/ui/` & `/assets/` path rewriting,
-//! `window.__FABUSHI_ASSET_URL__`, `window.__FABUSHI_HOST_BRIDGE__` (`POST /s/<token>/fapp-rpc/<app_id>`),
-//! offline Three.js r180 + addons rewriting, and the unified Auto-Tour & Interactive Takeover bridge.
+//! Serves SHA-256 verified offline & RAM-mounted `.fapp` bundles on
+//! `http://127.0.0.1:<port>/s/<token>/fapp/<app_id>/` (and canonical `/apps/<app_id>/` aliases):
+//! - Checks L1 RAM (`PreparedResponseCache::get_html`) then L2 persistent disk cache
+//!   (`~/.fabushi/cache/scenes_prepared/`) **before** UTF-8 decoding or capability scanning
+//! - Cooperates with proactive background AOT pre-prepare in [`super::ram_stream`] so WebView
+//!   navigation achieves 100% L1 RAM hits (~0.1 ms)
+//! - Emits strong `ETag` + `Cache-Control: public, max-age=31536000, immutable` on static assets
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::apps::installer::{FabushiAppInstaller, InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset};
-use crate::apps::interactive_spec::{CameraTourMode, InteractiveAssetKind};
-use crate::apps::manifest::FabushiAppManifestV1;
-
-use super::runtime_html::{
-    SceneInteractionMode, prepare_scene_html_with_options, rewrite_threejs_vendor_urls,
+use crate::apps::installer::{
+    FabushiAppInstaller, InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset,
 };
-use super::runtime_server::{RuntimeServerState, security_headers_response_owned};
-use super::tour_bridge::{SceneHostBridgeConfig, SceneTourBridgeHint};
+
+use super::fapp_cache::{
+    CachedLoopbackCover, IMMUTABLE_ASSET_CACHE_CONTROL, PreparedHtmlCacheKey, RewrittenJsCacheKey,
+    cached_html_response, cached_immutable_asset_response, if_none_match_matches,
+    not_modified_response, parse_bool_query, security_headers_bytes_response,
+};
+pub use super::fapp_serve_helpers::{
+    SceneRuntimeCapability, build_fapp_head_bridge_script, build_fapp_loopback_csp,
+    detect_scene_runtime_capability, resolve_effective_fapp_playback,
+    rewrite_fapp_html_root_paths, rewrite_fapp_html_root_paths_cow, tour_hint_from_manifest,
+};
+use super::ram_stream::{RamMountedApp, RamMountedAsset};
+use super::runtime_html::{
+    PREPARED_TOKEN_PLACEHOLDER, PreScannedSceneHtml, PreparedHtmlOutput, SceneInteractionMode,
+    build_fapp_html_etag, epoch_etag_tag, finalize_prepared_html, is_patchable_session_token,
+    rewrite_js_vendor_if_needed,
+};
+use super::runtime_server::RuntimeServerState;
+use super::tour_bridge::{SceneDprMode, SceneHostBridgeConfig};
+
+/// Byte threshold (`128 KiB`) above which HTML/JS capability scanning & rewriting are offloaded
+/// onto `tokio::task::spawn_blocking` to prevent stalling Tokio async worker threads.
+pub(super) const HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES: usize = 128 * 1024;
+
+#[cfg(test)]
+fn test_html_prepare_counts()
+-> &'static parking_lot::Mutex<std::collections::HashMap<String, (usize, usize)>> {
+    static COUNTS: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<String, (usize, usize)>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn record_test_html_prepare(app_id: &str) {
+    test_html_prepare_counts()
+        .lock()
+        .entry(app_id.to_string())
+        .or_default()
+        .0 += 1;
+}
 
 /// Async JSON-RPC handler invoked for `POST /s/{token}/fapp-rpc/{app_id}` (`fabushi.host.v1`).
 pub type FappRpcHandler = Arc<
@@ -42,228 +81,46 @@ pub(super) struct FappServeQuery {
     #[serde(default)]
     pub interaction: Option<String>,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
     pub autoplay_tour: Option<String>,
+    #[serde(default)]
+    pub autoplay: Option<String>,
+    #[serde(default)]
+    pub muted: Option<String>,
+    #[serde(default)]
+    pub preload: Option<String>,
+    #[serde(default)]
+    pub dpr: Option<String>,
 }
 
-fn is_safe_csp_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host.bytes().any(|b| {
-            b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'\'' | b'"' | b'*' | b'\\' | b'/')
-        })
-}
-
-/// Builds a per-app loopback Content-Security-Policy header allowing `'self'`, `'wasm-unsafe-eval'`,
-/// `'unsafe-inline'`, `blob:`, `data:`, `worker-src 'self' blob: data:`, `media-src 'self' blob: data:`,
-/// and strictly validated `manifest.network.allow_hosts` entries in `connect-src` / `img-src`.
-pub fn build_fapp_loopback_csp(manifest: &FabushiAppManifestV1) -> String {
-    let mut connect_sources = vec!["'self'".to_string(), "data:".to_string(), "blob:".to_string()];
-    let mut img_sources = vec!["'self'".to_string(), "data:".to_string(), "blob:".to_string()];
-
-    for raw_host in &manifest.network.allow_hosts {
-        let clean = raw_host.trim().to_ascii_lowercase();
-        if !is_safe_csp_host(&clean) {
-            continue;
-        }
-        if manifest.network.allow_localhost && (clean == "localhost" || clean == "127.0.0.1") {
-            let http_origin = format!("http://{clean}");
-            if !connect_sources.contains(&http_origin) {
-                connect_sources.push(http_origin.clone());
-            }
-            if !img_sources.contains(&http_origin) {
-                img_sources.push(http_origin);
-            }
-        }
-        let https_origin = format!("https://{clean}");
-        if !connect_sources.contains(&https_origin) {
-            connect_sources.push(https_origin.clone());
-        }
-        if !img_sources.contains(&https_origin) {
-            img_sources.push(https_origin);
-        }
-        if manifest.network.allow_subdomains {
-            let sub_origin = format!("https://*.{clean}");
-            if !connect_sources.contains(&sub_origin) {
-                connect_sources.push(sub_origin.clone());
-            }
-            if !img_sources.contains(&sub_origin) {
-                img_sources.push(sub_origin);
-            }
-        }
+impl FappServeQuery {
+    fn effective_interaction(&self) -> Option<&str> {
+        self.interaction.as_deref().or(self.mode.as_deref())
     }
 
-    format!(
-        "default-src 'self' data: blob:; \
-         script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' blob: data:; \
-         style-src 'self' 'unsafe-inline' data: blob:; \
-         img-src {}; \
-         font-src 'self' data: blob:; \
-         media-src 'self' blob: data:; \
-         worker-src 'self' blob: data:; \
-         connect-src {}; \
-         object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-        img_sources.join(" "),
-        connect_sources.join(" "),
-    )
-}
-
-/// Rewrites leading-slash `/ui/` and `/assets/` paths inside HTML `src="..."`/`href="..."`
-/// attributes (both double and single quotes) to `{app_prefix}/ui/` and `{app_prefix}/assets/`.
-pub fn rewrite_fapp_html_root_paths(html: &str, app_prefix: &str) -> String {
-    let prefix = app_prefix.trim_end_matches('/');
-    if prefix.is_empty() {
-        return html.to_string();
+    fn effective_autoplay(&self) -> Option<&str> {
+        self.autoplay_tour.as_deref().or(self.autoplay.as_deref())
     }
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len() + 64);
-    let mut i = 0usize;
 
-    while i < bytes.len() {
-        let rest = &html[i..];
-        let attr_len = if bytes[i..].len() >= 4
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes[i..i + 3].eq_ignore_ascii_case(b"src")
-        {
-            Some(3)
-        } else if bytes[i..].len() >= 5
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes[i..i + 4].eq_ignore_ascii_case(b"href")
-        {
-            Some(4)
-        } else {
-            None
-        };
-
-        if let Some(alen) = attr_len {
-            let mut pos = i + alen;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos < bytes.len() && bytes[pos] == b'=' {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    pos += 1;
-                }
-                if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
-                    let after_quote = &html[pos + 1..];
-                    if after_quote.starts_with("/ui/") || after_quote.starts_with("/assets/") {
-                        out.push_str(&html[i..=pos]);
-                        out.push_str(prefix);
-                        i = pos + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let ch = rest.chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+    fn parse_runtime_flags(&self) -> (bool, bool, SceneDprMode) {
+        let muted = parse_bool_query(self.muted.as_deref(), false);
+        let preload = parse_bool_query(self.preload.as_deref(), false);
+        let dpr = self
+            .dpr
+            .as_deref()
+            .map(SceneDprMode::parse_str)
+            .unwrap_or(SceneDprMode::Auto);
+        (muted, preload, dpr)
     }
-    out
 }
 
-fn to_js_string_literal(raw: &str) -> String {
-    serde_json::to_string(raw)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace("</", "<\\/")
-}
-
-/// Builds the `<head>` bootstrap script injecting `window.__FABUSHI_ASSET_URL__` and
-/// `window.__FABUSHI_HOST_BRIDGE__` (`fabushi.host.v1` JSON-RPC over loopback HTTP).
-pub fn build_fapp_head_bridge_script(app_prefix: &str, rpc_url: &str) -> String {
-    let base_with_slash = format!("{}/", app_prefix.trim_end_matches('/'));
-    let base_lit = to_js_string_literal(&base_with_slash);
-    let rpc_lit = to_js_string_literal(rpc_url);
-    format!(
-        r#"<script>
-window.__FABUSHI_ASSET_URL__ = function(rel) {{
-  return {base_lit} + String(rel || '').replace(/^\/+/, '');
-}};
-window.__FABUSHI_HOST_BRIDGE__ = function(req) {{
-  return fetch({rpc_lit}, {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify(req)
-  }}).then(function(r) {{ return r.json(); }});
-}};
-</script>"#
-    )
-}
-
-/// Converts a `.fapp` manifest's `interactive.tour` metadata into a [`SceneTourBridgeHint`].
-/// Pure `UiPlugin` apps without a declared tour explicitly disable tour auto-detection.
-pub fn tour_hint_from_manifest(manifest: &FabushiAppManifestV1) -> Option<SceneTourBridgeHint> {
-    let Some(interactive) = &manifest.interactive else {
-        return Some(SceneTourBridgeHint {
-            supported: Some(false),
-            auto_play_on_feed: Some(false),
-            mode: Some("none".to_string()),
-            ..Default::default()
-        });
-    };
-    if let Some(tour) = &interactive.tour {
-        return Some(SceneTourBridgeHint {
-            supported: Some(tour.supported),
-            auto_play_on_feed: Some(tour.auto_play_on_feed),
-            duration_secs: tour.duration_secs,
-            loops: Some(tour.loops),
-            mode: Some(tour.mode.as_str().to_string()),
-            hotkey: tour.hotkey.clone(),
-            trigger_selector: tour.trigger_selector.clone(),
-            pause_selector: tour.pause_selector.clone(),
-            stops_on_user_input: Some(tour.stops_on_user_input),
-        });
-    }
-    if interactive.asset_kind == InteractiveAssetKind::UiPlugin {
-        return Some(SceneTourBridgeHint {
-            supported: Some(false),
-            auto_play_on_feed: Some(false),
-            mode: Some("none".to_string()),
-            ..Default::default()
-        });
-    }
-    None
-}
-
-/// Computes the effective `(SceneInteractionMode, autoplay_tour)` for a `.fapp` HTML entrypoint.
-/// Pure `UiPlugin` apps (such as `com.fabushi.global-dharma`) default `autoplay_tour` to `false`
-/// and enter `Explore` (interactive) mode cleanly unless overridden.
-pub fn resolve_effective_fapp_playback(
-    manifest: &FabushiAppManifestV1,
-    query_interaction: Option<&str>,
-    query_autoplay_tour: Option<&str>,
-) -> (SceneInteractionMode, bool) {
-    let declared_tour = manifest
-        .interactive
-        .as_ref()
-        .and_then(|spec| spec.tour.as_ref());
-    let tour_supported =
-        declared_tour.is_some_and(|t| t.supported && t.mode != CameraTourMode::None);
-    let is_pure_ui_plugin = manifest.interactive.as_ref().is_none_or(|spec| {
-        spec.asset_kind == InteractiveAssetKind::UiPlugin && !tour_supported
-    });
-
-    let tour_explicitly_disabled =
-        declared_tour.is_some_and(|t| !t.supported || t.mode == CameraTourMode::None);
-    let autoplay_tour = if is_pure_ui_plugin || tour_explicitly_disabled {
-        false
-    } else if let Some(raw) = query_autoplay_tour {
-        raw != "0" && !raw.eq_ignore_ascii_case("false")
-    } else if let Some(tour) = declared_tour {
-        tour.supported && tour.auto_play_on_feed
-    } else {
-        true
-    };
-
-    let interaction_mode = if let Some(raw) = query_interaction {
-        SceneInteractionMode::parse_str(raw)
-    } else if is_pure_ui_plugin || !autoplay_tour {
-        SceneInteractionMode::Explore
-    } else {
-        SceneInteractionMode::Browse
-    };
-
-    (interaction_mode, autoplay_tour)
+fn installed_web_index(rec: &InstalledAppRecord) -> &str {
+    rec.manifest
+        .entry
+        .web_index
+        .as_deref()
+        .unwrap_or("ui/web/index.html")
 }
 
 fn map_installer_err_status(err: &InstallerError) -> StatusCode {
@@ -296,7 +153,9 @@ fn resolve_fapp_asset_with_fallback(
             if let Some(web_index) = rec.manifest.entry.web_index.as_deref()
                 && let Some((parent, _)) = web_index.rsplit_once('/')
                 && !parent.is_empty()
-                && !clean.starts_with(&format!("{parent}/"))
+                && !clean
+                    .strip_prefix(parent)
+                    .is_some_and(|rest| rest.starts_with('/'))
             {
                 let candidate = format!("{parent}/{clean}");
                 if let Ok(asset) = installer.resolve_verified_asset_arc(&rec.app_id, &candidate) {
@@ -318,45 +177,356 @@ fn resolve_fapp_asset_with_fallback(
     }
 }
 
-fn render_fapp_html_response(
-    state: &RuntimeServerState,
-    rec: &InstalledAppRecord,
-    raw_bytes: &[u8],
-    query: &FappServeQuery,
-) -> Response {
-    let raw_html = String::from_utf8_lossy(raw_bytes);
-    let app_prefix = format!("/s/{}/fapp/{}", state.token, rec.app_id);
-    let rpc_url = format!("/s/{}/fapp-rpc/{}", state.token, rec.app_id);
-    let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", state.token);
-    let events_url = format!("/s/{}/events", state.token);
+#[derive(Clone)]
+pub(super) enum HtmlCapabilitySource {
+    Installed(Arc<InstalledAppRecord>),
+    Ram(Arc<RamMountedApp>),
+}
 
-    let rewritten = rewrite_fapp_html_root_paths(&raw_html, &app_prefix);
-    let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
-    let tour_hint = tour_hint_from_manifest(&rec.manifest);
-    let (interaction_mode, autoplay_tour) = resolve_effective_fapp_playback(
-        &rec.manifest,
-        query.interaction.as_deref(),
-        query.autoplay_tour.as_deref(),
+struct PreparedHtmlJob {
+    source: HtmlCapabilitySource,
+    app_id: String,
+    slug: String,
+    sha256: String,
+    raw_bytes: Bytes,
+    token: String,
+    interaction_mode: SceneInteractionMode,
+    autoplay_tour: bool,
+    muted: bool,
+    preload: bool,
+    dpr: SceneDprMode,
+    extra_connect_origins: Vec<String>,
+}
+
+pub(super) fn resolve_html_source_meta(
+    source: &HtmlCapabilitySource,
+    raw_html: &str,
+) -> (
+    SceneRuntimeCapability,
+    bool,
+    Option<super::tour_bridge::SceneTourBridgeHint>,
+    String,
+) {
+    match source {
+        HtmlCapabilitySource::Installed(rec) => {
+            let cap = detect_scene_runtime_capability(raw_html, Some(&rec.manifest));
+            let is_game = cap == SceneRuntimeCapability::KeyboardGame
+                || rec
+                    .manifest
+                    .interactive
+                    .as_ref()
+                    .is_some_and(|i| i.asset_kind.is_game());
+            (
+                cap,
+                is_game,
+                tour_hint_from_manifest(&rec.manifest),
+                build_fapp_loopback_csp(&rec.manifest),
+            )
+        }
+        HtmlCapabilitySource::Ram(ram_app) => {
+            let cap = ram_app.detect_capability(raw_html);
+            let is_game =
+                cap == SceneRuntimeCapability::KeyboardGame || ram_app.is_playable_game();
+            (cap, is_game, ram_app.tour_hint(), ram_app.csp_header())
+        }
+    }
+}
+
+fn execute_prepared_html_job(
+    job: PreparedHtmlJob,
+    epoch: &str,
+    want_disk_template: bool,
+) -> PreparedHtmlOutput {
+    #[cfg(test)]
+    record_test_html_prepare(&job.app_id);
+
+    let raw_html = String::from_utf8_lossy(&job.raw_bytes);
+    let (capability, is_playable_game, tour_hint, base_csp) =
+        resolve_html_source_meta(&job.source, &raw_html);
+    let csp = super::fapp_serve_helpers::merge_extra_connect_origins_into_loopback_csp(
+        &base_csp,
+        &job.extra_connect_origins,
     );
+    let use_placeholder = want_disk_template
+        && is_patchable_session_token(&job.token)
+        && !raw_html.contains(PREPARED_TOKEN_PLACEHOLDER);
+    let active_tok = if use_placeholder {
+        PREPARED_TOKEN_PLACEHOLDER
+    } else {
+        job.token.as_str()
+    };
 
-    let prepared = prepare_scene_html_with_options(
-        &rewritten,
-        &vendor_url,
+    let app_prefix = format!("/s/{active_tok}/fapp/{}", job.app_id);
+    let rpc_url = format!("/s/{active_tok}/fapp-rpc/{}", job.app_id);
+    let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+    let events_url = format!("/s/{active_tok}/events");
+
+    let rewritten = rewrite_fapp_html_root_paths_cow(&raw_html, &app_prefix);
+    let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
+    let scanned = PreScannedSceneHtml::scan(rewritten.as_ref(), &vendor_url, true);
+    let prepared = scanned.render_variant(
         Some(&head_bridge),
         &SceneHostBridgeConfig {
-            scene_slug: &rec.manifest.slug,
+            scene_slug: &job.slug,
             events_url: &events_url,
-            autoplay_tour,
-            interaction_mode,
+            autoplay_tour: job.autoplay_tour,
+            interaction_mode: job.interaction_mode,
             tour_hint,
+            is_playable_game,
+            initial_muted: job.muted,
+            preload: job.preload,
+            dpr_mode: job.dpr,
+            capability,
         },
     );
-    let csp = build_fapp_loopback_csp(&rec.manifest);
-    security_headers_response_owned(
+    let etag = build_fapp_html_etag(
+        "fapp-html",
+        &job.sha256,
+        &epoch_etag_tag(epoch),
+        job.interaction_mode,
+        job.autoplay_tour,
+        job.muted,
+        job.preload,
+        job.dpr,
+    );
+    finalize_prepared_html(prepared, &job.token, use_placeholder, etag, csp)
+}
+
+async fn render_prepared_fapp_html(
+    state: &Arc<RuntimeServerState>,
+    slot: &'static str,
+    job: PreparedHtmlJob,
+    req_headers: &HeaderMap,
+) -> Response {
+    let cache_key = PreparedHtmlCacheKey {
+        app_or_slug: job.app_id.clone(),
+        slot,
+        sha256: job.sha256.clone(),
+        interaction: job.interaction_mode,
+        autoplay_tour: job.autoplay_tour,
+        muted: job.muted,
+        preload: job.preload,
+        dpr: job.dpr,
+    };
+
+    // L1 RAM fast path: zero UTF-8 decode, zero capability scan, zero HTML rewrite.
+    if let Some(cached) = state.response_cache.get_html(&cache_key) {
+        return cached_html_response(cached, req_headers);
+    }
+    // L2 persistent disk fast path (`~/.fabushi/cache/scenes_prepared/`): < 1 ms, zero HTML scan!
+    if let Some(cached) = state.response_cache.get_html_disk(&cache_key, &job.token).await {
+        return cached_html_response(cached, req_headers);
+    }
+
+    let epoch = state.response_cache.cache_epoch();
+    let want_disk = state.response_cache.has_disk_cache();
+    let cached = if job.raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+        #[cfg(test)]
+        {
+            test_html_prepare_counts()
+                .lock()
+                .entry(job.app_id.clone())
+                .or_default()
+                .1 += 1;
+        }
+        let state_bg = Arc::clone(state);
+        let key_bg = cache_key.clone();
+        match tokio::task::spawn_blocking(move || {
+            let out = execute_prepared_html_job(job, &epoch, want_disk);
+            if let Some(tpl) = out.disk_template {
+                state_bg.response_cache.put_html_disk_sync(
+                    &key_bg,
+                    &epoch,
+                    &out.cached.etag,
+                    &tpl.csp,
+                    &tpl.template_bytes,
+                    &tpl.token_offsets,
+                );
+            }
+            out.cached
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        let out = execute_prepared_html_job(job, &epoch, want_disk);
+        if let Some(tpl) = out.disk_template {
+            state
+                .response_cache
+                .put_html_disk(
+                    cache_key.clone(),
+                    epoch,
+                    out.cached.etag.clone(),
+                    tpl.csp,
+                    tpl.template_bytes,
+                    tpl.token_offsets,
+                )
+                .await;
+        }
+        out.cached
+    };
+
+    state.response_cache.insert_html(cache_key, cached.clone());
+    cached_html_response(cached, req_headers)
+}
+
+async fn render_fapp_html_response(
+    state: &Arc<RuntimeServerState>,
+    rec: &Arc<InstalledAppRecord>,
+    asset: &Arc<VerifiedAsset>,
+    query: &FappServeQuery,
+    req_headers: &HeaderMap,
+) -> Response {
+    let (interaction_mode, autoplay_tour) = resolve_effective_fapp_playback(
+        &rec.manifest,
+        query.effective_interaction(),
+        query.effective_autoplay(),
+    );
+    let (muted, preload, dpr) = query.parse_runtime_flags();
+    state.observe_request_prefs(
+        query.dpr.is_some().then_some(dpr),
+        query.muted.is_some().then_some(muted),
+        preload,
+    );
+
+    render_prepared_fapp_html(
+        state,
+        rec.active_slot.dir_name(),
+        PreparedHtmlJob {
+            source: HtmlCapabilitySource::Installed(Arc::clone(rec)),
+            app_id: rec.app_id.clone(),
+            slug: rec.manifest.slug.clone(),
+            sha256: asset.sha256.clone(),
+            raw_bytes: asset.to_shared_bytes(),
+            token: state.token.clone(),
+            interaction_mode,
+            autoplay_tour,
+            muted,
+            preload,
+            dpr,
+            extra_connect_origins: state.extra_connect_origins(),
+        },
+        req_headers,
+    )
+    .await
+}
+
+async fn render_ram_app_html_response(
+    state: &Arc<RuntimeServerState>,
+    ram_app: &Arc<RamMountedApp>,
+    asset: &RamMountedAsset,
+    query: &FappServeQuery,
+    req_headers: &HeaderMap,
+) -> Response {
+    let (interaction_mode, autoplay_tour) = ram_app.resolve_playback(
+        query.effective_interaction(),
+        query.effective_autoplay(),
+    );
+    let (muted, preload, dpr) = query.parse_runtime_flags();
+    state.observe_request_prefs(
+        query.dpr.is_some().then_some(dpr),
+        query.muted.is_some().then_some(muted),
+        preload,
+    );
+
+    render_prepared_fapp_html(
+        state,
+        "ram",
+        PreparedHtmlJob {
+            source: HtmlCapabilitySource::Ram(Arc::clone(ram_app)),
+            app_id: ram_app.app_id.clone(),
+            slug: ram_app.slug.clone(),
+            sha256: asset.sha256.clone(),
+            raw_bytes: asset.bytes.clone(),
+            token: state.token.clone(),
+            interaction_mode,
+            autoplay_tour,
+            muted,
+            preload,
+            dpr,
+            extra_connect_origins: state.extra_connect_origins(),
+        },
+        req_headers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_js_or_raw_asset(
+    state: &RuntimeServerState,
+    app_id: &str,
+    slot: &'static str,
+    rel_path: &str,
+    sha256: &str,
+    mime_type: &str,
+    raw_bytes: Bytes,
+    req_headers: &HeaderMap,
+) -> Response {
+    let is_js = rel_path.ends_with(".js") || rel_path.ends_with(".mjs");
+    let epoch = state.response_cache.cache_epoch();
+    let etag = if is_js {
+        format!(
+            "\"fapp-asset-{}-{}\"",
+            &sha256[..sha256.len().min(24)],
+            epoch_etag_tag(&epoch),
+        )
+    } else {
+        format!("\"fapp-asset-{}\"", &sha256[..sha256.len().min(24)])
+    };
+    if if_none_match_matches(req_headers, &etag) {
+        return not_modified_response(&etag, IMMUTABLE_ASSET_CACHE_CONTROL);
+    }
+
+    let body_bytes = if is_js {
+        let js_key = RewrittenJsCacheKey {
+            app_id: app_id.to_string(),
+            slot,
+            sha256: sha256.to_string(),
+        };
+        if let Some(cached_js) = state.response_cache.get_js(&js_key) {
+            cached_js
+        } else if let Some(disk_js) = state.response_cache.get_js_disk(&js_key, &state.token).await
+        {
+            disk_js
+        } else {
+            let want_disk = state.response_cache.has_disk_cache();
+            let tok = state.token.clone();
+            let res = if raw_bytes.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+                match tokio::task::spawn_blocking(move || {
+                    rewrite_js_vendor_if_needed(raw_bytes, &tok, want_disk)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            } else {
+                rewrite_js_vendor_if_needed(raw_bytes, &tok, want_disk)
+            };
+            if res.did_rewrite {
+                if let Some((tpl, offsets)) = res.disk_template {
+                    state
+                        .response_cache
+                        .put_js_disk(js_key.clone(), epoch, etag.clone(), tpl, offsets)
+                        .await;
+                }
+                state.response_cache.insert_js(js_key, res.live_bytes.clone());
+            }
+            res.live_bytes
+        }
+    } else {
+        raw_bytes
+    };
+
+    security_headers_bytes_response(
         StatusCode::OK,
-        "text/html; charset=utf-8",
-        prepared.into_bytes(),
-        Some(csp),
+        mime_type,
+        body_bytes,
+        None,
+        Some(&etag),
+        Some(IMMUTABLE_ASSET_CACHE_CONTROL),
     )
 }
 
@@ -364,9 +534,15 @@ pub(super) async fn serve_fapp_index(
     State(state): State<Arc<RuntimeServerState>>,
     Path((token, app_id)): Path<(String, String)>,
     Query(query): Query<FappServeQuery>,
+    req_headers: HeaderMap,
 ) -> Response {
     if !state.verify_token(&token) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(ram_app) = state.ram_store.get(&app_id)
+        && let Some(asset) = ram_app.entry_asset()
+    {
+        return render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers).await;
     }
     let Some(installer) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -374,27 +550,114 @@ pub(super) async fn serve_fapp_index(
     let Some(rec) = installer.get_installed_arc(&app_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let web_index = rec
-        .manifest
-        .entry
-        .web_index
-        .as_deref()
-        .unwrap_or("ui/web/index.html");
-    let asset = match installer.resolve_verified_asset_arc(&app_id, web_index) {
+    let asset = match installer.resolve_verified_asset_arc(&app_id, installed_web_index(&rec)) {
         Ok(asset) => asset,
         Err(err) => return map_installer_err_status(&err).into_response(),
     };
-    render_fapp_html_response(&state, &rec, &asset.bytes, &query)
+    render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await
+}
+
+/// Serves a cached cover thumbnail for a RAM-mounted or locally installed `.fapp` at
+/// `/s/{token}/apps/{app_id}/cover` and `/s/{token}/fapp/{app_id}/cover`.
+pub(super) async fn serve_fapp_cover(
+    State(state): State<Arc<RuntimeServerState>>,
+    Path((token, app_id)): Path<(String, String)>,
+    req_headers: HeaderMap,
+) -> Response {
+    if !state.verify_token(&token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(ram_app) = state.ram_store.get(&app_id)
+        && let Some(rel) = ram_app.cover_rel_path()
+        && let Some(asset) = ram_app.resolve_or_fetch_asset(rel, &state.ram_store).await
+    {
+        let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
+        return cached_immutable_asset_response(asset.bytes, &asset.mime_type, &etag, &req_headers);
+    }
+
+    let installer = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer));
+    if let Some(inst) = installer
+        && let Some(rec) = inst.get_installed_arc(&app_id)
+    {
+        let cover_rel = rec
+            .manifest
+            .interactive
+            .as_ref()
+            .and_then(|i| i.cover_asset.as_deref())
+            .or(rec.manifest.icon.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rel) = cover_rel {
+            if let Some(cached) = state.response_cache.get_cover(&app_id, &rec.package_sha256) {
+                return cached_immutable_asset_response(
+                    cached.body,
+                    &cached.mime_type,
+                    &cached.etag,
+                    &req_headers,
+                );
+            }
+            if let Ok(asset) = resolve_fapp_asset_with_fallback(&inst, &rec, rel) {
+                let etag = format!("\"fapp-cover-{}\"", &asset.sha256[..asset.sha256.len().min(24)]);
+                let body = asset.to_shared_bytes();
+                let mime = asset.mime_type.clone();
+                state.response_cache.insert_cover(
+                    app_id.clone(),
+                    rec.package_sha256.clone(),
+                    CachedLoopbackCover {
+                        body: body.clone(),
+                        mime_type: mime.clone(),
+                        etag: etag.clone(),
+                    },
+                );
+                return cached_immutable_asset_response(body, &mime, &etag, &req_headers);
+            }
+        }
+    }
+
+    StatusCode::NOT_FOUND.into_response()
 }
 
 pub(super) async fn serve_fapp_asset(
     State(state): State<Arc<RuntimeServerState>>,
     Path((token, app_id, rel_path)): Path<(String, String, String)>,
     Query(query): Query<FappServeQuery>,
+    req_headers: HeaderMap,
 ) -> Response {
     if !state.verify_token(&token) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let clean_rel = rel_path.trim().trim_start_matches('/');
+
+    if let Some(ram_app) = state.ram_store.get(&app_id) {
+        if clean_rel.is_empty() {
+            return match ram_app.entry_asset() {
+                Some(asset) => {
+                    render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers)
+                        .await
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+        let Some(asset) = ram_app.resolve_or_fetch_asset(clean_rel, &state.ram_store).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if asset.rel_path == ram_app.entry_rel_path || asset.mime_type.starts_with("text/html") {
+            return render_ram_app_html_response(&state, &ram_app, &asset, &query, &req_headers)
+                .await;
+        }
+        return serve_js_or_raw_asset(
+            &state,
+            &ram_app.app_id,
+            "ram",
+            &asset.rel_path,
+            &asset.sha256,
+            &asset.mime_type,
+            asset.bytes,
+            &req_headers,
+        )
+        .await;
+    }
+
     let Some(installer) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer)) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -402,16 +665,12 @@ pub(super) async fn serve_fapp_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let clean_rel = rel_path.trim().trim_start_matches('/');
+    let web_index = installed_web_index(&rec);
     if clean_rel.is_empty() {
-        let web_index = rec
-            .manifest
-            .entry
-            .web_index
-            .as_deref()
-            .unwrap_or("ui/web/index.html");
         return match installer.resolve_verified_asset_arc(&app_id, web_index) {
-            Ok(asset) => render_fapp_html_response(&state, &rec, &asset.bytes, &query),
+            Ok(asset) => {
+                render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await
+            }
             Err(err) => map_installer_err_status(&err).into_response(),
         };
     }
@@ -420,38 +679,21 @@ pub(super) async fn serve_fapp_asset(
         Ok(asset) => asset,
         Err(err) => return map_installer_err_status(&err).into_response(),
     };
-
-    let web_index = rec
-        .manifest
-        .entry
-        .web_index
-        .as_deref()
-        .unwrap_or("ui/web/index.html");
     if asset.rel_path == web_index || asset.mime_type.starts_with("text/html") {
-        return render_fapp_html_response(&state, &rec, &asset.bytes, &query);
+        return render_fapp_html_response(&state, &rec, &asset, &query, &req_headers).await;
     }
 
-    let body_bytes = if (asset.rel_path.ends_with(".js") || asset.rel_path.ends_with(".mjs"))
-        && let Ok(js_str) = std::str::from_utf8(&asset.bytes)
-        && js_str.contains("three@")
-    {
-        let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", state.token);
-        rewrite_threejs_vendor_urls(js_str, &vendor_url).into_bytes()
-    } else {
-        asset.bytes.clone()
-    };
-
-    let mut resp = security_headers_response_owned(
-        StatusCode::OK,
+    serve_js_or_raw_asset(
+        &state,
+        &rec.app_id,
+        rec.active_slot.dir_name(),
+        &asset.rel_path,
+        &asset.sha256,
         &asset.mime_type,
-        body_bytes,
-        None,
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
-    resp
+        asset.to_shared_bytes(),
+        &req_headers,
+    )
+    .await
 }
 
 pub(super) async fn handle_fapp_rpc(
@@ -511,155 +753,5 @@ pub(super) async fn handle_fapp_rpc(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::apps::installer::InstallOptions;
-    use crate::apps::interactive_spec::{CameraTourSpec, InteractivePluginSpec};
-    use crate::apps::manifest::{AppAuthorSpec, AppEntrypointsSpec, AppPlatform, AppTrustTier};
-    use crate::apps::package::{FappPackageBuilder, FappVerificationPolicy, generate_ed25519_keypair};
-    use crate::scenes::LocalSceneRuntimeServer;
-    use tempfile::TempDir;
-
-    #[test]
-    fn rewrites_root_ui_and_assets_paths_for_fapp_html() {
-        let html = r#"<html><head><link href="/assets/icon.svg"><link href="/other/x.css"></head><body><script src="/ui/web/app.js"></script><img src='/assets/earth_texture.jpg'></body></html>"#;
-        let out = rewrite_fapp_html_root_paths(html, "/s/tok/fapp/com.fabushi.global-dharma");
-        assert!(out.contains(r#"href="/s/tok/fapp/com.fabushi.global-dharma/assets/icon.svg""#));
-        assert!(out.contains(r#"src="/s/tok/fapp/com.fabushi.global-dharma/ui/web/app.js""#));
-        assert!(out.contains(r#"src='/s/tok/fapp/com.fabushi.global-dharma/assets/earth_texture.jpg'"#));
-        assert!(out.contains(r#"href="/other/x.css""#));
-    }
-
-    #[test]
-    fn builds_per_app_csp_with_worker_media_wasm_and_allow_hosts() {
-        let mut manifest = FabushiAppManifestV1::default();
-        manifest.network.allow_hosts = vec![
-            "api.example.com".to_string(),
-            "bad;host.evil".to_string(),
-        ];
-        manifest.network.allow_subdomains = true;
-        let csp = build_fapp_loopback_csp(&manifest);
-        assert!(csp.contains("worker-src 'self' blob: data:"));
-        assert!(csp.contains("media-src 'self' blob: data:"));
-        assert!(csp.contains("'wasm-unsafe-eval'"));
-        assert!(csp.contains("'unsafe-inline'"));
-        assert!(csp.contains("https://api.example.com"));
-        assert!(csp.contains("https://*.api.example.com"));
-        assert!(!csp.contains("bad;host.evil"));
-    }
-
-    #[test]
-    fn pure_ui_plugin_defaults_to_explore_and_no_autoplay_tour() {
-        let manifest = FabushiAppManifestV1::default();
-        assert_eq!(
-            resolve_effective_fapp_playback(&manifest, None, None),
-            (SceneInteractionMode::Explore, false)
-        );
-        assert_eq!(
-            resolve_effective_fapp_playback(&manifest, Some("explore"), Some("1")),
-            (SceneInteractionMode::Explore, false)
-        );
-
-        let mut scene_manifest = FabushiAppManifestV1::default();
-        scene_manifest.interactive = Some(InteractivePluginSpec {
-            asset_kind: InteractiveAssetKind::Scene3d,
-            tour: Some(CameraTourSpec {
-                supported: true,
-                auto_play_on_feed: true,
-                duration_secs: Some(100.0),
-                loops: true,
-                mode: CameraTourMode::DirectorApi,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        assert_eq!(
-            resolve_effective_fapp_playback(&scene_manifest, None, None),
-            (SceneInteractionMode::Browse, true)
-        );
-        let hint = tour_hint_from_manifest(&scene_manifest).expect("tour hint");
-        assert_eq!(hint.mode.as_deref(), Some("director_api"));
-        assert_eq!(hint.duration_secs, Some(100.0));
-    }
-
-    #[tokio::test]
-    async fn loopback_fapp_serving_rewrites_assets_and_dispatches_rpc() {
-        let tmp = TempDir::new().unwrap();
-        let (sk, vk) = generate_ed25519_keypair().unwrap();
-        let policy = FappVerificationPolicy::default().with_trusted_key("test-k1", vk);
-        let installer = Arc::new(FabushiAppInstaller::open(tmp.path().join("apps")).unwrap());
-
-        let mut manifest = FabushiAppManifestV1::default();
-        manifest.id = "io.fabushi.test.dharma-ui".to_string();
-        manifest.slug = "dharma-ui".to_string();
-        manifest.name = "Dharma Test".to_string();
-        manifest.version = "1.0.0".to_string();
-        manifest.author = AppAuthorSpec { name: "Fabushi".to_string(), ..Default::default() };
-        manifest.trust_tier = AppTrustTier::Verified;
-        manifest.platforms = vec![AppPlatform::Desktop];
-        manifest.entry = AppEntrypointsSpec {
-            web_dir: Some("ui/web".to_string()),
-            web_index: Some("ui/web/index.html".to_string()),
-            ..Default::default()
-        };
-
-        let mut builder = FappPackageBuilder::new(manifest).unwrap();
-        builder
-            .add_file(
-                "ui/web/index.html",
-                br#"<!doctype html><html><head><link href="/assets/icon.svg"></head><body><script src="/ui/web/app.js"></script></body></html>"#.to_vec(),
-            )
-            .unwrap();
-        builder
-            .add_file("ui/web/app.js", b"console.log('dharma ready');".to_vec())
-            .unwrap();
-        builder
-            .add_file("assets/icon.svg", b"<svg></svg>".to_vec())
-            .unwrap();
-        let bytes = builder.build_signed(&sk, "test-k1").unwrap();
-        installer
-            .install_from_bytes(&bytes, &policy, &InstallOptions::default())
-            .unwrap();
-
-        let srv = LocalSceneRuntimeServer::start().await.unwrap();
-        let client = reqwest::Client::new();
-        let entry_url = srv.fapp_entry_url("io.fabushi.test.dharma-ui", SceneInteractionMode::Explore, false);
-
-        // Before binding fapp_host, returns 503.
-        assert_eq!(client.get(&entry_url).send().await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        // Bind installer with no RPC handler first -> HTML serves, RPC returns bridge_unavailable.
-        srv.set_fapp_host(Arc::clone(&installer), None);
-        let resp = client.get(&entry_url).send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let csp = resp.headers().get(reqwest::header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
-        assert!(csp.contains("worker-src 'self' blob: data:"));
-        let html = resp.text().await.unwrap();
-        assert!(html.contains("window.__FABUSHI_ASSET_URL__"));
-        assert!(html.contains("window.__FABUSHI_HOST_BRIDGE__"));
-        assert!(html.contains("/fapp/io.fabushi.test.dharma-ui/ui/web/app.js"));
-        assert!(html.contains("/fapp/io.fabushi.test.dharma-ui/assets/icon.svg"));
-
-        let base_app = entry_url.split("/?").next().unwrap();
-        // Direct asset & ui/web/ fallback both serve 200.
-        assert_eq!(client.get(format!("{base_app}/ui/web/app.js")).send().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(client.get(format!("{base_app}/app.js")).send().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(client.get(format!("{base_app}/assets/icon.svg")).send().await.unwrap().status(), StatusCode::OK);
-
-        let rpc_url = base_app.replace("/fapp/", "/fapp-rpc/");
-        let unavail: Value = client.post(&rpc_url).json(&json!({"method":"host.getCapabilities"})).send().await.unwrap().json().await.unwrap();
-        assert_eq!(unavail["ok"], json!(false));
-        assert_eq!(unavail["error"], json!("bridge_unavailable"));
-
-        // Bind live RPC handler -> invokes and returns structured JSON.
-        let handler: FappRpcHandler = Arc::new(|app_id, req| {
-            Box::pin(async move { json!({ "ok": true, "appId": app_id, "echo": req["method"] }) })
-        });
-        srv.set_fapp_host(installer, Some(handler));
-        let ok_resp: Value = client.post(&rpc_url).json(&json!({"method":"host.getCapabilities"})).send().await.unwrap().json().await.unwrap();
-        assert_eq!(ok_resp["ok"], json!(true));
-        assert_eq!(ok_resp["appId"], json!("io.fabushi.test.dharma-ui"));
-        assert_eq!(ok_resp["echo"], json!("host.getCapabilities"));
-    }
-}
-
+#[path = "fapp_serve_tests.rs"]
+mod tests;

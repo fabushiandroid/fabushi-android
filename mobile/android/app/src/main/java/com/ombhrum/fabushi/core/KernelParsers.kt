@@ -419,112 +419,194 @@ internal object KernelParsers {
     }
 
     fun parseInstalledPlugin(o: JSONObject): InstalledPlugin {
-        val slash = o.optJSONArray("slash_commands").mapObjects { sc ->
+        val slash = o.optArrAny("slash_commands", "slashCommands").mapObjects { sc ->
             val raw = sc.optString("command", "").trim()
             BotCommandItem(
                 command = if (raw.startsWith("/")) raw else "/$raw",
                 description = sc.optString("description", ""),
-                appId = sc.optNonBlank("app_id") ?: o.optNonBlank("app_id"),
+                appId = sc.optNonBlankAny("app_id", "appId") ?: o.optNonBlankAny("app_id", "appId"),
             )
         }.filter { it.command.length > 1 }
-        val aiTools = o.optJSONArray("ai_tools").mapObjects { it.optString("name", "") }.filter { it.isNotBlank() }
-        val appId = o.optString("app_id", o.optString("id", ""))
-        val interactive = o.optJSONObject("interactive")
-        val tour = interactive?.optJSONObject("tour")
-        val sourcePolicy = o.optJSONObject("source_policy")
-        val monetization = o.optJSONObject("monetization")
-        val monetModel = monetization?.optNonBlank("model")?.lowercase().orEmpty()
-        val caps = o.optJSONArray("granted_capabilities").toStringList()
-            .ifEmpty { o.optJSONArray("capabilities").toStringList() }
+        val aiTools = o.optArrAny("ai_tools", "aiTools").mapObjects { it.optString("name", "") }.filter { it.isNotBlank() }
+        val appId = o.optNonBlankAny("app_id", "appId", "id").orEmpty()
+        val interactive = o.optObjAny("interactive")
+        val tour = interactive?.optObjAny("tour")
+        val sourcePolicy = o.optObjAny("source_policy", "sourcePolicy")
+        val monetization = o.optObjAny("monetization")
+        val monetModel = monetization?.optNonBlankAny("pricingModel", "pricing_model", "model")?.lowercase().orEmpty()
+        val hosted = o.optObjAny("hosted_web", "hostedWeb")
+        val caps = o.optArrAny("granted_capabilities", "grantedCapabilities").toStringList()
+            .ifEmpty { o.optArrAny("capabilities").toStringList() }
         return InstalledPlugin(
             appId = appId,
-            slug = o.optString("slug", appId),
-            name = o.optString("name", appId),
-            version = o.optString("version", "1.0.0"),
-            previousVersion = o.optNonBlank("previous_version"),
+            slug = o.optNonBlankAny("slug") ?: appId,
+            name = o.optNonBlankAny("name") ?: appId,
+            version = o.optNonBlankAny("version") ?: "1.0.0",
+            previousVersion = o.optNonBlankAny("previous_version", "previousVersion"),
             description = o.optString("description", ""),
-            category = o.optString("category", "utilities"),
-            trustTier = o.optString("trust_tier", "community"),
-            distributionKind = o.optString("distribution_kind", "fapp"),
-            status = o.optString("status", "active"),
-            enabled = o.optBoolean("enabled", true),
-            hasRollback = o.optBoolean("has_rollback", false),
-            hasUi = o.optBoolean("has_ui", true),
-            swipeFeedEligible = o.optBoolean("swipe_feed_eligible", false),
-            tourSupported = o.optBoolean("tour_supported", tour?.optBoolean("supported", false) ?: false),
-            autoPlayTour = o.optBoolean("auto_play_tour", tour?.optBoolean("auto_play_on_feed", false) ?: false),
-            controlsHint = o.optNonBlank("controls_hint") ?: interactive?.optNonBlank("controls_hint"),
+            category = o.optNonBlankAny("category") ?: "utilities",
+            trustTier = o.optNonBlankAny("trust_tier", "trustTier") ?: "community",
+            distributionKind = o.optNonBlankAny("distribution_kind", "distributionKind") ?: "fappBundle",
+            status = o.optNonBlankAny("status") ?: "active",
+            enabled = o.optBoolAny("enabled", default = true),
+            hasRollback = o.optBoolAny("has_rollback", "hasRollback", default = false),
+            hasUi = o.optBoolAny("has_ui", "hasUi", default = true),
+            swipeFeedEligible = o.optBoolAny("swipe_feed_eligible", "swipeFeedEligible", default = false),
+            tourSupported = o.optBoolAny("tour_supported", "tourSupported", default = tour?.optBoolAny("supported", default = false) ?: false),
+            autoPlayTour = o.optBoolAny("auto_play_tour", "autoPlayTour", default = tour?.optBoolAny("autoPlayOnFeed", "auto_play_on_feed", default = false) ?: false),
+            controlsHint = o.optNonBlankAny("controls_hint", "controlsHint")
+                ?: interactive?.optNonBlankAny("controlsHint", "controls_hint"),
             capabilities = caps,
             slashCommands = slash,
             aiToolNames = aiTools,
-            sourceProtected = o.optBoolean(
+            sourceProtected = o.optBoolAny(
                 "source_protected",
-                sourcePolicy?.optString("visibility", "open")?.equals("open", ignoreCase = true) == false,
+                "sourceProtected",
+                default = sourcePolicy?.optNonBlankAny("visibility")?.equals("open", ignoreCase = true) == false,
             ),
-            paid = o.optBoolean("paid", monetModel.isNotBlank() && monetModel != "free"),
-            priceSummary = o.optNonBlank("price_summary") ?: monetization?.optNonBlank("price_summary"),
-            companionBotUsername = o.optNonBlank("companion_bot_username"),
-            isFlagship = o.optBoolean("is_flagship", appId == "com.fabushi.global-dharma"),
-            crashCount = o.optInt("crash_count", 0),
-            quarantineReason = o.optNonBlank("quarantine_reason"),
-            hostedLaunchUrl = o.optNonBlank("hosted_launch_url") ?: o.optNonBlank("launch_url"),
-            bridgeMode = o.optString("bridge_mode", "fabushi_host_v1"),
+            paid = o.optBoolAny("paid", default = monetModel.isNotBlank() && monetModel != "free"),
+            priceSummary = o.optNonBlankAny("price_summary", "priceSummary")
+                ?: monetization?.optNonBlankAny("priceSummary", "price_summary"),
+            companionBotUsername = o.optNonBlankAny("companion_bot_username", "companionBotUsername"),
+            isFlagship = o.optBoolAny("is_flagship", "isFlagship", default = appId == "com.fabushi.global-dharma"),
+            crashCount = o.optIntAny("crash_count", "crashCount", default = 0),
+            quarantineReason = o.optNonBlankAny("quarantine_reason", "quarantineReason"),
+            hostedLaunchUrl = hosted?.optNonBlankAny("launchUrl", "launch_url")
+                ?: o.optNonBlankAny("hosted_launch_url", "hostedLaunchUrl", "launch_url", "launchUrl"),
+            bridgeMode = o.optNonBlankAny("bridge_mode", "bridgeMode", "bridgeInjection", "bridge_injection")
+                ?: hosted?.optNonBlankAny("bridgeInjection", "bridge_injection", "bridgeMode", "bridge_mode")
+                ?: "fabushi_host_v1",
+            allowedNavOrigins = o.optArrAny("allowed_nav_origins", "allowedNavOrigins").toStringList()
+                .ifEmpty { hosted?.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList() },
+            canonicalOrigin = o.optNonBlankAny("canonical_origin", "canonicalOrigin")
+                ?: hosted?.optNonBlankAny("canonicalOrigin", "canonical_origin"),
+            attributionText = o.optNonBlankAny("attribution_text", "attributionText")
+                ?: hosted?.optNonBlankAny("attributionText", "attribution_text"),
+            assetKind = o.optNonBlankAny("asset_kind", "assetKind")
+                ?: interactive?.optNonBlankAny("assetKind", "asset_kind")
+                ?: "ui_plugin",
+            renderEngine = o.optNonBlankAny("render_engine", "renderEngine")
+                ?: interactive?.optNonBlankAny("renderEngine", "render_engine")
+                ?: "dom",
+            hasAudio = o.optBoolAny("has_audio", "hasAudio", default = interactive?.optBoolAny("hasAudio", "has_audio", default = false) ?: false),
+            coverUrl = o.optNonBlankAny("cover_url", "coverUrl"),
         )
     }
 
     fun parseHostedAppAsPlugin(o: JSONObject): InstalledPlugin {
-        val appId = o.optString("app_id", o.optString("id", ""))
-        val hosted = o.optJSONObject("hosted_web")
+        val manifest = o.optObjAny("manifest")
+        val hosted = o.optObjAny("hosted_web", "hostedWeb") ?: manifest?.optObjAny("hostedWeb", "hosted_web")
+        val appId = o.optNonBlankAny("appId", "app_id", "id")
+            ?: manifest?.optNonBlankAny("id", "appId", "app_id").orEmpty()
+        val launchUrl = o.optNonBlankAny("launchUrl", "launch_url", "hostedLaunchUrl", "hosted_launch_url")
+            ?: hosted?.optNonBlankAny("launchUrl", "launch_url")
+        val canonical = o.optNonBlankAny("canonicalOrigin", "canonical_origin")
+            ?: hosted?.optNonBlankAny("canonicalOrigin", "canonical_origin")
+        val allowedOrigins = o.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList()
+            .ifEmpty { hosted?.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList() }
+            .ifEmpty { listOfNotNull(canonical) }
+        val bridgeMode = o.optNonBlankAny("bridgeInjection", "bridge_injection", "bridgeMode", "bridge_mode")
+            ?: hosted?.optNonBlankAny("bridgeInjection", "bridge_injection", "bridgeMode", "bridge_mode")
+            ?: "none"
+        val rawStatus = o.optNonBlankAny("status")?.lowercase()
+        val enabled = when (rawStatus) {
+            "disabled", "quarantined", "revoked", "uninstalled" -> false
+            "active", "enabled" -> true
+            else -> o.optBoolAny("enabled", default = true)
+        }
+        val resolvedStatus = rawStatus ?: if (enabled) "active" else "disabled"
         return InstalledPlugin(
             appId = appId,
-            slug = o.optString("slug", appId),
-            name = o.optString("name", appId),
-            version = o.optString("version", "1.0.0"),
-            description = o.optString("description", ""),
-            category = o.optString("category", "games"),
-            trustTier = o.optString("trust_tier", "community"),
+            slug = o.optNonBlankAny("slug") ?: manifest?.optNonBlankAny("slug") ?: appId,
+            name = o.optNonBlankAny("name") ?: manifest?.optNonBlankAny("name") ?: appId,
+            version = o.optNonBlankAny("version") ?: manifest?.optNonBlankAny("version") ?: "1.0.0",
+            description = o.optNonBlankAny("description") ?: manifest?.optNonBlankAny("description").orEmpty(),
+            category = o.optNonBlankAny("category") ?: manifest?.optNonBlankAny("category") ?: "web",
+            trustTier = o.optNonBlankAny("trustTier", "trust_tier")
+                ?: manifest?.optNonBlankAny("trustTier", "trust_tier")
+                ?: "community",
             distributionKind = "hostedUrl",
-            status = if (o.optBoolean("enabled", true)) "active" else "disabled",
-            enabled = o.optBoolean("enabled", true),
+            status = resolvedStatus,
+            enabled = enabled,
             hasUi = true,
             swipeFeedEligible = true,
-            hostedLaunchUrl = hosted?.optNonBlank("launch_url") ?: o.optNonBlank("launch_url"),
-            bridgeMode = hosted?.optNonBlank("bridge_mode") ?: "none",
+            hostedLaunchUrl = launchUrl,
+            bridgeMode = bridgeMode,
+            allowedNavOrigins = allowedOrigins,
+            canonicalOrigin = canonical,
+            attributionText = o.optNonBlankAny("attributionText", "attribution_text")
+                ?: hosted?.optNonBlankAny("attributionText", "attribution_text"),
+            assetKind = "web_game",
+            renderEngine = "dom",
+            coverUrl = o.optNonBlankAny("iconUrl", "icon_url", "coverUrl", "cover_url")
+                ?: hosted?.optNonBlankAny("iconUrl", "icon_url"),
         )
     }
 
     fun parsePluginCatalogItem(o: JSONObject): PluginCatalogItem {
-        val appId = o.optNonBlank("app_id") ?: o.optString("id", "")
-        val hosted = o.optJSONObject("hosted_web")
-        val interactive = o.optJSONObject("interactive")
-        val tour = interactive?.optJSONObject("tour")
-        val sourcePolicy = o.optJSONObject("source_policy")
-        val monetization = o.optJSONObject("monetization")
-        val monetModel = monetization?.optNonBlank("model")?.lowercase().orEmpty()
+        val appId = o.optNonBlankAny("app_id", "appId", "id").orEmpty()
+        val hosted = o.optObjAny("hostedWeb", "hosted_web")
+        val interactive = o.optObjAny("interactive")
+        val tour = interactive?.optObjAny("tour")
+        val sourcePolicy = o.optObjAny("sourcePolicy", "source_policy")
+        val monetization = o.optObjAny("monetization")
+        val listing = o.optObjAny("listing")
+        val reviewBadge = o.optObjAny("reviewBadge", "review_badge")
+            ?: listing?.optObjAny("reviewBadge", "review_badge")
+        val monetModel = monetization?.optNonBlankAny("pricingModel", "pricing_model", "model")?.lowercase().orEmpty()
+        val distKind = o.optNonBlankAny("distributionKind", "distribution_kind") ?: "fappBundle"
+        val isHosted = distKind.equals("hostedUrl", ignoreCase = true) || distKind.equals("hosted_url", ignoreCase = true)
+        val canonical = hosted?.optNonBlankAny("canonicalOrigin", "canonical_origin")
+            ?: o.optNonBlankAny("canonicalOrigin", "canonical_origin")
+        val allowedOrigins = hosted?.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList()
+            .ifEmpty { o.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList() }
+            .ifEmpty { listOfNotNull(canonical) }
+        val bridgeMode = hosted?.optNonBlankAny("bridgeInjection", "bridge_injection", "bridgeMode", "bridge_mode")
+            ?: o.optNonBlankAny("bridgeMode", "bridge_mode", "bridgeInjection", "bridge_injection")
+            ?: if (isHosted) "none" else "fabushi_host_v1"
+        val defaultSwipeEligible = interactive?.optBoolAny("swipeFeedEligible", "swipe_feed_eligible", default = true)
+            ?: o.optBoolAny("hasUi", "has_ui", default = true)
         return PluginCatalogItem(
             appId = appId,
-            slug = o.optString("slug", appId),
-            name = o.optString("name", appId),
-            version = o.optString("version", "1.0.0"),
-            description = o.optString("description", ""),
-            category = o.optString("category", "utilities"),
-            trustTier = o.optString("trust_tier", "community"),
-            distributionKind = o.optString("distribution_kind", "fapp"),
-            installCount = o.optLong("install_count", 0L),
-            isInstalled = o.optBoolean("is_installed", false),
-            installedVersion = o.optNonBlank("installed_version"),
-            hasUi = o.optBoolean("has_ui", true),
-            swipeFeedEligible = o.optBoolean("swipe_feed_eligible", false),
-            tourSupported = tour?.optBoolean("supported", false) ?: false,
-            autoPlayTour = tour?.optBoolean("auto_play_on_feed", false) ?: false,
-            controlsHint = interactive?.optNonBlank("controls_hint"),
-            hostedLaunchUrl = hosted?.optNonBlank("launch_url") ?: o.optNonBlank("hosted_launch_url"),
-            coverUrl = o.optNonBlank("cover_url"),
-            publisherName = o.optNonBlank("publisher_display_name") ?: o.optNonBlank("publisher_username"),
-            domainVerified = o.optBoolean("domain_verified", false),
-            sourceProtected = sourcePolicy?.optString("visibility", "open")?.equals("open", ignoreCase = true) == false,
+            slug = o.optNonBlankAny("slug") ?: appId,
+            name = o.optNonBlankAny("name") ?: appId,
+            version = o.optNonBlankAny("version") ?: "1.0.0",
+            description = o.optNonBlankAny("description") ?: listing?.optNonBlankAny("tagline").orEmpty(),
+            category = o.optNonBlankAny("category") ?: "utilities",
+            trustTier = o.optNonBlankAny("trustTier", "trust_tier") ?: "community",
+            distributionKind = distKind,
+            installCount = o.optLongAny("installCount", "install_count", default = 0L),
+            isInstalled = o.optBoolAny("is_installed", "isInstalled", default = false),
+            installedVersion = o.optNonBlankAny("installed_version", "installedVersion"),
+            hasUi = o.optBoolAny("hasUi", "has_ui", default = interactive?.optBoolAny("hasUi", "has_ui", default = true) ?: true),
+            swipeFeedEligible = o.optBoolAny("swipe_feed_eligible", "swipeFeedEligible", default = defaultSwipeEligible),
+            tourSupported = tour?.optBoolAny("supported", default = false) ?: false,
+            autoPlayTour = tour?.optBoolAny("autoPlayOnFeed", "auto_play_on_feed", default = false) ?: false,
+            controlsHint = interactive?.optNonBlankAny("controlsHint", "controls_hint")
+                ?: o.optNonBlankAny("controlsHint", "controls_hint"),
+            hostedLaunchUrl = hosted?.optNonBlankAny("launchUrl", "launch_url")
+                ?: o.optNonBlankAny("hostedLaunchUrl", "hosted_launch_url", "launchUrl", "launch_url"),
+            coverUrl = o.optNonBlankAny("cover_url", "coverUrl")
+                ?: hosted?.optNonBlankAny("iconUrl", "icon_url"),
+            publisherName = o.optNonBlankAny("publisherDisplayName", "publisher_display_name", "publisherUsername", "publisher_username"),
+            domainVerified = o.optBoolAny("domainVerified", "domain_verified", default = false),
+            sourceProtected = sourcePolicy?.optNonBlankAny("visibility")?.equals("open", ignoreCase = true) == false,
             paid = monetModel.isNotBlank() && monetModel != "free",
-            priceSummary = monetization?.optNonBlank("price_summary"),
+            priceSummary = monetization?.optNonBlankAny("priceSummary", "price_summary"),
+            allowedNavOrigins = allowedOrigins,
+            canonicalOrigin = canonical,
+            attributionText = hosted?.optNonBlankAny("attributionText", "attribution_text")
+                ?: o.optNonBlankAny("attributionText", "attribution_text"),
+            bridgeMode = bridgeMode,
+            assetKind = interactive?.optNonBlankAny("assetKind", "asset_kind")
+                ?: o.optNonBlankAny("assetKind", "asset_kind")
+                ?: if (isHosted) "web_game" else "ui_plugin",
+            renderEngine = interactive?.optNonBlankAny("renderEngine", "render_engine")
+                ?: o.optNonBlankAny("renderEngine", "render_engine")
+                ?: "dom",
+            hasAudio = interactive?.optBoolAny("hasAudio", "has_audio", default = false) ?: false,
+            reviewScore = reviewBadge?.optIntOrNullAny("overallScore", "overall_score"),
+            iconEmoji = o.optNonBlankAny("iconEmoji", "icon_emoji"),
         )
     }
 
@@ -588,27 +670,50 @@ internal object KernelParsers {
     }
 
     fun parsePluginLaunchInfo(o: JSONObject): PluginLaunchInfo {
-        val interactive = o.optJSONObject("interactive")
-        val tour = interactive?.optJSONObject("tour")
+        val interactive = o.optObjAny("interactive")
+        val tour = interactive?.optObjAny("tour")
         val l1Json = o.optJSONObject("l1_schema")?.toString()
             ?: o.optJSONObject("ui_schema")?.toString()
-            ?: o.optNonBlank("ui_schema_json")
+            ?: o.optNonBlankAny("ui_schema_json", "uiSchemaJson")
+        val distKind = o.optNonBlankAny("distribution_kind", "distributionKind") ?: "fappBundle"
+        val isHosted = distKind.equals("hostedUrl", ignoreCase = true) || distKind.equals("hosted_url", ignoreCase = true)
+        val bridgeInjection = o.optNonBlankAny("bridge_injection", "bridgeInjection")
+        val bridgeMode = o.optNonBlankAny("bridge_mode", "bridgeMode")
+            ?: bridgeInjection
+            ?: if (isHosted) "none" else "fabushi_host_v1"
+        val canonical = o.optNonBlankAny("canonical_origin", "canonicalOrigin")
+        val allowedOrigins = o.optArrAny("allowed_nav_origins", "allowedNavOrigins").toStringList()
+            .ifEmpty { listOfNotNull(canonical) }
         return PluginLaunchInfo(
-            appId = o.optString("app_id", ""),
-            name = o.optString("name", o.optString("app_id", "App")),
-            version = o.optString("version", "1.0.0"),
-            distributionKind = o.optString("distribution_kind", "fapp"),
-            launchUrl = o.optNonBlank("launch_url"),
-            baseOrigin = o.optNonBlank("base_origin"),
-            bridgeMode = o.optString("bridge_mode", "fabushi_host_v1"),
-            hasUi = o.optBoolean("has_ui", o.optBoolean("has_web_ui", true) || l1Json != null),
+            appId = o.optNonBlankAny("app_id", "appId").orEmpty(),
+            name = o.optNonBlankAny("name", "app_id", "appId") ?: "App",
+            version = o.optNonBlankAny("version") ?: "1.0.0",
+            distributionKind = distKind,
+            launchUrl = o.optNonBlankAny("launch_url", "launchUrl", "scene_url", "sceneUrl"),
+            baseOrigin = o.optNonBlankAny("base_origin", "baseOrigin"),
+            bridgeMode = bridgeMode,
+            hasUi = o.optBoolAny("has_ui", "hasUi", default = o.optBoolAny("has_web_ui", "hasWebUi", default = true) || l1Json != null),
             uiSchemaJson = l1Json,
-            controlsHint = o.optNonBlank("controls_hint") ?: interactive?.optNonBlank("controls_hint"),
-            tourSupported = o.optBoolean("tour_supported", tour?.optBoolean("supported", false) ?: false),
-            autoPlayTour = o.optBoolean("auto_play_tour", tour?.optBoolean("auto_play_on_feed", false) ?: false),
-            sourceProtected = o.optBoolean("source_protected", false),
-            companionBotUsername = o.optNonBlank("companion_bot_username"),
-            webMcpBridgeJs = o.optNonBlank("webmcp_bridge_js"),
+            controlsHint = o.optNonBlankAny("controls_hint", "controlsHint")
+                ?: interactive?.optNonBlankAny("controlsHint", "controls_hint"),
+            tourSupported = o.optBoolAny("tour_supported", "tourSupported", default = tour?.optBoolAny("supported", default = false) ?: false),
+            autoPlayTour = o.optBoolAny("auto_play_tour", "autoPlayTour", default = tour?.optBoolAny("autoPlayOnFeed", "auto_play_on_feed", default = false) ?: false),
+            sourceProtected = o.optBoolAny("source_protected", "sourceProtected", default = false),
+            companionBotUsername = o.optNonBlankAny("companion_bot_username", "companionBotUsername"),
+            webMcpBridgeJs = o.optNonBlankAny("webmcp_bridge_js", "webMcpBridgeJs"),
+            canonicalOrigin = canonical,
+            allowedNavOrigins = allowedOrigins,
+            bridgeInjection = bridgeInjection,
+            attributionText = o.optNonBlankAny("attribution_text", "attributionText"),
+            assetKind = o.optNonBlankAny("asset_kind", "assetKind")
+                ?: interactive?.optNonBlankAny("assetKind", "asset_kind")
+                ?: if (isHosted) "web_game" else "ui_plugin",
+            renderEngine = o.optNonBlankAny("render_engine", "renderEngine")
+                ?: interactive?.optNonBlankAny("renderEngine", "render_engine")
+                ?: "dom",
+            hasAudio = o.optBoolAny("has_audio", "hasAudio", default = interactive?.optBoolAny("hasAudio", "has_audio", default = false) ?: false),
+            coverUrl = o.optNonBlankAny("cover_url", "coverUrl"),
+            offlineMode = o.optBoolAny("offline_mode", "offlineMode", default = !isHosted),
         )
     }
 
@@ -627,30 +732,99 @@ internal object KernelParsers {
         webMcpBridgeJs = o.optNonBlank("webmcp_bridge_js"),
     )
 
-    fun parseSwipeFeedItem(o: JSONObject): SwipeFeedItem = SwipeFeedItem(
-        id = o.optString("id", ""),
-        sourceKind = o.optString("source_kind", "installed_plugin"),
-        appId = o.optNonBlank("app_id"),
-        sceneId = o.optNonBlank("scene_id"),
-        slug = o.optString("slug", ""),
-        title = o.optString("title", "场景"),
-        description = o.optString("description", ""),
-        version = o.optString("version", ""),
-        category = o.optString("category", "scene3d"),
-        distributionKind = o.optString("distribution_kind", "fapp"),
-        installed = o.optBoolean("installed", false),
-        launchUrl = o.optNonBlank("launch_url"),
-        tourSupported = o.optBoolean("tour_supported", false),
-        autoPlayTour = o.optBoolean("auto_play_tour", false),
-        controlsHint = o.optNonBlank("controls_hint"),
-        coverUrl = o.optNonBlank("cover_url"),
-        likeCount = o.optLong("like_count", 0L),
-        bookmarkCount = o.optLong("bookmark_count", 0L),
-        viewerLiked = o.optBoolean("viewer_liked", false),
-        viewerBookmarked = o.optBoolean("viewer_bookmarked", false),
-        authorName = o.optNonBlank("author_name"),
-        authorBotId = o.optLongOrNull("author_bot_id"),
-        companionBotUsername = o.optNonBlank("companion_bot_username"),
+    fun parseSwipeFeedItem(o: JSONObject): SwipeFeedItem {
+        val interactive = o.optObjAny("interactive")
+        val tour = interactive?.optObjAny("tour")
+        val hosted = o.optObjAny("hosted_web", "hostedWeb")
+        val sourceKind = o.optNonBlankAny("source_kind", "sourceKind") ?: "installed_plugin"
+        val distKind = o.optNonBlankAny("distribution_kind", "distributionKind") ?: "fappBundle"
+        val isHosted = sourceKind == "hosted_web_game" ||
+            distKind.equals("hostedUrl", ignoreCase = true) ||
+            distKind.equals("hosted_url", ignoreCase = true)
+        val canonical = o.optNonBlankAny("canonical_origin", "canonicalOrigin")
+            ?: hosted?.optNonBlankAny("canonicalOrigin", "canonical_origin")
+        val allowedOrigins = o.optArrAny("allowed_nav_origins", "allowedNavOrigins").toStringList()
+            .ifEmpty { hosted?.optArrAny("allowedNavOrigins", "allowed_nav_origins").toStringList() }
+            .ifEmpty { listOfNotNull(canonical) }
+        val bridgeMode = o.optNonBlankAny("bridge_mode", "bridgeMode", "bridge_injection", "bridgeInjection")
+            ?: hosted?.optNonBlankAny("bridgeInjection", "bridge_injection", "bridgeMode", "bridge_mode")
+            ?: if (isHosted) "none" else "fabushi_host_v1"
+        return SwipeFeedItem(
+            id = o.optString("id", ""),
+            sourceKind = sourceKind,
+            appId = o.optNonBlankAny("app_id", "appId"),
+            sceneId = o.optNonBlankAny("scene_id", "sceneId"),
+            slug = o.optString("slug", ""),
+            title = o.optString("title", "场景"),
+            description = o.optString("description", ""),
+            version = o.optString("version", ""),
+            category = o.optString("category", "scene3d"),
+            distributionKind = distKind,
+            installed = o.optBoolAny("installed", default = false),
+            launchUrl = o.optNonBlankAny("launch_url", "launchUrl", "hosted_launch_url", "hostedLaunchUrl")
+                ?: hosted?.optNonBlankAny("launchUrl", "launch_url"),
+            tourSupported = o.optBoolAny("tour_supported", "tourSupported", default = tour?.optBoolAny("supported", default = false) ?: false),
+            autoPlayTour = o.optBoolAny("auto_play_tour", "autoPlayTour", default = tour?.optBoolAny("autoPlayOnFeed", "auto_play_on_feed", default = false) ?: false),
+            controlsHint = o.optNonBlankAny("controls_hint", "controlsHint")
+                ?: interactive?.optNonBlankAny("controlsHint", "controls_hint"),
+            coverUrl = o.optNonBlankAny("cover_url", "coverUrl"),
+            likeCount = o.optLongAny("like_count", "likes_count", default = 0L),
+            bookmarkCount = o.optLongAny("bookmark_count", "bookmarks_count", default = 0L),
+            viewerLiked = o.optBoolAny("viewer_liked", "liked_by_me", default = false),
+            viewerBookmarked = o.optBoolAny("viewer_bookmarked", "bookmarked_by_me", default = false),
+            authorName = o.optNonBlankAny("author_name", "authorName"),
+            authorBotId = o.optLongOrNull("author_bot_id"),
+            companionBotUsername = o.optNonBlankAny("companion_bot_username", "companionBotUsername"),
+            assetKind = o.optNonBlankAny("asset_kind", "assetKind")
+                ?: interactive?.optNonBlankAny("assetKind", "asset_kind")
+                ?: if (isHosted) "web_game" else if (sourceKind == "code_scene") "scene3d" else "ui_plugin",
+            renderEngine = o.optNonBlankAny("render_engine", "renderEngine")
+                ?: interactive?.optNonBlankAny("renderEngine", "render_engine")
+                ?: "dom",
+            hasAudio = o.optBoolAny("has_audio", "hasAudio", default = interactive?.optBoolAny("hasAudio", "has_audio", default = false) ?: false),
+            allowedNavOrigins = allowedOrigins,
+            bridgeMode = bridgeMode,
+            attributionText = o.optNonBlankAny("attribution_text", "attributionText")
+                ?: hosted?.optNonBlankAny("attributionText", "attribution_text"),
+            canonicalOrigin = canonical,
+        )
+    }
+
+    fun parsePreparedSwipeItem(o: JSONObject): PreparedSwipeItem {
+        val distKind = o.optNonBlankAny("distribution_kind", "distributionKind") ?: "fappBundle"
+        val isHosted = distKind.equals("hostedUrl", ignoreCase = true) || distKind.equals("hosted_url", ignoreCase = true)
+        val canonical = o.optNonBlankAny("canonical_origin", "canonicalOrigin")
+        val allowedOrigins = o.optArrAny("allowed_nav_origins", "allowedNavOrigins").toStringList()
+            .ifEmpty { listOfNotNull(canonical) }
+        return PreparedSwipeItem(
+            appId = o.optNonBlankAny("app_id", "appId").orEmpty(),
+            version = o.optString("version", ""),
+            distributionKind = distKind,
+            launchUrl = o.optNonBlankAny("launch_url", "launchUrl", "scene_url", "sceneUrl"),
+            baseOrigin = o.optNonBlankAny("base_origin", "baseOrigin"),
+            bridgeMode = o.optNonBlankAny("bridge_mode", "bridgeMode", "bridge_injection", "bridgeInjection")
+                ?: if (isHosted) "none" else "fabushi_host_v1",
+            allowedNavOrigins = allowedOrigins,
+            canonicalOrigin = canonical,
+            attributionText = o.optNonBlankAny("attribution_text", "attributionText"),
+            hydratedEphemeral = o.optBoolAny("hydrated_ephemeral", "hydratedEphemeral", default = false),
+            tourSupported = o.optBoolAny("tour_supported", "tourSupported", default = false),
+            autoPlayTour = o.optBoolAny("auto_play_tour", "autoPlayTour", default = false),
+            controlsHint = o.optNonBlankAny("controls_hint", "controlsHint"),
+            assetKind = o.optNonBlankAny("asset_kind", "assetKind") ?: if (isHosted) "web_game" else "scene3d",
+            renderEngine = o.optNonBlankAny("render_engine", "renderEngine") ?: "dom",
+            hasAudio = o.optBoolAny("has_audio", "hasAudio", default = false),
+            coverUrl = o.optNonBlankAny("cover_url", "coverUrl"),
+        )
+    }
+
+    fun parsePersonalWebShortcut(o: JSONObject): PersonalWebShortcut = PersonalWebShortcut(
+        shortcutId = o.optNonBlankAny("shortcut_id", "shortcutId", "id").orEmpty(),
+        name = o.optNonBlankAny("name", "title") ?: o.optNonBlankAny("url").orEmpty(),
+        url = o.optNonBlankAny("url", "launch_url", "launchUrl").orEmpty(),
+        iconEmoji = o.optNonBlankAny("icon_emoji", "iconEmoji") ?: "🌐",
+        category = o.optNonBlankAny("category") ?: "web",
+        updatedAtMs = o.optLongAny("updated_at_ms", "updatedAtMs", default = 0L),
     )
 
     fun parseBotSoulDoc(o: JSONObject): BotSoulDoc = BotSoulDoc(
@@ -832,10 +1006,33 @@ internal object KernelParsers {
             showAlert = o.optBoolean("show_alert", false),
             url = o.optNonBlank("url"),
         )
-        "scene_bridge_event" -> HostEvent.SceneBridgeEvent(
-            sceneId = o.optString("scene_id", ""),
-            kind = o.optString("kind", ""),
-            payloadJson = o.optJSONObject("payload") ?: o,
+        "scene_bridge_event" -> {
+            val payload = o.optJSONObject("payload") ?: o
+            val slug = o.optNonBlankAny("slug", "scene_id", "sceneId")
+                ?: payload.optNonBlankAny("slug", "scene_id", "sceneId").orEmpty()
+            HostEvent.SceneBridgeEvent(
+                sceneId = slug,
+                kind = o.optString("kind", ""),
+                payloadJson = payload,
+                slug = slug,
+                detail = o.optNonBlankAny("detail") ?: payload.optNonBlankAny("detail"),
+                tourSupported = o.optBoolOrNullAny("tour_supported", "tourSupported"),
+                tourState = o.optNonBlankAny("tour_state", "tourState"),
+                tourElapsedSecs = o.optDoubleOrNullAny("tour_elapsed_secs", "tourElapsedSecs"),
+                tourDurationSecs = o.optDoubleOrNullAny("tour_duration_secs", "tourDurationSecs"),
+                capability = o.optNonBlankAny("capability"),
+                fps = o.optDoubleOrNullAny("fps"),
+                dprScale = o.optDoubleOrNullAny("dpr_scale", "dprScale"),
+                frameMs = o.optDoubleOrNullAny("frame_ms", "frameMs"),
+                drsScale = o.optDoubleOrNullAny("drs_scale", "drsScale"),
+                governorActive = o.optBoolOrNullAny("governor_active", "governorActive"),
+                bootMs = o.optDoubleOrNullAny("boot_ms", "bootMs"),
+            )
+        }
+        "plugin_shell_action" -> HostEvent.PluginShellAction(
+            appId = o.optNonBlankAny("app_id", "appId").orEmpty(),
+            method = o.optNonBlankAny("method").orEmpty(),
+            params = o.optJSONObject("params") ?: JSONObject(),
         )
         "ws_ack" -> HostEvent.WsAck(
             clientNonce = o.optLong("client_nonce", 0L),
@@ -852,6 +1049,75 @@ internal object KernelParsers {
 
 internal fun JSONObject.optNonBlank(key: String): String? =
     if (has(key) && !isNull(key)) optString(key, "").takeIf { it.isNotBlank() } else null
+
+internal fun JSONObject.optNonBlankAny(vararg keys: String): String? {
+    for (k in keys) {
+        val v = optNonBlank(k)
+        if (v != null) return v
+    }
+    return null
+}
+
+internal fun JSONObject.optBoolAny(vararg keys: String, default: Boolean = false): Boolean {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optBoolean(k, default)
+    }
+    return default
+}
+
+internal fun JSONObject.optBoolOrNullAny(vararg keys: String): Boolean? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optBoolean(k)
+    }
+    return null
+}
+
+internal fun JSONObject.optLongAny(vararg keys: String, default: Long = 0L): Long {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optLong(k, default)
+    }
+    return default
+}
+
+internal fun JSONObject.optIntAny(vararg keys: String, default: Int = 0): Int {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optInt(k, default)
+    }
+    return default
+}
+
+internal fun JSONObject.optIntOrNullAny(vararg keys: String): Int? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optInt(k)
+    }
+    return null
+}
+
+internal fun JSONObject.optDoubleOrNullAny(vararg keys: String): Double? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) {
+            val v = optDouble(k, Double.NaN)
+            if (!v.isNaN()) return v
+        }
+    }
+    return null
+}
+
+internal fun JSONObject.optObjAny(vararg keys: String): JSONObject? {
+    for (k in keys) {
+        val obj = optJSONObject(k)
+        if (obj != null) return obj
+    }
+    return null
+}
+
+internal fun JSONObject.optArrAny(vararg keys: String): JSONArray? {
+    for (k in keys) {
+        val arr = optJSONArray(k)
+        if (arr != null) return arr
+    }
+    return null
+}
 
 internal fun JSONObject.optLongOrNull(key: String): Long? =
     if (has(key) && !isNull(key)) optLong(key) else null

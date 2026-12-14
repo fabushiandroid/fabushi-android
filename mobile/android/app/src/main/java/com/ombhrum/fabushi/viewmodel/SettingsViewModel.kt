@@ -353,9 +353,15 @@ class SettingsViewModel(
         }
     }
 
-    fun startCheckout(kind: String, planId: String? = null, amountCents: Long? = null, onUrl: (String) -> Unit = {}) {
+    fun startCheckout(
+        kind: String,
+        planId: String? = null,
+        amountCents: Long? = null,
+        paymentRail: String? = null,
+        onUrl: (String) -> Unit = {},
+    ) {
         scope.launch {
-            client.billingCheckout(kind, planId, amountCents).onSuccess { url ->
+            client.billingCheckout(kind, planId, amountCents, paymentRail).onSuccess { url ->
                 if (url.isNotBlank()) onUrl(url)
             }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
         }

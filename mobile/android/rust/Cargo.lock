@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "bot-browser"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_harness"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_miniapp"
-version = "1.6.5"
+version = "1.6.7"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "cbc",
@@ -1837,9 +1837,10 @@ dependencies = [
 
 [[package]]
 name = "mahayana_android_host"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "base64 0.22.1",
  "browser-policy",
  "chrono",

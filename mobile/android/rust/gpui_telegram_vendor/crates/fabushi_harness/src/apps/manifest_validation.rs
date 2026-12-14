@@ -636,7 +636,15 @@ pub fn negotiate_capabilities(
 ) -> Result<NegotiatedCapabilities, ManifestError> {
     validate_manifest(manifest)?;
     check_host_api_compatibility(manifest, host_api_version)?;
-    if !manifest.platforms.contains(&platform) {
+    let is_web_portable_for_android = platform == AppPlatform::Android
+        && manifest
+            .entry
+            .web_index
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && (manifest.platforms.contains(&AppPlatform::Desktop)
+            || manifest.platforms.contains(&AppPlatform::Web));
+    if !manifest.platforms.contains(&platform) && !is_web_portable_for_android {
         return Err(ManifestError::UnsupportedPlatform {
             platform: platform.as_str().to_string(),
         });

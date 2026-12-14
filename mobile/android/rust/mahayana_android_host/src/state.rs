@@ -7,8 +7,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use fabushi_harness::activity::BotActivityStore;
 use fabushi_harness::apps::{
     AppPlatform, AppStorageStore, FabushiAppInstaller, FabushiEntitlementStore,
-    FabushiHostedAppInstaller, FappVerificationPolicy, HostBridgeDispatcher,
-    verifying_key_from_hex,
+    FabushiHostedAppInstaller, FappVerificationPolicy, HostAuthPaymentDelegate,
+    HostBridgeDispatcher, verifying_key_from_hex,
 };
 use fabushi_harness::scenes::LocalSceneRuntimeServer;
 use fabushi_harness::storage::FabushiStateDb;
@@ -38,6 +38,7 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use crate::auth_payments::AndroidHostAuthPaymentDelegate;
 use crate::events::EventRingBuffer;
 
 const SPLIT_KEY_AUTH_VERIFIER_INFO: &[u8] = b"gpui-telegram/auth-verifier/v2";
@@ -367,6 +368,7 @@ pub struct AndroidHost {
     pub hosted_installer: Arc<FabushiHostedAppInstaller>,
     pub plugin_storage: Arc<AppStorageStore>,
     pub plugin_bridge: Arc<HostBridgeDispatcher>,
+    pub auth_payment_delegate: Arc<AndroidHostAuthPaymentDelegate>,
     pub plugin_policy: RwLock<FappVerificationPolicy>,
     pub entitlement_store: Arc<FabushiEntitlementStore>,
     pub activity_store: Arc<BotActivityStore>,
@@ -419,11 +421,25 @@ impl AndroidHost {
             AppStorageStore::open(root.join("app_storage.db"), state.device_id.clone())
                 .map_err(|e| HostError::internal(format!("Failed opening AppStorageStore: {e}")))?,
         );
+        let entitlement_store = Arc::new(
+            FabushiEntitlementStore::open(&apps_dir)
+                .map_err(|e| HostError::internal(format!("Failed opening FabushiEntitlementStore: {e}")))?,
+        );
         let plugin_bridge = Arc::new(HostBridgeDispatcher::new(
             Arc::clone(&plugin_installer),
             Arc::clone(&plugin_storage),
             AppPlatform::Android,
         ));
+        plugin_bridge.set_host_server_url(Some(state.server_url.clone()));
+        plugin_bridge.set_entitlement_store(Some(Arc::clone(&entitlement_store)));
+        let auth_payment_delegate = Arc::new(AndroidHostAuthPaymentDelegate::new(
+            Arc::clone(&client),
+            Arc::clone(&entitlement_store),
+        ));
+        plugin_bridge.set_auth_payment_delegate(Some(
+            Arc::clone(&auth_payment_delegate) as Arc<dyn HostAuthPaymentDelegate>,
+        ));
+
         let mut plugin_policy = FappVerificationPolicy::default();
         plugin_policy.allow_self_signed_community = true;
         if let Ok(vk) = verifying_key_from_hex(&fabushi_miniapp::flagship_builtin_public_key_hex()) {
@@ -431,10 +447,6 @@ impl AndroidHost {
                 .trusted_public_keys
                 .insert(fabushi_miniapp::flagship_fapp::FLAGSHIP_BUILTIN_KEY_ID.to_string(), vk);
         }
-        let entitlement_store = Arc::new(
-            FabushiEntitlementStore::open(&apps_dir)
-                .map_err(|e| HostError::internal(format!("Failed opening FabushiEntitlementStore: {e}")))?,
-        );
         let harness_db = Arc::new(
             FabushiStateDb::open(root.join("harness_state.db"))
                 .map_err(|e| HostError::internal(format!("Failed opening FabushiStateDb: {e}")))?,
@@ -458,6 +470,7 @@ impl AndroidHost {
             hosted_installer,
             plugin_storage,
             plugin_bridge,
+            auth_payment_delegate,
             plugin_policy: RwLock::new(plugin_policy),
             entitlement_store,
             activity_store,
@@ -497,6 +510,12 @@ impl AndroidHost {
         }
         let next = Self::build_client(&self.app_data_dir, state)?;
         *self.client.write() = next.clone();
+        self.auth_payment_delegate.set_client(Arc::clone(&next));
+        self.plugin_bridge
+            .set_host_server_url(Some(state.server_url.clone()));
+        if let Some(srv) = self.scene_server.lock().as_ref() {
+            srv.set_extra_connect_origins(vec![state.server_url.clone()]);
+        }
         self.spawn_ws_bridge();
         Ok(next)
     }

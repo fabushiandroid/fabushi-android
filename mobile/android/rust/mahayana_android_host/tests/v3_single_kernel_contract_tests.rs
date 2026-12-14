@@ -797,13 +797,14 @@ fn v310_flagship_auto_seed_loopback_http_and_offline_fabushi_bot_launch() {
     let dir = tempfile::tempdir().unwrap();
     let host = AndroidHost::new(dir.path(), true).unwrap();
 
-    // 1. feature.info reports Desktop v2.60.2 @ 938bb75bf9
+    // 1. feature.info reports Desktop v2.64.0 @ 0f16b0e117
     let info = dispatch(&host, "feature.info", json!({}));
     assert_eq!(info["ok"], true);
-    assert_eq!(info["data"]["desktop_kernel_version"], "2.60.2");
-    assert_eq!(info["data"]["desktop_kernel_commit"], "938bb75bf9");
+    assert_eq!(info["data"]["runtime_version"], "3.2.0-test");
+    assert_eq!(info["data"]["desktop_kernel_version"], "2.64.0");
+    assert_eq!(info["data"]["desktop_kernel_commit"], "0f16b0e117");
 
-    // 2. Global Dharma v1.6.5 flagship is auto-seeded out of the box
+    // 2. Global Dharma v1.6.7 flagship is auto-seeded out of the box
     let installed = dispatch(&host, "plugins.listInstalled", json!({}));
     assert_eq!(installed["ok"], true);
     let plugins = installed["data"]["plugins"].as_array().unwrap();
@@ -811,6 +812,7 @@ fn v310_flagship_auto_seed_loopback_http_and_offline_fabushi_bot_launch() {
         .iter()
         .find(|p| p["app_id"] == "com.fabushi.global-dharma")
         .expect("com.fabushi.global-dharma must be auto-seeded");
+    assert_eq!(flagship["version"], "1.6.7");
     assert_eq!(flagship["enabled"], true);
     assert_eq!(flagship["swipe_feed_eligible"], true);
 
@@ -1093,5 +1095,685 @@ fn v310_swipe_feed_guest_marketplace_activity_timeline_keep_awake_and_wal_checkp
     assert_eq!(wal["ok"], true);
     assert_eq!(wal["data"]["checkpointed"], true);
 }
+
+fn start_mock_raw_server<F>(handler: F) -> String
+where
+    F: Fn(&str, &str) -> (u16, String, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw loopback");
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req_head = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let (status, content_type, extra_headers, body) = handler(method, path);
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Error",
+            };
+            let mut head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in extra_headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn v320_global_dharma_v167_server_base_url_csp_shell_actions_auth_delegate_and_approve_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // 1. Flagship Global Dharma v1.6.7 is installed with v1.6.7 sutrasDesc boot fix in app.js
+    let asset = host
+        .plugin_installer
+        .resolve_verified_asset("com.fabushi.global-dharma", "ui/web/app.js")
+        .expect("resolve global-dharma ui/web/app.js");
+    let app_js = String::from_utf8_lossy(&asset.bytes);
+    assert!(
+        app_js.contains("const sutrasDesc = CANONICAL_SUTRAS.join('、');"),
+        "Global Dharma v1.6.7 must contain sutrasDesc pre-boot fix"
+    );
+
+    // 2. host.getContext returns canonical default serverBaseUrl
+    let ctx_resp = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "ctx-1",
+                "method": "host.getContext",
+                "params": {}
+            }
+        }),
+    );
+    assert_eq!(ctx_resp["ok"], true, "dispatchHostRpc failed: {ctx_resp}");
+    assert_eq!(ctx_resp["data"]["ok"], true);
+    assert_eq!(
+        ctx_resp["data"]["result"]["serverBaseUrl"],
+        "https://connect.ombhrum.com"
+    );
+
+    // 3. auth.setEndpoint updates BOTH host.getContext serverBaseUrl AND loopback CSP connect-src/img-src
+    let custom_ep = dispatch(
+        &host,
+        "auth.setEndpoint",
+        json!({ "server_url": "https://custom.fabushi.example" }),
+    );
+    assert_eq!(custom_ep["ok"], true);
+
+    let ctx_resp2 = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "ctx-2",
+                "method": "host.getContext",
+                "params": {}
+            }
+        }),
+    );
+    assert_eq!(
+        ctx_resp2["data"]["result"]["serverBaseUrl"],
+        "https://custom.fabushi.example"
+    );
+
+    let launch = dispatch(
+        &host,
+        "plugins.launchInfo",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "interaction_mode": "interactive",
+            "auto_tour": false,
+            "dpr": "turbo"
+        }),
+    );
+    assert_eq!(launch["ok"], true, "launchInfo failed: {launch}");
+    assert_eq!(launch["data"]["distribution_kind"], "fappBundle");
+    assert_eq!(launch["data"]["bridge_mode"], "fabushi_host_v1");
+    let launch_url = launch["data"]["launch_url"].as_str().unwrap();
+    assert!(launch_url.contains("dpr=turbo"), "expected dpr=turbo in {launch_url}");
+
+    let csp = host.runtime.block_on(async {
+        let resp = reqwest::get(launch_url).await.expect("GET loopback index");
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    });
+    assert!(
+        csp.contains("https://custom.fabushi.example"),
+        "custom server origin must be merged into loopback CSP: {csp}"
+    );
+
+    // 4. Shell actions queued by ui.toast are drained into HostEvent `plugin_shell_action`
+    let _ = dispatch(&host, "sync.pollEvents", json!({ "cursor": 0 }));
+    let toast_rpc = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "toast-1",
+                "method": "ui.toast",
+                "params": { "message": "法布施功德圆满" }
+            }
+        }),
+    );
+    assert_eq!(toast_rpc["data"]["ok"], true);
+
+    // Also test loopback POST /s/<token>/fapp-rpc/com.fabushi.global-dharma shell draining
+    let rpc_url = {
+        let srv = mahayana_app_host::plugins::ensure_scene_server(&host).unwrap();
+        format!("{}/s/{}/fapp-rpc/com.fabushi.global-dharma", srv.base_url(), srv.token())
+    };
+    host.runtime.block_on(async {
+        let resp = reqwest::Client::new()
+            .post(&rpc_url)
+            .json(&json!({
+                "protocol": "fabushi.host.v1",
+                "id": "toast-2",
+                "appId": "com.fabushi.global-dharma",
+                "method": "ui.toast",
+                "params": { "message": "Loopback Toast" }
+            }))
+            .send()
+            .await
+            .expect("POST fapp-rpc");
+        assert_eq!(resp.status().as_u16(), 200);
+    });
+
+    let polled = dispatch(&host, "sync.pollEvents", json!({ "cursor": 0 }));
+    let events = polled["data"]["events"].as_array().unwrap();
+    let shell_toasts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "plugin_shell_action" && e["method"] == "ui.toast")
+        .collect();
+    assert!(
+        shell_toasts.len() >= 2,
+        "expected >=2 drained plugin_shell_action ui.toast events, got {shell_toasts:?}"
+    );
+    assert_eq!(shell_toasts[0]["app_id"], "com.fabushi.global-dharma");
+
+    // 5. AndroidHostAuthPaymentDelegate is attached (guest fails closed with PERMISSION_DENIED, NOT CAPABILITY_UNSUPPORTED)
+    let auth_init = dispatch(
+        &host,
+        "plugins.dispatchHostRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "request": {
+                "protocol": "fabushi.host.v1",
+                "id": "auth-1",
+                "method": "auth.getInitData",
+                "params": {}
+            }
+        }),
+    );
+    assert_eq!(auth_init["ok"], true);
+    assert_eq!(auth_init["data"]["ok"], false);
+    assert_eq!(
+        auth_init["data"]["error"]["kind"],
+        "PERMISSION_DENIED",
+        "delegate must be wired and fail closed with PERMISSION_DENIED in guest mode: {auth_init}"
+    );
+
+    // 6. plugins.approveOnceRpc issues canonical single-use approval digest
+    let approve = dispatch(
+        &host,
+        "plugins.approveOnceRpc",
+        json!({
+            "app_id": "com.fabushi.global-dharma",
+            "method": "ui.openExternal",
+            "params": { "url": "https://connect.ombhrum.com/" }
+        }),
+    );
+    assert_eq!(approve["ok"], true, "approveOnceRpc failed: {approve}");
+    assert_eq!(approve["data"]["approved"], true);
+    assert!(!approve["data"]["digest"].as_str().unwrap_or("").is_empty());
+}
+
+#[test]
+fn v320_hosted_installer_launch_info_and_android_web_entry_portability() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // 1. HostedUrl app (`web.thirdparty.com.sarvakosa`) installs into hosted_installer and launches cleanly (no 404!)
+    let hosted_manifest: fabushi_harness::apps::FabushiAppManifestV1 = serde_json::from_value(json!({
+        "schema": "fabushi.app/v1",
+        "id": "web.thirdparty.com.sarvakosa",
+        "slug": "sarvakosa-com",
+        "name": "梵音宝典",
+        "version": "1.0.0",
+        "description": "梵文陀罗尼资料库",
+        "author": { "name": "Sarvakosa" },
+        "category": "reference",
+        "trustTier": "community",
+        "distributionKind": "hostedUrl",
+        "platforms": ["desktop", "ios", "android", "web"],
+        "minHostApi": "1.0.0",
+        "entry": {},
+        "hostedWeb": {
+            "launchUrl": "https://sarvakosa.com/",
+            "canonicalOrigin": "https://sarvakosa.com",
+            "allowedNavOrigins": ["https://sarvakosa.com"],
+            "ownershipMode": "thirdPartyDirectory",
+            "attributionText": "Third-party website hosted at sarvakosa.com",
+            "iconUrl": "https://sarvakosa.com/favicon.svg",
+            "bridgeInjection": "none"
+        },
+        "capabilities": { "required": [], "optional": [] },
+        "network": { "allowHosts": [] }
+    }))
+    .expect("parse hosted manifest");
+
+    host.hosted_installer
+        .install_or_update(&hosted_manifest, false)
+        .expect("install hostedUrl app");
+
+    let launch = dispatch(
+        &host,
+        "plugins.launchInfo",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa" }),
+    );
+    assert_eq!(launch["ok"], true, "HostedUrl plugins.launchInfo failed: {launch}");
+    assert_eq!(launch["data"]["distribution_kind"], "hostedUrl");
+    assert_eq!(launch["data"]["launch_url"], "https://sarvakosa.com/");
+    assert_eq!(launch["data"]["canonical_origin"], "https://sarvakosa.com");
+    assert_eq!(launch["data"]["bridge_mode"], "none");
+    assert_eq!(launch["data"]["webmcp_bridge_js"], "");
+    assert_eq!(
+        launch["data"]["allowed_nav_origins"],
+        json!(["https://sarvakosa.com"])
+    );
+
+    // 2. Pure web-entry `.fapp` declaring `platforms: ["desktop"]` ONLY installs cleanly on Android
+    let (sk, _vk) = fabushi_harness::apps::package::generate_ed25519_keypair().unwrap();
+    let desktop_web_manifest: fabushi_harness::apps::FabushiAppManifestV1 = serde_json::from_value(json!({
+        "schema": "fabushi.app/v1",
+        "id": "community.showcase.desktop-web-world",
+        "slug": "desktop-web-world",
+        "name": "Desktop Web World",
+        "version": "1.0.0",
+        "description": "Pure WebGL2 3D world declaring desktop platform only",
+        "author": { "name": "Showcase Studio" },
+        "category": "entertainment",
+        "trustTier": "community",
+        "platforms": ["desktop"],
+        "minHostApi": "1.0.0",
+        "entry": { "webIndex": "ui/web/index.html" },
+        "capabilities": { "required": [], "optional": [] },
+        "network": { "allowHosts": [] }
+    }))
+    .unwrap();
+    let mut builder = fabushi_harness::apps::package::FappPackageBuilder::new(desktop_web_manifest).unwrap();
+    builder
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><body><canvas id='c'></canvas></body></html>".to_vec(),
+        )
+        .unwrap();
+    let signed_web = builder.build_signed(&sk, "dev-key-1").unwrap();
+    let web_path = dir.path().join("desktop-web-world.fapp");
+    std::fs::write(&web_path, &signed_web).unwrap();
+
+    let inst_ok = dispatch(
+        &host,
+        "plugins.installArchive",
+        json!({ "file_path": web_path.to_str().unwrap(), "approved_diff": true }),
+    );
+    assert_eq!(inst_ok["ok"], true, "web-entry desktop .fapp must install on Android: {inst_ok}");
+    assert_eq!(inst_ok["data"]["plugin"]["requires_desktop_scripts"], false);
+
+    // 3. Headless desktop-only `.fapp` (NO web_index) MUST still fail closed with UnsupportedPlatform!
+    let headless_manifest: fabushi_harness::apps::FabushiAppManifestV1 = serde_json::from_value(json!({
+        "schema": "fabushi.app/v1",
+        "id": "community.showcase.desktop-headless-only",
+        "slug": "desktop-headless-only",
+        "name": "Desktop Headless Only",
+        "version": "1.0.0",
+        "description": "Headless plugin without web UI",
+        "author": { "name": "Showcase Studio" },
+        "category": "developer",
+        "trustTier": "community",
+        "platforms": ["desktop"],
+        "minHostApi": "1.0.0",
+        "entry": { "uiSchema": "ui/schema.json" },
+        "capabilities": { "required": [], "optional": [] },
+        "network": { "allowHosts": [] }
+    }))
+    .unwrap();
+    let mut h_builder = fabushi_harness::apps::package::FappPackageBuilder::new(headless_manifest).unwrap();
+    h_builder
+        .add_file("ui/schema.json", b"{\"version\":1,\"root\":{\"type\":\"text\",\"text\":\"hi\"}}".to_vec())
+        .unwrap();
+    let signed_headless = h_builder.build_signed(&sk, "dev-key-1").unwrap();
+    let headless_path = dir.path().join("desktop-headless.fapp");
+    std::fs::write(&headless_path, &signed_headless).unwrap();
+
+    let inst_fail = dispatch(
+        &host,
+        "plugins.installArchive",
+        json!({ "file_path": headless_path.to_str().unwrap(), "approved_diff": true }),
+    );
+    assert_eq!(inst_fail["ok"], false, "headless desktop-only .fapp must still fail closed on Android");
+    assert!(
+        inst_fail["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("android"),
+        "expected UnsupportedPlatform android error: {inst_fail}"
+    );
+}
+
+#[test]
+fn v320_swipe_prepare_item_ephemeral_hydration_scene_bundle_first_frame_and_threejs_addons() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+
+    // Build a signed community 3D `.fapp` declaring `platforms: ["desktop"]` ONLY
+    let (sk, _vk) = fabushi_harness::apps::package::generate_ed25519_keypair().unwrap();
+    let scene_manifest: fabushi_harness::apps::FabushiAppManifestV1 = serde_json::from_value(json!({
+        "schema": "fabushi.app/v1",
+        "id": "community.showcase.crystal-orbit",
+        "slug": "crystal-orbit",
+        "name": "Crystal Orbit 3D",
+        "version": "1.0.0",
+        "description": "3D Three.js scene",
+        "author": { "name": "Showcase Studio" },
+        "category": "entertainment",
+        "trustTier": "community",
+        "platforms": ["desktop"],
+        "minHostApi": "1.0.0",
+        "entry": { "webIndex": "ui/web/index.html" },
+        "interactive": {
+            "hasUi": true,
+            "swipeFeedEligible": true,
+            "assetKind": "scene3d",
+            "renderEngine": "three_js",
+            "controlsHint": "Drag to orbit",
+            "tour": {
+                "supported": true,
+                "autoPlayOnFeed": true,
+                "mode": "director_api"
+            }
+        },
+        "capabilities": { "required": [], "optional": [] },
+        "network": { "allowHosts": [] }
+    }))
+    .unwrap();
+    let mut builder = fabushi_harness::apps::package::FappPackageBuilder::new(scene_manifest.clone()).unwrap();
+    builder
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><head><title>Crystal Orbit</title></head><body><canvas></canvas><script>new OrbitControls();</script></body></html>".to_vec(),
+        )
+        .unwrap();
+    let fapp_bytes = builder.build_signed(&sk, "dev-key-orbit").unwrap();
+    let fapp_sha = fabushi_harness::apps::package::sha256_hex(&fapp_bytes);
+
+    let fapp_bytes_arc = Arc::new(fapp_bytes);
+    let fapp_sha_clone = fapp_sha.clone();
+    let manifest_json = serde_json::to_value(&scene_manifest).unwrap();
+    let mock_url = start_mock_raw_server(move |_method, path| {
+        if path == "/api/v1/status" {
+            return (
+                200,
+                "application/json".into(),
+                vec![],
+                br#"{"status":"healthy","version":"2.64.0"}"#.to_vec(),
+            );
+        }
+        if path.starts_with("/api/v1/fabushi/apps/catalog/community.showcase.crystal-orbit") {
+            let body = serde_json::to_vec(&json!({
+                "id": "community.showcase.crystal-orbit",
+                "slug": "crystal-orbit",
+                "name": "Crystal Orbit 3D",
+                "version": "1.0.0",
+                "description": "3D Three.js scene",
+                "category": "entertainment",
+                "trustTier": "community",
+                "platforms": ["desktop"],
+                "sha256": fapp_sha_clone,
+                "downloadUrl": "/api/v1/fabushi/apps/packages/community.showcase.crystal-orbit/1.0.0.zip",
+                "installCount": 0,
+                "distributionKind": "fappBundle",
+                "hasUi": true,
+                "interactive": manifest_json["interactive"],
+                "manifest": manifest_json
+            }))
+            .unwrap();
+            return (200, "application/json".into(), vec![], body);
+        }
+        if path.starts_with("/api/v1/fabushi/apps/packages/community.showcase.crystal-orbit/1.0.0") {
+            return (
+                200,
+                "application/zip".into(),
+                vec![
+                    ("X-Fabushi-Package-Sha256".into(), fapp_sha_clone.clone()),
+                    ("ETag".into(), format!("\"{fapp_sha_clone}\"")),
+                ],
+                (*fapp_bytes_arc).clone(),
+            );
+        }
+        if path == "/api/v1/fabushi/scenes/sc_demo_1/bundle" {
+            return (
+                200,
+                "text/html; charset=utf-8".into(),
+                vec![],
+                b"<!doctype html><html><body><canvas></canvas><script>console.log('scene');</script></body></html>".to_vec(),
+            );
+        }
+        (404, "application/json".into(), vec![], br#"{"error":"not_found"}"#.to_vec())
+    });
+
+    let ep = dispatch(&host, "auth.setEndpoint", json!({ "server_url": mock_url }));
+    assert_eq!(ep["ok"], true);
+
+    // 1. scenes.prepareSwipeItem hydrates `platforms: ["desktop"]` .fapp ephemerally with ZERO plugin_installer mutation!
+    let prep = dispatch(
+        &host,
+        "scenes.prepareSwipeItem",
+        json!({
+            "app_id": "community.showcase.crystal-orbit",
+            "version": "1.0.0",
+            "sha256": fapp_sha,
+            "interaction": "browse",
+            "autoplay_tour": true,
+            "dpr": "extreme"
+        }),
+    );
+    assert_eq!(prep["ok"], true, "prepareSwipeItem failed: {prep}");
+    assert_eq!(prep["data"]["hydrated_ephemeral"], true);
+    assert_eq!(prep["data"]["distribution_kind"], "fappBundle");
+    assert_eq!(prep["data"]["tour_supported"], true);
+    assert_eq!(prep["data"]["auto_play_tour"], true);
+    assert_eq!(prep["data"]["launch_url"], prep["data"]["scene_url"]);
+    assert!(
+        host.plugin_installer
+            .get_installed("community.showcase.crystal-orbit")
+            .is_none(),
+        "ephemeral swipe hydration must NOT pollute plugin_installer"
+    );
+
+    let swipe_url = prep["data"]["launch_url"].as_str().unwrap();
+    let html = host.runtime.block_on(async {
+        let resp = reqwest::get(swipe_url).await.expect("GET hydrated swipe HTML");
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.text().await.unwrap()
+    });
+    assert!(
+        html.contains("__FABUSHI_WEBGL_GOVERNOR__") && html.contains("__FABUSHI_SCENE_HOST__"),
+        "hydrated swipe HTML must inject WebGL2 Governor and Scene Host bridge"
+    );
+    assert!(
+        host.app_data_dir.join("cache").join("scenes").exists()
+            && host.app_data_dir.join("cache").join("scenes_prepared").exists(),
+        "Android-writable scene disk caches must exist under app_data_dir"
+    );
+
+    // 2. scenes.getBundle returns BOTH `scene_url` and `launch_url`
+    let bundle = dispatch(
+        &host,
+        "scenes.getBundle",
+        json!({ "scene_id": "sc_demo_1", "slug": "demo-wave" }),
+    );
+    assert_eq!(bundle["ok"], true, "scenes.getBundle failed: {bundle}");
+    assert_eq!(bundle["data"]["scene_url"], bundle["data"]["launch_url"]);
+    assert!(bundle["data"]["launch_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+
+    // 3. Three.js r180 newly synced addons (`ConvexGeometry.js` & `ConvexHull.js`) serve HTTP 200
+    let srv = mahayana_app_host::plugins::ensure_scene_server(&host).unwrap();
+    host.runtime.block_on(async {
+        for rel in [
+            "examples/jsm/geometries/ConvexGeometry.js",
+            "examples/jsm/math/ConvexHull.js",
+        ] {
+            let u = format!("{}/s/{}/vendor/three@0.180.0/{rel}", srv.base_url(), srv.token());
+            let resp = reqwest::get(&u).await.expect("GET three.js addon");
+            assert_eq!(resp.status().as_u16(), 200, "missing Three.js addon {rel}");
+            let js = resp.text().await.unwrap();
+            assert!(js.len() > 200, "empty Three.js addon {rel}");
+        }
+    });
+
+    // 4. FirstFrameReady event emits BOTH `slug` and `scene_id` plus FPS/DPR/capability telemetry
+    let events_url = format!("{}/s/{}/events", srv.base_url(), srv.token());
+    host.runtime.block_on(async {
+        let resp = reqwest::Client::new()
+            .post(&events_url)
+            .json(&json!({
+                "slug": "crystal-orbit",
+                "kind": "first_frame_ready",
+                "detail": "rendered",
+                "fps": 60,
+                "dpr_scale": 0.85,
+                "capability": "interactive_3d",
+                "frame_ms": 16.2,
+                "drs_scale": 0.9,
+                "governor_active": true
+            }))
+            .send()
+            .await
+            .expect("POST first_frame_ready");
+        assert_eq!(resp.status().as_u16(), 204);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    });
+
+    let polled = dispatch(&host, "sync.pollEvents", json!({ "cursor": 0 }));
+    let evs = polled["data"]["events"].as_array().unwrap();
+    let ffr = evs
+        .iter()
+        .find(|e| e["type"] == "scene_bridge_event" && e["kind"] == "first_frame_ready")
+        .expect("expected first_frame_ready scene_bridge_event");
+    assert_eq!(ffr["slug"], "crystal-orbit");
+    assert_eq!(ffr["scene_id"], "crystal-orbit");
+    assert_eq!(ffr["fps"], 60);
+    assert_eq!(ffr["capability"], "interactive_3d");
+    assert_eq!(ffr["governor_active"], true);
+}
+
+#[test]
+fn v320_hosted_set_enabled_prepare_swipe_metadata_and_moderation_report_aliases() {
+    use gpui_telegram_proto::moderation_contracts::{ModerationContentDomain, ReportReasonCategory};
+    use mahayana_app_host::plugins::parse_moderation_report_request;
+
+    // 1. moderation.report accepts BOTH canonical proto strings AND legacy shorthand aliases
+    let r_canon = parse_moderation_report_request(&json!({
+        "domain": "mini_app",
+        "target_id": "com.fabushi.global-dharma",
+        "reason_category": "spam_or_low_quality",
+        "reason_detail": "test detail"
+    }))
+    .expect("canonical moderation report must parse");
+    assert_eq!(r_canon.domain, ModerationContentDomain::MiniApp);
+    assert_eq!(r_canon.reason_category, ReportReasonCategory::SpamOrLowQuality);
+    assert_eq!(r_canon.reason_detail, "test detail");
+
+    let r_alias = parse_moderation_report_request(&json!({
+        "domain": "fapp_app",
+        "target_id": "io.fabushi.showcase.world-slices-xl-sonnet",
+        "reason_category": "nsfw",
+        "detail": "legacy alias"
+    }))
+    .expect("legacy alias moderation report must parse");
+    assert_eq!(r_alias.domain, ModerationContentDomain::MiniApp);
+    assert_eq!(r_alias.reason_category, ReportReasonCategory::NsfwOrViolence);
+    assert_eq!(r_alias.reason_detail, "legacy alias");
+
+    let r_spam = parse_moderation_report_request(&json!({
+        "domain": "code_scene",
+        "target_id": "sc_1",
+        "reason_category": "spam"
+    }))
+    .expect("code_scene + spam must parse");
+    assert_eq!(r_spam.domain, ModerationContentDomain::CodeScene);
+    assert_eq!(r_spam.reason_category, ReportReasonCategory::SpamOrLowQuality);
+
+    // 2. plugins.setEnabled toggles installed HostedUrl app AND scenes.prepareSwipeItem returns canonical_origin + attribution_text
+    let dir = tempfile::tempdir().unwrap();
+    let host = AndroidHost::new(dir.path(), true).unwrap();
+    let hosted_manifest: fabushi_harness::apps::FabushiAppManifestV1 = serde_json::from_value(json!({
+        "schema": "fabushi.app/v1",
+        "id": "web.thirdparty.com.sarvakosa",
+        "slug": "sarvakosa-com",
+        "name": "梵音宝典",
+        "version": "1.0.0",
+        "description": "梵文陀罗尼资料库",
+        "author": { "name": "Sarvakosa" },
+        "category": "reference",
+        "trustTier": "community",
+        "distributionKind": "hostedUrl",
+        "platforms": ["desktop", "android", "web"],
+        "minHostApi": "1.0.0",
+        "entry": {},
+        "hostedWeb": {
+            "launchUrl": "https://sarvakosa.com/",
+            "canonicalOrigin": "https://sarvakosa.com",
+            "allowedNavOrigins": ["https://sarvakosa.com"],
+            "ownershipMode": "thirdPartyDirectory",
+            "attributionText": "Third-party website hosted at sarvakosa.com",
+            "iconUrl": "https://sarvakosa.com/favicon.svg",
+            "bridgeInjection": "none"
+        },
+        "capabilities": { "required": [], "optional": [] },
+        "network": { "allowHosts": [] }
+    }))
+    .unwrap();
+    host.hosted_installer
+        .install_or_update(&hosted_manifest, false)
+        .unwrap();
+
+    let prep_hosted = dispatch(
+        &host,
+        "scenes.prepareSwipeItem",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa" }),
+    );
+    assert_eq!(prep_hosted["ok"], true, "prepareSwipeItem hostedUrl failed: {prep_hosted}");
+    assert_eq!(prep_hosted["data"]["canonical_origin"], "https://sarvakosa.com");
+    assert_eq!(
+        prep_hosted["data"]["attribution_text"],
+        "Third-party website hosted at sarvakosa.com"
+    );
+
+    let dis = dispatch(
+        &host,
+        "plugins.setEnabled",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa", "enabled": false }),
+    );
+    assert_eq!(dis["ok"], true, "plugins.setEnabled disable hostedUrl failed: {dis}");
+    assert_eq!(dis["data"]["plugin"]["enabled"], false);
+    assert_eq!(dis["data"]["plugin"]["status"], "disabled");
+
+    let launch_dis = dispatch(
+        &host,
+        "plugins.launchInfo",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa" }),
+    );
+    assert_eq!(launch_dis["ok"], false);
+    assert_eq!(launch_dis["error"]["code"], "plugin_disabled");
+
+    let reen = dispatch(
+        &host,
+        "plugins.setEnabled",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa", "enabled": true }),
+    );
+    assert_eq!(reen["ok"], true, "plugins.setEnabled reenable hostedUrl failed: {reen}");
+    assert_eq!(reen["data"]["plugin"]["enabled"], true);
+
+    let launch_ok = dispatch(
+        &host,
+        "plugins.launchInfo",
+        json!({ "app_id": "web.thirdparty.com.sarvakosa" }),
+    );
+    assert_eq!(launch_ok["ok"], true);
+}
+
+
 
 

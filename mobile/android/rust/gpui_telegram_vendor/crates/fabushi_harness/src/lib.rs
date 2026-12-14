@@ -8,6 +8,7 @@
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
 pub mod activity;
+pub mod activity_recovery;
 pub mod activity_topics;
 pub mod apps;
 pub mod atomic_io;
@@ -27,6 +28,7 @@ pub mod miniapp;
 pub mod moderation;
 pub mod opencode_ops;
 pub mod point_and_chat;
+pub mod proactive;
 pub mod runtime_downloads;
 pub mod scenes;
 pub mod scheduler;
@@ -40,6 +42,7 @@ pub mod vault;
 pub mod web_search;
 pub mod workflows;
 pub mod workspace;
+pub mod world_engine;
 
 #[cfg(test)]
 mod perf_proof_tests;
@@ -145,6 +148,7 @@ pub use activity::{
     BotActivityKind, BotActivityRecord, BotActivityStatus, BotActivityStore,
     RecordBotActivityInput,
 };
+pub use activity_recovery::{repair_raw_wakeup_topic_title, sanitize_settled_activity_summary};
 pub use activity_topics::{
     BotActivityTopicRecord, BotActivityTopicThread, UpsertBotActivityTopicInput,
     derive_topic_title_from_prompt, group_ungrouped_events_into_topics,
@@ -257,6 +261,22 @@ pub use point_and_chat::{
     MAX_HARNESS_ATTACHED_REGIONS, MAX_HARNESS_SCREEN_TEXT_BYTES, POINT_AND_CHAT_CONFIG_REL_PATH,
     PointAndChatHarnessConfig, PointAndChatRegionContext, build_point_and_chat_structured_context,
 };
+pub use proactive::{
+    BudgetLedgerRow, ButlerMomentArchetype, ButlerMomentDraft, ButlerMomentUpsertOutcome,
+    CommitmentKind, CommitmentStatus, CreateCommitmentInput, DEFAULT_CHECK_INTERVAL_SECS,
+    DEFAULT_MAX_CHECKS, DeliveryChannel, DeliveryGateDecision, DeliveryGateInput, DreamingReport,
+    EvaluationReport, FabushiProactiveService, InterventionAction, MAX_ACTIVE_COMMITMENTS_PER_BOT,
+    MAX_ALLOWED_CHECKS, MAX_CONSECUTIVE_FAILURES, MIN_CHECK_INTERVAL_SECS, OccurrenceKind,
+    PROACTIVE_DREAMING_JOB_ID, PROACTIVE_JOB_PREFIX, PROACTIVE_TICK_JOB_ID, PROACTIVE_TOOL_NAMES,
+    PROACTIVE_TOOL_SCENE_NAME, ProactiveBudgetSnapshot, ProactiveCheckRun, ProactiveCommitment,
+    ProactiveError, ProactiveEvent, ProactiveFeedbackKind, ProactiveProbeBackend,
+    ProactiveSchedulerExecutor, ProactiveStore, ProactiveToolContext, ProactiveToolSpec,
+    ProactiveTurnDecision, ProactiveTurnExecutor, ProactiveTurnRequest, ProbeOutcome,
+    Tier0ProbeKind, Tier0ProbeSpec, UpdateCommitmentPatch, compute_next_backoff_secs,
+    day_key_for_policy, evaluate_delivery_gate, execute_proactive_tool, is_proactive_tool,
+    is_quiet_hours_active, proactive_tool_specs, register_proactive_tools_into_catalog,
+    run_tier0_probe,
+};
 pub use runtime_core::HarnessTurnFence;
 pub use scenes::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, ParsedSceneToolCall,
@@ -287,6 +307,9 @@ pub use security::http_client::{
     SafeHttpClient, SafePublicDnsResolver, is_desktop_tun_fake_ip_allowed,
     is_safe_resolved_ip_for_host, is_tun_fake_ip_v4, read_body_bounded,
     set_desktop_tun_fake_ip_allowed,
+};
+pub use security::http_download::{
+    DEFAULT_DOWNLOAD_HTTP_TIMEOUT_SECS, SafeDownloadFileResult, stream_response_to_writer_bounded,
 };
 pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
@@ -348,6 +371,16 @@ pub use workflows::{
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,
     WorktreeEntry,
+};
+pub use world_engine::{
+    CameraKeyframe, CameraPose, DistillError, DistillResult, DrsPidController, FbWorldArchive,
+    GaussianSplatChunk, GovernorProfile, MeshletChunk, MeshletCullResult, NativeWorldSession,
+    NativeWorldStats, RadianceCell, RawGaussianInput, RawTriangleMesh, RecommendedGovernorTier,
+    RenderedWorldFrame, ScenePerfProfile, SceneSnapshotMeta, ShaderArchiveSection,
+    ShaderBackendKind, ShaderKernelKind, SpatialRadianceCache, WorldCacheTelemetry,
+    WorldEngineStore, WorldFormatError, WorldHeader, WorldStoreConfig, WorldStoreError,
+    distill_fapp_bytes, distill_fapp_dir, distill_mesh_and_splats, profile_scene_html,
+    spacewarp_reproject,
 };
 
 #[cfg(test)]

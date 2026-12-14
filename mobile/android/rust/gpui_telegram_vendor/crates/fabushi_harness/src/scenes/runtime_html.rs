@@ -1,19 +1,86 @@
-//! Runtime HTML preparation, version-agnostic offline Three.js r180 + addons vendor URL
-//! rewriting, video-stage HTML wrapper, and injection of the unified Fabushi Scene Host &
-//! Auto-Tour bridge (`window.__FABUSHI_SCENE_HOST__`).
+//! Runtime HTML preparation, fast-path offline Three.js r180 + addons vendor URL rewriting,
+//! video-stage HTML wrapper, and single-pass injection of the preload shim + unified Fabushi
+//! Scene Host & Auto-Tour bridge (`window.__FABUSHI_SCENE_HOST__`).
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use crate::apps::package::sha256_hex;
+
 use super::tour_bridge::{
-    SceneHostBridgeConfig, build_runtime_preload_shim_script, build_scene_host_bridge_script,
+    SceneDprMode, SceneHostBridgeConfig, build_runtime_preload_shim_script_with_options,
+    build_scene_host_bridge_script,
 };
+
+/// Exact 32-byte ASCII sentinel substituted for the 128-bit hex loopback token when persisting
+/// prepared HTML / rewritten JS to L2 disk cache, patched back in-place in O(K) nanoseconds.
+pub(super) const PREPARED_TOKEN_PLACEHOLDER: &str = "FABUSHITOKEN00000000000000000000";
+const PREPARED_PIPELINE_EPOCH: &str = "fprep-v2";
+
+/// Returns the default version-salted runtime cache epoch tied to the WebGL2 Governor & shim.
+pub(super) fn default_runtime_cache_epoch() -> String {
+    format!("{PREPARED_PIPELINE_EPOCH}:{}", super::WEBGL_GOVERNOR_CACHE_EPOCH)
+}
+
+/// Returns a compact 8-hex digest of `epoch` for strong ETag epoch salting.
+pub(super) fn epoch_etag_tag(epoch: &str) -> String {
+    let full = sha256_hex(epoch.as_bytes());
+    full[..8].to_string()
+}
+
+/// Returns `true` when `token` matches the 32-byte ASCII hex CSPRNG loopback token format.
+pub(super) fn is_patchable_session_token(token: &str) -> bool {
+    token.len() == PREPARED_TOKEN_PLACEHOLDER.len()
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Finds every byte offset of [`PREPARED_TOKEN_PLACEHOLDER`] inside `haystack`.
+pub(super) fn find_placeholder_offsets(haystack: &str) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(8);
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(PREPARED_TOKEN_PLACEHOLDER) {
+        let pos = cursor + rel;
+        if let Ok(off) = u32::try_from(pos) {
+            offsets.push(off);
+        }
+        cursor = pos + PREPARED_TOKEN_PLACEHOLDER.len();
+    }
+    offsets
+}
+
+/// Patches every recorded placeholder slot in `buf` with `session_token` in-place (O(K) ns).
+/// Returns `false` fail-closed if any offset is out of bounds or does not match the placeholder.
+pub(super) fn patch_token_offsets_in_place(
+    buf: &mut [u8],
+    offsets: &[u32],
+    session_token: &str,
+) -> bool {
+    if !is_patchable_session_token(session_token) {
+        return false;
+    }
+    let needle = PREPARED_TOKEN_PLACEHOLDER.as_bytes();
+    let tok_bytes = session_token.as_bytes();
+    for &off in offsets {
+        let start = off as usize;
+        let end = start.saturating_add(needle.len());
+        if end > buf.len() || &buf[start..end] != needle {
+            return false;
+        }
+    }
+    for &off in offsets {
+        let start = off as usize;
+        buf[start..start + tok_bytes.len()].copy_from_slice(tok_bytes);
+    }
+    true
+}
 
 /// Determines whether wheel/scroll gestures over the live WebView stage switch vertical
 /// Douyin items (`Browse`) or pass straight into the interactive scene (`Explore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneInteractionMode {
-    /// Default Douyin-style swipe/scroll browsing: vertical wheel & Up/Down keys switch items.
+    /// Default Douyin-style swipe/scroll browsing: vertical wheel switches items.
     #[default]
     Browse,
     /// Full interactive exploration: drag/wheel/keyboard pass straight through to the scene.
@@ -51,7 +118,39 @@ pub(super) fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usi
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    (0..=h.len() - n.len()).find(|&idx| h[idx..idx + n.len()].eq_ignore_ascii_case(n))
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let end = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the byte offset immediately after `<head>` or `<head ...>` so preload shims execute
+/// prior to any `<script>` inside `<head>`.
+fn find_head_open_end(haystack: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = find_ascii_ignore_case(&haystack[from..], "<head") {
+        let idx = from + rel;
+        let after = idx + 5;
+        if after < bytes.len()
+            && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace() || bytes[after] == b'/')
+        {
+            if let Some(gt_rel) = haystack[after..].find('>') {
+                return Some(after + gt_rel + 1);
+            }
+            return None;
+        }
+        from = after;
+    }
+    None
 }
 
 /// Finds the byte offset of the last ASCII-case-insensitive occurrence of `needle` in `haystack`.
@@ -61,9 +160,20 @@ pub(super) fn rfind_ascii_ignore_case(haystack: &str, needle: &str) -> Option<us
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    (0..=h.len() - n.len())
-        .rev()
-        .find(|&idx| h[idx..idx + n.len()].eq_ignore_ascii_case(n))
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let mut i = h.len() - n.len();
+    loop {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
 }
 
 fn is_version_byte(b: u8) -> bool {
@@ -80,43 +190,55 @@ fn is_unscoped_url_start(bytes: &[u8], pos: usize) -> bool {
     !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'/' | b'.'))
 }
 
-/// Rewrites ANY version of Three.js CDN URLs (`cdn.jsdelivr.net/npm/three@<ver>/...`,
-/// `unpkg.com/three@<ver>/...`, `esm.sh/three@<ver>`) AND canonical `/vendor/three@0.180.0/...`
-/// paths (module, core, and `examples/jsm/` addons) to the capability-scoped loopback vendor
-/// prefix derived from `vendor_three_url`.
-pub fn rewrite_threejs_vendor_urls(raw: &str, vendor_three_url: &str) -> String {
+/// Zero-copy fast-path Three.js vendor URL rewriter using substring jumps instead of char-by-char
+/// scanning. Returns `Cow::Borrowed` immediately when no Three.js CDN/vendor URLs exist.
+pub fn rewrite_threejs_vendor_urls_cow<'a>(raw: &'a str, vendor_three_url: &str) -> Cow<'a, str> {
     let trimmed = vendor_three_url.trim();
-    if trimmed.is_empty() {
-        return raw.to_string();
+    if trimmed.is_empty()
+        || (!raw.contains("three@") && !raw.contains("/api/v1/fabushi/scenes/vendor/"))
+    {
+        return Cow::Borrowed(raw);
     }
     let Some((vendor_dir, _)) = trimmed.rsplit_once('/') else {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     };
     let vendor_core_url = format!("{vendor_dir}/three.core.min.js");
     let vendor_addons_prefix = format!("{vendor_dir}/examples/jsm/");
     let vendor_examples_prefix = format!("{vendor_dir}/examples/");
 
+    const MARKERS: &[&str] = &[
+        "https://cdn.jsdelivr.net/npm/three@",
+        "https://unpkg.com/three@",
+        "https://esm.sh/three@",
+        "/vendor/three@0.180.0/",
+        "/api/v1/fabushi/scenes/vendor/",
+    ];
+
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len() + 64);
-    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut cursor = 0usize;
 
-    while i < bytes.len() {
-        let rest = &raw[i..];
-
-        // 1. Version-agnostic jsDelivr / unpkg Three.js module, core, and examples/jsm URLs.
-        let cdn_prefix_len = if rest.starts_with("https://cdn.jsdelivr.net/npm/three@") {
-            Some("https://cdn.jsdelivr.net/npm/three@".len())
-        } else if rest.starts_with("https://unpkg.com/three@") {
-            Some("https://unpkg.com/three@".len())
-        } else {
-            None
+    while cursor < bytes.len() {
+        let Some((match_pos, marker)) = MARKERS
+            .iter()
+            .filter_map(|&m| raw[cursor..].find(m).map(|rel| (cursor + rel, m)))
+            .min_by_key(|&(pos, _)| pos)
+        else {
+            break;
         };
-        if let Some(plen) = cdn_prefix_len {
-            let mut v_end = i + plen;
+
+        let rest = &raw[match_pos..];
+        let mut replacement: Option<(usize, &str)> = None;
+
+        if marker == "https://cdn.jsdelivr.net/npm/three@" || marker == "https://unpkg.com/three@"
+        {
+            let v_start = match_pos + marker.len();
+            let mut v_end = v_start;
             while v_end < bytes.len() && is_version_byte(bytes[v_end]) {
                 v_end += 1;
             }
-            if v_end > i + plen {
+            if v_end > v_start {
                 let after_ver = &raw[v_end..];
                 let matched = [
                     ("/build/three.module.min.js", trimmed),
@@ -128,99 +250,156 @@ pub fn rewrite_threejs_vendor_urls(raw: &str, vendor_three_url: &str) -> String 
                 ]
                 .into_iter()
                 .find(|(suffix, _)| after_ver.starts_with(suffix));
-                if let Some((suffix, replacement)) = matched {
-                    out.push_str(replacement);
-                    i = v_end + suffix.len();
-                    continue;
+                if let Some((suffix, repl)) = matched {
+                    replacement = Some((v_end + suffix.len(), repl));
                 }
             }
-        }
-
-        // 2. Exact quoted esm.sh root imports (`"https://esm.sh/three@<ver>"`).
-        if (bytes[i] == b'"' || bytes[i] == b'\'') && rest[1..].starts_with("https://esm.sh/three@")
-        {
-            let quote = bytes[i] as char;
-            let v_start = i + 1 + "https://esm.sh/three@".len();
-            let mut v_end = v_start;
-            while v_end < bytes.len() && is_version_byte(bytes[v_end]) {
-                v_end += 1;
+        } else if marker == "https://esm.sh/three@" {
+            if match_pos > 0 && (bytes[match_pos - 1] == b'"' || bytes[match_pos - 1] == b'\'') {
+                let quote = bytes[match_pos - 1];
+                let v_start = match_pos + marker.len();
+                let mut v_end = v_start;
+                while v_end < bytes.len() && is_version_byte(bytes[v_end]) {
+                    v_end += 1;
+                }
+                if v_end > v_start && v_end < bytes.len() && bytes[v_end] == quote {
+                    replacement = Some((v_end, trimmed));
+                }
             }
-            if v_end > v_start && v_end < bytes.len() && bytes[v_end] == bytes[i] {
-                out.push(quote);
-                out.push_str(trimmed);
-                out.push(quote);
-                i = v_end + 1;
-                continue;
-            }
-        }
-
-        // 3. Canonical unscoped `/vendor/three@0.180.0/...` & legacy `/api/v1/fabushi/scenes/vendor/...`.
-        if bytes[i] == b'/' && is_unscoped_url_start(bytes, i) {
+        } else if is_unscoped_url_start(bytes, match_pos) {
             let matched = [
                 ("/vendor/three@0.180.0/build/three.module.min.js", trimmed),
                 ("/vendor/three@0.180.0/build/three.module.js", trimmed),
                 ("/vendor/three@0.180.0/three.module.min.js", trimmed),
                 ("/vendor/three@0.180.0/three.module.js", trimmed),
-                (
-                    "/vendor/three@0.180.0/build/three.core.min.js",
-                    vendor_core_url.as_str(),
-                ),
-                (
-                    "/vendor/three@0.180.0/build/three.core.js",
-                    vendor_core_url.as_str(),
-                ),
-                (
-                    "/vendor/three@0.180.0/three.core.min.js",
-                    vendor_core_url.as_str(),
-                ),
-                (
-                    "/vendor/three@0.180.0/three.core.js",
-                    vendor_core_url.as_str(),
-                ),
-                (
-                    "/vendor/three@0.180.0/examples/jsm/",
-                    vendor_addons_prefix.as_str(),
-                ),
-                (
-                    "/vendor/three@0.180.0/addons/",
-                    vendor_addons_prefix.as_str(),
-                ),
+                ("/vendor/three@0.180.0/build/three.core.min.js", vendor_core_url.as_str()),
+                ("/vendor/three@0.180.0/build/three.core.js", vendor_core_url.as_str()),
+                ("/vendor/three@0.180.0/three.core.min.js", vendor_core_url.as_str()),
+                ("/vendor/three@0.180.0/three.core.js", vendor_core_url.as_str()),
+                ("/vendor/three@0.180.0/examples/jsm/", vendor_addons_prefix.as_str()),
+                ("/vendor/three@0.180.0/addons/", vendor_addons_prefix.as_str()),
                 ("/api/v1/fabushi/scenes/vendor/three.module.min.js", trimmed),
                 ("/api/v1/fabushi/scenes/vendor/three.module.js", trimmed),
-                (
-                    "/api/v1/fabushi/scenes/vendor/three.core.min.js",
-                    vendor_core_url.as_str(),
-                ),
-                (
-                    "/api/v1/fabushi/scenes/vendor/three.core.js",
-                    vendor_core_url.as_str(),
-                ),
+                ("/api/v1/fabushi/scenes/vendor/three.core.min.js", vendor_core_url.as_str()),
+                ("/api/v1/fabushi/scenes/vendor/three.core.js", vendor_core_url.as_str()),
             ]
             .into_iter()
             .find(|(prefix, _)| rest.starts_with(prefix));
-
-            if let Some((prefix, replacement)) = matched {
-                out.push_str(replacement);
-                i += prefix.len();
-                continue;
+            if let Some((prefix, repl)) = matched {
+                replacement = Some((match_pos + prefix.len(), repl));
             }
         }
 
-        // Advance cleanly by one UTF-8 character.
-        let ch = rest.chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+        if let Some((end_pos, repl)) = replacement {
+            let buf = out.get_or_insert_with(|| String::with_capacity(raw.len() + 128));
+            buf.push_str(&raw[copied_until..match_pos]);
+            buf.push_str(repl);
+            copied_until = end_pos;
+            cursor = end_pos;
+        } else {
+            cursor = match_pos + marker.len();
+        }
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&raw[copied_until..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(raw),
+    }
 }
 
-/// Prepares an HTML scene or `.fapp` entrypoint for sandboxed loopback execution:
-/// 1. Rewrites all Three.js CDN/canonical vendor URLs (module, core, and `examples/jsm/*`) to the
-///    capability-scoped loopback vendor route.
-/// 2. Injects the early `AudioContext`/RAF preload shim (and any optional `head_inject` script such
-///    as `.fapp` `__FABUSHI_ASSET_URL__`/`__FABUSHI_HOST_BRIDGE__`) before `</head>`.
-/// 3. Injects the unified Auto-Tour Detection & Seamless Interactive Takeover bridge
+/// Rewrites ANY version of Three.js CDN URLs (`cdn.jsdelivr.net/npm/three@<ver>/...`,
+/// `unpkg.com/three@<ver>/...`, `esm.sh/three@<ver>`) AND canonical `/vendor/three@0.180.0/...`
+/// paths (module, core, and `examples/jsm/` addons) to the capability-scoped loopback vendor
+/// prefix derived from `vendor_three_url`.
+pub fn rewrite_threejs_vendor_urls(raw: &str, vendor_three_url: &str) -> String {
+    rewrite_threejs_vendor_urls_cow(raw, vendor_three_url).into_owned()
+}
+
+/// Pre-scanned scene HTML holding the Three.js-rewritten document and exact `<head>` / `</body>`
+/// splice offsets so multiple runtime variants (e.g. `preload=1` and `preload=0`) can be generated
+/// in one pass without re-scanning multi-megabyte HTML bundles.
+pub(super) struct PreScannedSceneHtml<'a> {
+    rewritten: Cow<'a, str>,
+    head_insert_pos: Option<usize>,
+    tail_insert_pos: usize,
+}
+
+impl<'a> PreScannedSceneHtml<'a> {
+    pub(super) fn scan(raw_html: &'a str, vendor_three_url: &str, has_extra_head: bool) -> Self {
+        let rewritten = rewrite_threejs_vendor_urls_cow(raw_html, vendor_three_url);
+        let html: &str = rewritten.as_ref();
+        let head_insert_pos = find_head_open_end(html)
+            .or_else(|| find_ascii_ignore_case(html, "</head>"))
+            .or_else(|| find_ascii_ignore_case(html, "<body"))
+            .or_else(|| has_extra_head.then_some(0usize));
+        let tail_insert_pos = rfind_ascii_ignore_case(html, "</body>")
+            .or_else(|| rfind_ascii_ignore_case(html, "</html>"))
+            .unwrap_or(html.len());
+        Self {
+            rewritten,
+            head_insert_pos,
+            tail_insert_pos,
+        }
+    }
+
+    pub(super) fn render_variant(
+        &self,
+        head_inject: Option<&str>,
+        bridge_cfg: &SceneHostBridgeConfig<'_>,
+    ) -> String {
+        let html: &str = self.rewritten.as_ref();
+        let preload_shim = build_runtime_preload_shim_script_with_options(
+            bridge_cfg.initial_muted,
+            bridge_cfg.dpr_mode,
+            bridge_cfg.preload,
+        );
+        let extra_head = head_inject.filter(|s| !s.trim().is_empty());
+        let mut head_payload =
+            String::with_capacity(preload_shim.len() + extra_head.map_or(0, |s| s.len() + 2));
+        if let Some(extra) = extra_head {
+            head_payload.push_str(extra);
+            head_payload.push('\n');
+        }
+        head_payload.push_str(&preload_shim);
+        head_payload.push('\n');
+
+        let host_bridge = build_scene_host_bridge_script(bridge_cfg);
+        let tail_insert_pos = self.tail_insert_pos;
+        let mut out =
+            String::with_capacity(html.len() + head_payload.len() + host_bridge.len() + 4);
+        if let Some(hpos) = self.head_insert_pos {
+            if hpos <= tail_insert_pos {
+                out.push_str(&html[..hpos]);
+                out.push_str(&head_payload);
+                out.push_str(&html[hpos..tail_insert_pos]);
+                out.push_str(&host_bridge);
+                out.push_str(&html[tail_insert_pos..]);
+            } else {
+                out.push_str(&html[..tail_insert_pos]);
+                out.push_str(&head_payload);
+                out.push_str(&host_bridge);
+                out.push_str(&html[tail_insert_pos..]);
+            }
+        } else {
+            out.push_str(&html[..tail_insert_pos]);
+            out.push_str(&head_payload);
+            out.push_str(&host_bridge);
+            out.push_str(&html[tail_insert_pos..]);
+        }
+        out
+    }
+}
+
+/// Prepares an HTML scene or `.fapp` entrypoint for sandboxed loopback execution in a single
+/// linear allocation pass:
+/// 1. Fast-path rewrites Three.js CDN/canonical vendor URLs to the loopback vendor route.
+/// 2. Injects the configured preload shim (`AudioContext`/DPR/`rAF`/`performance.now`) plus
+///    optional `head_inject` (`__FABUSHI_ASSET_URL__`/`__FABUSHI_HOST_BRIDGE__`) immediately
+///    after `<head>` so it runs before any scene/game scripts.
+/// 3. Injects the unified Auto-Tour / Keyboard Takeover / Preload Self-Freeze bridge
 ///    (`window.__FABUSHI_SCENE_HOST__`) before `</body>` / `</html>`.
 pub fn prepare_scene_html_with_options(
     raw_html: &str,
@@ -228,63 +407,25 @@ pub fn prepare_scene_html_with_options(
     head_inject: Option<&str>,
     bridge_cfg: &SceneHostBridgeConfig<'_>,
 ) -> String {
-    let mut html = rewrite_threejs_vendor_urls(raw_html, vendor_three_url);
-    let preload_shim = build_runtime_preload_shim_script();
-
-    let mut head_payload = String::new();
-    if let Some(extra) = head_inject.filter(|s| !s.trim().is_empty()) {
-        head_payload.push_str(extra);
-        head_payload.push('\n');
-    }
-    head_payload.push_str(preload_shim);
-
-    let mut preload_inserted_in_head = false;
-    if let Some(idx) = find_ascii_ignore_case(&html, "</head>") {
-        html.insert_str(idx, &head_payload);
-        preload_inserted_in_head = true;
-    } else if let Some(extra) = head_inject.filter(|s| !s.trim().is_empty()) {
-        if let Some(idx) = find_ascii_ignore_case(&html, "<body") {
-            html.insert_str(idx, &head_payload);
-            preload_inserted_in_head = true;
-        } else {
-            let mut combined = String::with_capacity(extra.len() + preload_shim.len() + html.len() + 2);
-            combined.push_str(&head_payload);
-            combined.push('\n');
-            combined.push_str(&html);
-            html = combined;
-            preload_inserted_in_head = true;
-        }
-    }
-
-    let mut tail_bridge = String::new();
-    if !preload_inserted_in_head {
-        tail_bridge.push_str(preload_shim);
-        tail_bridge.push('\n');
-    }
-    tail_bridge.push_str(&build_scene_host_bridge_script(bridge_cfg));
-
-    if let Some(idx) = rfind_ascii_ignore_case(&html, "</body>") {
-        html.insert_str(idx, &tail_bridge);
-    } else if let Some(idx) = rfind_ascii_ignore_case(&html, "</html>") {
-        html.insert_str(idx, &tail_bridge);
-    } else {
-        html.push_str(&tail_bridge);
-    }
-    html
+    let extra_head = head_inject.filter(|s| !s.trim().is_empty());
+    let scanned = PreScannedSceneHtml::scan(raw_html, vendor_three_url, extra_head.is_some());
+    scanned.render_variant(extra_head, bridge_cfg)
 }
 
-/// Rewrites known external/relative Three.js module, core, and addon URLs to the local
-/// capability-scoped loopback vendor bundle, and injects the non-invasive
-/// `window.__FABUSHI_SCENE_HOST__` bridge for vertical swipe gestures, auto-tour playback,
-/// seamless canvas takeover, readiness telemetry, and cross-platform command dispatch.
-pub fn prepare_scene_html_for_runtime(
+/// Prepares a registered scene HTML document with full playback, mute, preload, and DPR options.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_scene_html_for_runtime_with_options(
     raw_html: &str,
     vendor_three_url: &str,
     events_url: &str,
     scene_slug: &str,
     autoplay: bool,
     interaction_mode: SceneInteractionMode,
+    initial_muted: bool,
+    preload: bool,
+    dpr_mode: SceneDprMode,
 ) -> String {
+    let capability = super::fapp_serve_helpers::detect_scene_runtime_capability(raw_html, None);
     prepare_scene_html_with_options(
         raw_html,
         vendor_three_url,
@@ -295,7 +436,36 @@ pub fn prepare_scene_html_for_runtime(
             autoplay_tour: autoplay,
             interaction_mode,
             tour_hint: None,
+            is_playable_game: capability == super::fapp_serve_helpers::SceneRuntimeCapability::KeyboardGame,
+            initial_muted,
+            preload,
+            dpr_mode,
+            capability,
         },
+    )
+}
+
+/// Rewrites known external/relative Three.js module, core, and addon URLs to the local
+/// capability-scoped loopback vendor bundle, and injects the non-invasive
+/// `window.__FABUSHI_SCENE_HOST__` bridge.
+pub fn prepare_scene_html_for_runtime(
+    raw_html: &str,
+    vendor_three_url: &str,
+    events_url: &str,
+    scene_slug: &str,
+    autoplay: bool,
+    interaction_mode: SceneInteractionMode,
+) -> String {
+    prepare_scene_html_for_runtime_with_options(
+        raw_html,
+        vendor_three_url,
+        events_url,
+        scene_slug,
+        autoplay,
+        interaction_mode,
+        false,
+        false,
+        SceneDprMode::Auto,
     )
 }
 
@@ -351,6 +521,126 @@ pub fn render_video_stage_html(
     )
 }
 
+pub(super) struct DiskTemplatePayload {
+    pub template_bytes: Vec<u8>,
+    pub token_offsets: Vec<u32>,
+    pub csp: String,
+}
+
+pub(super) struct PreparedHtmlOutput {
+    pub cached: super::fapp_cache::CachedPreparedHtml,
+    pub disk_template: Option<DiskTemplatePayload>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_fapp_html_etag(
+    prefix: &str,
+    sha256: &str,
+    epoch_tag: &str,
+    interaction_mode: SceneInteractionMode,
+    autoplay_tour: bool,
+    muted: bool,
+    preload: bool,
+    dpr: SceneDprMode,
+) -> String {
+    format!(
+        "\"{prefix}-{}-{}-{}-{}-{}-{}-{}\"",
+        &sha256[..sha256.len().min(16)],
+        epoch_tag,
+        interaction_mode.as_str(),
+        u8::from(autoplay_tour),
+        u8::from(muted),
+        u8::from(preload),
+        dpr.as_str(),
+    )
+}
+
+pub(super) fn finalize_prepared_html(
+    prepared: String,
+    session_token: &str,
+    used_placeholder: bool,
+    etag: String,
+    csp: String,
+) -> PreparedHtmlOutput {
+    use axum::body::Bytes;
+    use super::fapp_cache::CachedPreparedHtml;
+
+    if used_placeholder {
+        let offsets = find_placeholder_offsets(&prepared);
+        let template_bytes = prepared.into_bytes();
+        let mut live_bytes = template_bytes.clone();
+        if patch_token_offsets_in_place(&mut live_bytes, &offsets, session_token) {
+            return PreparedHtmlOutput {
+                cached: CachedPreparedHtml::new(Bytes::from(live_bytes), etag, csp.clone()),
+                disk_template: Some(DiskTemplatePayload {
+                    template_bytes,
+                    token_offsets: offsets,
+                    csp,
+                }),
+            };
+        }
+        let fallback = String::from_utf8_lossy(&template_bytes)
+            .replace(PREPARED_TOKEN_PLACEHOLDER, session_token);
+        return PreparedHtmlOutput {
+            cached: CachedPreparedHtml::new(Bytes::from(fallback.into_bytes()), etag, csp),
+            disk_template: None,
+        };
+    }
+    PreparedHtmlOutput {
+        cached: CachedPreparedHtml::new(Bytes::from(prepared.into_bytes()), etag, csp),
+        disk_template: None,
+    }
+}
+
+pub(super) struct RewrittenJsResult {
+    pub live_bytes: axum::body::Bytes,
+    pub did_rewrite: bool,
+    pub disk_template: Option<(Vec<u8>, Vec<u32>)>,
+}
+
+pub(super) fn rewrite_js_vendor_if_needed(
+    raw_bytes: axum::body::Bytes,
+    session_token: &str,
+    want_disk_template: bool,
+) -> RewrittenJsResult {
+    use axum::body::Bytes;
+
+    if let Ok(js_str) = std::str::from_utf8(&raw_bytes)
+        && (js_str.contains("three@") || js_str.contains("/api/v1/fabushi/scenes/vendor/"))
+    {
+        let use_placeholder = want_disk_template
+            && is_patchable_session_token(session_token)
+            && !js_str.contains(PREPARED_TOKEN_PLACEHOLDER);
+        let active_tok = if use_placeholder { PREPARED_TOKEN_PLACEHOLDER } else { session_token };
+        let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+        if let Cow::Owned(rewritten) = rewrite_threejs_vendor_urls_cow(js_str, &vendor_url) {
+            if use_placeholder {
+                let offsets = find_placeholder_offsets(&rewritten);
+                let tpl = rewritten.into_bytes();
+                let mut live = tpl.clone();
+                if patch_token_offsets_in_place(&mut live, &offsets, session_token) {
+                    return RewrittenJsResult {
+                        live_bytes: Bytes::from(live),
+                        did_rewrite: true,
+                        disk_template: Some((tpl, offsets)),
+                    };
+                }
+            } else {
+                return RewrittenJsResult {
+                    live_bytes: Bytes::from(rewritten.into_bytes()),
+                    did_rewrite: true,
+                    disk_template: None,
+                };
+            }
+        }
+    }
+    RewrittenJsResult {
+        live_bytes: raw_bytes,
+        did_rewrite: false,
+        disk_template: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,9 +675,12 @@ mod tests {
         assert!(out.contains("unhandledrejection"));
         assert!(out.contains("webglcontextlost"));
 
+        // Preload shim MUST be injected right after <HEAD> (before importmap/head scripts and </HEAD>).
+        let head_open_end = out.find("<HEAD>").unwrap() + "<HEAD>".len();
         let shim_pos = out.find("window.__FABUSHI_RUNTIME_SHIM__").unwrap();
+        let importmap_pos = out.find("importmap").unwrap();
         let head_close_pos = out.find("</HEAD>").unwrap();
-        assert!(shim_pos < head_close_pos);
+        assert!(shim_pos > head_open_end && shim_pos < importmap_pos && shim_pos < head_close_pos);
 
         let script_pos = out.find("window.__FABUSHI_SCENE_HOST__").unwrap();
         let body_close_pos = out.rfind("</BODY>").unwrap();
@@ -434,5 +727,26 @@ mod tests {
         assert!(out.contains("Wave Garden &lt;4:5&gt;"));
         assert!(out.contains("window.__FABUSHI_SCENE_HOST__"));
     }
-}
 
+    #[test]
+    fn prepare_places_early_command_queue_before_body_even_without_head() {
+        let no_head = "<!doctype html><html><body><script>window.booted=true;</script></body></html>";
+        let out = prepare_scene_html_for_runtime_with_options(
+            no_head,
+            "/s/tok/vendor/three@0.180.0/three.module.js",
+            "/s/tok/events",
+            "no-head-scene",
+            true,
+            SceneInteractionMode::Browse,
+            true,
+            true,
+            SceneDprMode::Auto,
+        );
+        let shim_pos = out.find("window.__FABUSHI_CMD_QUEUE__").unwrap();
+        let body_script_pos = out.find("window.booted=true;").unwrap();
+        let full_bridge_pos = out.rfind("window.__FABUSHI_SCENE_HOST__ = hostApi").unwrap();
+        let body_close_pos = out.rfind("</body>").unwrap();
+        assert!(shim_pos < body_script_pos, "early shim must precede <body> scripts");
+        assert!(body_script_pos < full_bridge_pos && full_bridge_pos < body_close_pos);
+    }
+}

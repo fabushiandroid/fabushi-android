@@ -46,8 +46,17 @@ class TasksViewModel(
     private val _uiState = MutableStateFlow(TasksUiState())
     val uiState: StateFlow<TasksUiState> = _uiState.asStateFlow()
 
-    fun refresh() {
+    fun refresh(isAuthenticated: Boolean = true) {
+        if (!isAuthenticated) {
+            clearForGuest()
+            return
+        }
         scope.launch {
+            val auth = client.authStatus().getOrNull()
+            if (auth != null && !auth.authenticated) {
+                clearForGuest()
+                return@launch
+            }
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             val wfRes = client.listWorkflows()
             val cronRes = client.listCron()
@@ -62,6 +71,10 @@ class TasksViewModel(
                 )
             }
         }
+    }
+
+    fun clearForGuest() {
+        _uiState.value = TasksUiState()
     }
 
     fun toggleWorkflowEnabled(workflowId: String, enabled: Boolean) {

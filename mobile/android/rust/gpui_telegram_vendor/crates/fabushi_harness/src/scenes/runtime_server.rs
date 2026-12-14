@@ -1,56 +1,70 @@
-//! Sandboxed loopback runtime server (`127.0.0.1:0`) for live interactive Fabushi Code Scenes
-//! and multi-file `.fapp` plugins.
-//!
-//! Serves registered user/Bot-published HTML/JS/WebGL2/Three.js scenes and verified offline `.fapp`
-//! bundles on an ephemeral localhost port protected by a 128-bit random capability token path
-//! (`/s/<token>/...`), along with the complete bundled offline Three.js r180 ES module pair +
-//! 27 `examples/jsm/*` addons, `fabushi.host.v1` JSON-RPC loopback dispatch, and reactive bridge
-//! event streaming over `tokio::sync::broadcast`.
+//! Sandboxed local loopback runtime server (`127.0.0.1:0` + 128-bit CSPRNG capability token)
+//! hosting live HTML/Canvas/WebGL/WebGPU/Three.js scenes, verified offline `.fapp` bundles,
+//! persistent AOT prepared-HTML caches, `.fbworld` world metadata, cached cover images,
+//! zero-copy Three.js r180 vendor modules, local video streaming, and bridge telemetry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, Semaphore, broadcast, oneshot};
 
 use crate::apps::installer::FabushiAppInstaller;
+use crate::apps::package::{FappVerificationPolicy, sha256_hex};
+use crate::world_engine::WorldEngineStore;
 
+use super::disk_cache::{
+    DEFAULT_PREPARED_DISK_CACHE_MAX_BYTES, DEFAULT_PREPARED_DISK_CACHE_MAX_ENTRIES, SceneDiskCache,
+};
+use super::fapp_cache::{
+    HTML_CACHE_CONTROL, PreparedHtmlCacheKey, PreparedResponseCache, cached_html_response,
+    if_none_match_matches, not_modified_response, parse_bool_query,
+    security_headers_bytes_response, serve_local_video_file, serve_three_vendor_file,
+};
 use super::fapp_serve::{
-    FappHostBinding, FappRpcHandler, handle_fapp_rpc, serve_fapp_asset, serve_fapp_index,
+    FappHostBinding, FappRpcHandler, HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES, handle_fapp_rpc,
+    serve_fapp_asset, serve_fapp_cover, serve_fapp_index,
 };
+use super::fapp_serve_helpers::SceneRuntimeCapability;
+use super::ram_stream::{
+    RamFappMountStore, RamMountedAppSummary, RamStreamMountSpec, RemoteFappArchiveFetcher,
+    RemoteFappMountRequest, schedule_fapp_aot_preprepare, schedule_ram_app_aot_preprepare,
+};
+use super::ram_stream_hydrate::{serve_fbworld_binary, serve_world_meta};
 use super::runtime_html::{
-    SceneInteractionMode, prepare_scene_html_for_runtime, render_video_stage_html,
+    PREPARED_TOKEN_PLACEHOLDER, SceneInteractionMode, build_fapp_html_etag, epoch_etag_tag,
+    finalize_prepared_html, is_patchable_session_token,
+    prepare_scene_html_for_runtime_with_options, render_video_stage_html,
 };
-use super::vendor::resolve_vendor_three_asset;
+use super::sanitize_scene_slug;
+use super::tour_bridge::SceneDprMode;
+use super::vendor::prewarm_vendor_three_assets;
 
-/// Content-Security-Policy for sandboxed loopback scene HTML documents.
-///
-/// Permits loopback `'self'` (local Three.js vendor modules + addons, `/events` bridge, video proxy),
-/// `blob:`/`data:` (WebWorkers, procedural textures, WebAudio), inline scripts/styles and
-/// `'wasm-unsafe-eval'` for single-file scenes, and public `https:` CDN assets while blocking
-/// plugins (`object-src 'none'`), framing (`frame-ancestors 'none'`), and cleartext LAN hosts.
-const SCENE_HTML_CSP: &str = "default-src 'self' https: data: blob:; \
-    script-src 'self' https: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data:; \
-    style-src 'self' https: 'unsafe-inline' data: blob:; \
-    img-src 'self' https: data: blob:; \
-    media-src 'self' https: data: blob:; \
-    font-src 'self' https: data: blob:; \
-    connect-src 'self' https: data: blob:; \
+const MAX_REGISTERED_SCENES: usize = 128;
+const MAX_CONCURRENT_AOT_PREPREPARE: usize = 2;
+const SCENE_LOOPBACK_CSP: &str = "default-src 'self' data: blob:; \
+    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; \
+    style-src 'self' 'unsafe-inline' data: blob:; \
+    img-src 'self' data: blob: https:; \
+    media-src 'self' data: blob: https:; \
     worker-src 'self' blob: data:; \
+    connect-src 'self' data: blob:; \
+    font-src 'self' data: blob:; \
     object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
-/// Dynamic scene bundle registered into the local loopback runtime (fetched from the server or
-/// freshly published by a user/Bot).
+/// Dynamic HTML/Video scene registered into [`LocalSceneRuntimeServer`].
 #[derive(Debug, Clone)]
 pub struct DynamicSceneRegistration {
     pub slug: String,
@@ -60,17 +74,34 @@ pub struct DynamicSceneRegistration {
     pub cover_image_url: Option<String>,
 }
 
-/// Typed event pushed from an active live code scene or `.fapp` back to the Desktop host.
+struct RegisteredSceneEntry {
+    reg: DynamicSceneRegistration,
+    local_video_path: Option<PathBuf>,
+    html_sha256: String,
+}
+
+/// Runtime URL options for loopback `.fapp` and scene playback, preloading, mute, and DPR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SceneRuntimeUrlOptions {
+    pub mode: SceneInteractionMode,
+    pub autoplay_tour: bool,
+    pub muted: bool,
+    pub preload: bool,
+    pub dpr: SceneDprMode,
+}
+
+/// Kind of event reported from the embedded scene WebView back to the host UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneBridgeEventKind {
     SwipeNext,
     SwipePrev,
     Ready,
+    FirstFrameReady,
     ModeChanged,
-    Error,
     TourStateChanged,
     InteractionAutoTakeover,
+    Error,
 }
 
 impl SceneBridgeEventKind {
@@ -79,29 +110,42 @@ impl SceneBridgeEventKind {
             "swipe_next" => Some(Self::SwipeNext),
             "swipe_prev" => Some(Self::SwipePrev),
             "ready" => Some(Self::Ready),
+            "first_frame_ready" => Some(Self::FirstFrameReady),
             "mode_changed" => Some(Self::ModeChanged),
-            "error" => Some(Self::Error),
             "tour_state_changed" => Some(Self::TourStateChanged),
             "interaction_auto_takeover" => Some(Self::InteractionAutoTakeover),
+            "error" => Some(Self::Error),
             _ => None,
         }
     }
 }
 
-/// Reactive event emitted by the loopback scene runtime server.
-#[derive(Debug, Clone, PartialEq)]
+/// Telemetry/gesture event posted by `window.__FABUSHI_SCENE_HOST__`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneBridgeEvent {
     pub slug: String,
     pub kind: SceneBridgeEventKind,
     pub detail: String,
-    /// Populated on `SceneBridgeEventKind::TourStateChanged`: whether a guided tour is supported.
+    #[serde(default)]
     pub tour_supported: Option<bool>,
-    /// Populated on `SceneBridgeEventKind::TourStateChanged`: `"playing" | "paused" | "interactive" | "none"`.
+    #[serde(default)]
     pub tour_state: Option<String>,
-    /// Populated on `SceneBridgeEventKind::TourStateChanged` when elapsed tour time is known.
+    #[serde(default)]
     pub tour_elapsed_secs: Option<f32>,
-    /// Populated on `SceneBridgeEventKind::TourStateChanged` when total tour duration is known.
+    #[serde(default)]
     pub tour_duration_secs: Option<f32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub dpr_scale: Option<f32>,
+    #[serde(default)]
+    pub capability: Option<String>,
+    #[serde(default)]
+    pub frame_ms: Option<f32>,
+    #[serde(default)]
+    pub drs_scale: Option<f32>,
+    #[serde(default)]
+    pub governor_active: Option<bool>,
 }
 
 impl SceneBridgeEvent {
@@ -113,238 +157,406 @@ impl SceneBridgeEvent {
 
 #[derive(Debug, Deserialize)]
 struct SceneServeQuery {
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    autoplay: Option<String>,
-    #[serde(default)]
-    interaction: Option<String>,
+    #[serde(default)] mode: Option<String>,
+    #[serde(default)] autoplay: Option<String>,
+    #[serde(default)] interaction: Option<String>,
+    #[serde(default)] muted: Option<String>,
+    #[serde(default)] preload: Option<String>,
+    #[serde(default)] dpr: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct IncomingBridgeEvent {
-    #[serde(default)]
-    slug: String,
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    detail: String,
-    #[serde(default)]
-    supported: Option<bool>,
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    elapsed_secs: Option<f32>,
-    #[serde(default)]
-    duration_secs: Option<f32>,
+    #[serde(default)] slug: String,
+    #[serde(default)] kind: String,
+    #[serde(default)] detail: String,
+    #[serde(default)] supported: Option<bool>,
+    #[serde(default)] state: Option<String>,
+    #[serde(default)] elapsed_secs: Option<f32>,
+    #[serde(default)] duration_secs: Option<f32>,
+    #[serde(default)] fps: Option<u32>,
+    #[serde(default)] dpr_scale: Option<f32>,
+    #[serde(default)] capability: Option<String>,
+    #[serde(default)] frame_ms: Option<f32>,
+    #[serde(default)] drs_scale: Option<f32>,
+    #[serde(default)] governor_active: Option<bool>,
+}
+
+fn encode_dpr_mode(dpr: SceneDprMode) -> u8 {
+    match dpr { SceneDprMode::Auto => 0, SceneDprMode::Crisp => 1, SceneDprMode::Turbo => 2, SceneDprMode::Extreme => 3 }
+}
+
+fn decode_dpr_mode(code: u8) -> SceneDprMode {
+    match code { 1 => SceneDprMode::Crisp, 2 => SceneDprMode::Turbo, 3 => SceneDprMode::Extreme, _ => SceneDprMode::Auto }
 }
 
 pub(super) struct RuntimeServerState {
     pub(super) token: String,
-    pub(super) dynamic_scenes: RwLock<HashMap<String, DynamicSceneRegistration>>,
+    scenes: RwLock<HashMap<String, RegisteredSceneEntry>>,
     pub(super) fapp_host: RwLock<Option<FappHostBinding>>,
+    pub(super) extra_connect_origins: RwLock<Vec<String>>,
+    pub(super) ram_store: Arc<RamFappMountStore>,
+    pub(super) response_cache: PreparedResponseCache,
     pub(super) events_tx: broadcast::Sender<SceneBridgeEvent>,
-    pub(super) http_client: reqwest::Client,
+    pub(super) world_store: RwLock<Option<Arc<WorldEngineStore>>>,
+    active_dpr: AtomicU8,
+    active_muted: AtomicBool,
+    aot_preprepare_enabled: AtomicBool,
+    pub(super) aot_semaphore: Semaphore,
+    pub(super) aot_in_flight: Mutex<HashSet<PreparedHtmlCacheKey>>,
+    pub(super) aot_active_count: AtomicUsize,
+    pub(super) aot_idle_notify: Notify,
 }
 
 impl RuntimeServerState {
     pub(super) fn verify_token(&self, candidate: &str) -> bool {
-        let expected = self.token.as_bytes();
-        let actual = candidate.as_bytes();
-        expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+        let (a, b) = (self.token.as_bytes(), candidate.as_bytes());
+        a.len() == b.len() && bool::from(a.ct_eq(b))
+    }
+    pub(super) fn active_dpr_mode(&self) -> SceneDprMode { decode_dpr_mode(self.active_dpr.load(Ordering::Acquire)) }
+    pub(super) fn set_active_dpr_mode(&self, dpr: SceneDprMode) { self.active_dpr.store(encode_dpr_mode(dpr), Ordering::Release); }
+    pub(super) fn active_muted(&self) -> bool { self.active_muted.load(Ordering::Acquire) }
+    pub(super) fn is_aot_preprepare_enabled(&self) -> bool { self.aot_preprepare_enabled.load(Ordering::Acquire) }
+    pub(super) fn extra_connect_origins(&self) -> Vec<String> { self.extra_connect_origins.read().clone() }
+
+    pub(super) fn observe_request_prefs(&self, dpr: Option<SceneDprMode>, muted: Option<bool>, preload: bool) {
+        if let Some(d) = dpr { self.set_active_dpr_mode(d); }
+        if !preload && let Some(m) = muted { self.active_muted.store(m, Ordering::Release); }
+    }
+
+    pub(super) fn scene_html_snapshot(&self, clean_slug: &str) -> Option<(String, String, String, String)> {
+        self.scenes.read().get(clean_slug).and_then(|e| {
+            (!e.reg.html_bundle.trim().is_empty()).then(|| {
+                (e.reg.slug.clone(), e.reg.title.clone(), e.html_sha256.clone(), e.reg.html_bundle.clone())
+            })
+        })
     }
 }
 
-/// Process-local loopback HTTP server powering live WebGL2/WebGPU/Three.js/Canvas/HTML code
-/// scenes and verified multi-file `.fapp` UI plugins & 3D assets.
+/// Live sandboxed loopback HTTP runtime server for Fabushi Code Scenes and `.fapp` UI plugins.
 pub struct LocalSceneRuntimeServer {
     addr: SocketAddr,
     token: String,
     state: Arc<RuntimeServerState>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl LocalSceneRuntimeServer {
-    /// Starts an isolated loopback runtime server on `127.0.0.1:0` using the current Tokio runtime.
+    /// Starts a new loopback runtime server on `127.0.0.1:0` with a fresh 128-bit CSPRNG path token,
+    /// persistent L2 prepared-HTML disk cache, proactive background AOT pre-prepare hook, and
+    /// background Three.js r180 vendor decompression.
     pub async fn start() -> Result<Self, String> {
-        let mut raw_token = [0u8; 16];
-        getrandom::getrandom(&mut raw_token)
-            .map_err(|e| format!("failed to generate scene runtime capability token: {e}"))?;
-        let token = hex::encode(raw_token);
+        let mut token_bytes = [0u8; 16];
+        getrandom::getrandom(&mut token_bytes)
+            .map_err(|e| format!("failed to generate CSPRNG runtime token: {e}"))?;
+        let token = hex::encode(token_bytes);
+        let (events_tx, _) = broadcast::channel(256);
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("failed to bind loopback scene runtime listener: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("failed to read loopback scene runtime addr: {e}"))?;
+        #[cfg(not(test))]
+        let response_cache = PreparedResponseCache::open_default();
+        #[cfg(test)]
+        let response_cache = PreparedResponseCache::default();
 
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .dns_resolver(Arc::new(crate::security::http_client::SafePublicDnsResolver))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    return attempt.error("too many redirects");
-                }
-                if !browser_policy::is_public_http_url(attempt.url().as_str()) {
-                    return attempt.error("blocked non-public redirect target");
-                }
-                attempt.follow()
-            }))
-            .build()
-            .map_err(|e| format!("failed to build scene video proxy HTTP client: {e}"))?;
+        #[cfg(not(test))]
+        let world_store = WorldEngineStore::open_default().ok().map(Arc::new);
+        #[cfg(test)]
+        let world_store: Option<Arc<WorldEngineStore>> = None;
 
-        let (events_tx, _) = broadcast::channel(64);
         let state = Arc::new(RuntimeServerState {
             token: token.clone(),
-            dynamic_scenes: RwLock::new(HashMap::new()),
+            scenes: RwLock::new(HashMap::new()),
             fapp_host: RwLock::new(None),
+            extra_connect_origins: RwLock::new(Vec::new()),
+            ram_store: Arc::new(RamFappMountStore::default()),
+            response_cache,
             events_tx,
-            http_client,
+            world_store: RwLock::new(world_store),
+            active_dpr: AtomicU8::new(encode_dpr_mode(SceneDprMode::Auto)),
+            active_muted: AtomicBool::new(false),
+            aot_preprepare_enabled: AtomicBool::new(true),
+            aot_semaphore: Semaphore::new(MAX_CONCURRENT_AOT_PREPREPARE),
+            aot_in_flight: Mutex::new(HashSet::new()),
+            aot_active_count: AtomicUsize::new(0),
+            aot_idle_notify: Notify::new(),
         });
+
+        let weak_state = Arc::downgrade(&state);
+        state.ram_store.set_on_mount_hook(Some(Arc::new(move |ram_app| {
+            if let Some(st) = weak_state.upgrade() {
+                schedule_ram_app_aot_preprepare(st, ram_app);
+            }
+        })));
 
         let app = Router::new()
-            .route(
-                "/s/{token}/vendor/three@0.180.0/{*path}",
-                get(serve_three_vendor_file),
-            )
+            .route("/s/{token}/vendor/three@0.180.0/{*path}", get(serve_three_vendor_file))
             .route("/s/{token}/video/{slug}", get(serve_video_stream))
             .route("/s/{token}/scene/{slug}", get(serve_scene))
+            .route("/s/{token}/scenes/{slug}", get(serve_scene))
             .route("/s/{token}/fapp/{app_id}", get(serve_fapp_index))
             .route("/s/{token}/fapp/{app_id}/", get(serve_fapp_index))
+            .route("/s/{token}/fapp/{app_id}/cover", get(serve_fapp_cover))
             .route("/s/{token}/fapp/{app_id}/{*rel_path}", get(serve_fapp_asset))
-            .route(
-                "/s/{token}/fapp-rpc/{app_id}",
-                post(handle_fapp_rpc).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
-            )
-            .route(
-                "/s/{token}/events",
-                post(ingest_bridge_event).layer(DefaultBodyLimit::max(8 * 1024)),
-            )
+            .route("/s/{token}/apps/{app_id}", get(serve_fapp_index))
+            .route("/s/{token}/apps/{app_id}/", get(serve_fapp_index))
+            .route("/s/{token}/apps/{app_id}/cover", get(serve_fapp_cover))
+            .route("/s/{token}/apps/{app_id}/{*rel_path}", get(serve_fapp_asset))
+            .route("/s/{token}/fapp-rpc/{app_id}", post(handle_fapp_rpc))
+            .route("/s/{token}/apps-rpc/{app_id}", post(handle_fapp_rpc))
+            .route("/s/{token}/world-meta/{app_id}", get(serve_world_meta))
+            .route("/s/{token}/fbworld/{app_id}", get(serve_fbworld_binary))
+            .route("/s/{token}/events", post(ingest_bridge_event))
             .with_state(Arc::clone(&state));
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("failed to bind loopback scene runtime server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read bound loopback address: {e}"))?;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
+                .with_graceful_shutdown(async move { let _ = shutdown_rx.await; })
                 .await;
         });
+        tokio::task::spawn_blocking(prewarm_vendor_three_assets);
 
-        Ok(Self {
-            addr,
-            token,
-            state,
-            shutdown_tx: Some(shutdown_tx),
-        })
+        Ok(Self { addr, token, state, shutdown_tx: Some(shutdown_tx) })
     }
 
-    /// Binds a verified `.fapp` installer and optional `fabushi.host.v1` JSON-RPC handler so
-    /// installed `.fapp` UI plugins & 3D assets can be served directly over loopback HTTP.
+    pub fn addr(&self) -> SocketAddr { self.addr }
+    pub fn token(&self) -> &str { &self.token }
+    pub fn base_url(&self) -> String { format!("http://{}", self.addr) }
+    pub fn base_origin(&self) -> String { self.base_url() }
+
+    /// Binds a [`FabushiAppInstaller`] and optional `fabushi.host.v1` JSON-RPC handler so verified
+    /// offline `.fapp` bundles can be served directly via `/s/{token}/fapp/{app_id}/` and `/apps/{app_id}/`.
     pub fn set_fapp_host(
         &self,
         installer: Arc<FabushiAppInstaller>,
         rpc_handler: Option<FappRpcHandler>,
     ) {
-        *self.state.fapp_host.write() = Some(FappHostBinding {
-            installer,
-            rpc_handler,
-        });
+        *self.state.fapp_host.write() = Some(FappHostBinding { installer, rpc_handler });
     }
 
-    /// Returns the local `http://127.0.0.1:<port>` origin.
-    pub fn base_origin(&self) -> String {
-        format!("http://{}", self.addr)
-    }
+    pub fn clear_fapp_host(&self) { *self.state.fapp_host.write() = None; }
 
-    /// Returns the capability-scoped URL for the bundled Three.js r180 ES module.
-    pub fn vendor_three_module_url(&self) -> String {
-        format!(
-            "http://{}/s/{}/vendor/three@0.180.0/three.module.js",
-            self.addr, self.token
-        )
-    }
-
-    /// Returns the capability-scoped URL for the bundled Three.js r180 core companion.
-    pub fn vendor_three_core_url(&self) -> String {
-        format!(
-            "http://{}/s/{}/vendor/three@0.180.0/three.core.min.js",
-            self.addr, self.token
-        )
-    }
-
-    /// Returns the capability-scoped base URL for bundled Three.js r180 `examples/jsm/*` addons.
-    pub fn vendor_three_addons_base_url(&self) -> String {
-        format!(
-            "http://{}/s/{}/vendor/three@0.180.0/examples/jsm/",
-            self.addr, self.token
-        )
-    }
-
-    /// Returns the capability-scoped loopback URL for launching an installed `.fapp` entrypoint.
-    pub fn fapp_entry_url(
-        &self,
-        app_id: &str,
-        mode: SceneInteractionMode,
-        autoplay_tour: bool,
-    ) -> String {
-        let clean_app_id = app_id.trim();
-        let auto = if autoplay_tour { "1" } else { "0" };
-        format!(
-            "http://{}/s/{}/fapp/{}/?interaction={}&autoplay_tour={auto}",
-            self.addr,
-            self.token,
-            clean_app_id,
-            mode.as_str()
-        )
-    }
-
-    /// Returns the capability-scoped URL for rendering a registered scene in `code` or `video` mode.
-    pub fn scene_url(
-        &self,
-        slug: &str,
-        video_mode: bool,
-        autoplay: bool,
-        interaction: SceneInteractionMode,
-    ) -> String {
-        let clean_slug = slug.trim();
-        let mode = if video_mode { "video" } else { "code" };
-        let auto = if autoplay { "1" } else { "0" };
-        format!(
-            "http://{}/s/{}/scene/{}?mode={mode}&autoplay={auto}&interaction={}",
-            self.addr,
-            self.token,
-            clean_slug,
-            interaction.as_str()
-        )
-    }
-
-    /// Registers or updates a dynamic (server-fetched or freshly published) HTML scene bundle.
-    pub fn register_dynamic_scene(&self, entry: DynamicSceneRegistration) {
-        let key = entry.slug.trim().to_ascii_lowercase();
-        if key.is_empty() {
+    /// Configures extra validated HTTP(S) origins (such as the active Fabushi server base URL)
+    /// to append into loopback `.fapp` `connect-src` / `img-src` CSP headers, invalidating
+    /// cached prepared HTML entries so the updated CSP takes effect immediately.
+    pub fn set_extra_connect_origins(&self, origins: Vec<String>) {
+        let mut normalized = Vec::new();
+        for raw in origins {
+            if let Some(norm) = crate::apps::normalize_csp_connect_origin(&raw) {
+                if !normalized.contains(&norm) {
+                    normalized.push(norm);
+                }
+            }
+        }
+        let mut guard = self.state.extra_connect_origins.write();
+        if *guard == normalized {
             return;
         }
-        self.state.dynamic_scenes.write().insert(key, entry);
+        *guard = normalized.clone();
+        drop(guard);
+        let epoch = if normalized.is_empty() {
+            super::webgl_governor_js::WEBGL_GOVERNOR_CACHE_EPOCH.to_string()
+        } else {
+            format!(
+                "{}|csp={}",
+                super::webgl_governor_js::WEBGL_GOVERNOR_CACHE_EPOCH,
+                normalized.join(",")
+            )
+        };
+        self.state.response_cache.set_cache_epoch(epoch);
     }
 
-    /// Returns `true` when `slug` is currently registered and ready to serve from this runtime.
-    pub fn has_dynamic_scene(&self, slug: &str) -> bool {
-        let key = slug.trim().to_ascii_lowercase();
-        !key.is_empty() && self.state.dynamic_scenes.read().contains_key(&key)
+    /// Configures the persistent L2 prepared-HTML & rewritten-JS disk cache directory (`None` disables L2).
+    pub fn set_prepared_cache_dir(&self, dir: Option<PathBuf>) {
+        self.set_prepared_cache_dir_with_limits(
+            dir,
+            DEFAULT_PREPARED_DISK_CACHE_MAX_BYTES,
+            DEFAULT_PREPARED_DISK_CACHE_MAX_ENTRIES,
+        );
     }
 
-    /// Removes a previously registered scene by slug, returning `true` if one was present.
-    pub fn unregister_dynamic_scene(&self, slug: &str) -> bool {
-        let key = slug.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return false;
+    /// Configures the persistent L2 prepared-HTML disk cache directory with explicit byte/entry caps.
+    pub fn set_prepared_cache_dir_with_limits(
+        &self,
+        dir: Option<PathBuf>,
+        max_bytes: u64,
+        max_entries: usize,
+    ) {
+        self.state
+            .response_cache
+            .set_disk_cache_dir(dir, max_bytes, max_entries);
+    }
+
+    /// Overrides the version-salted runtime cache epoch (clears stale L1 entries immediately).
+    pub fn set_prepared_cache_epoch(&self, epoch: impl Into<String>) {
+        self.state.response_cache.set_cache_epoch(epoch.into());
+    }
+
+    pub fn prepared_cache_epoch(&self) -> String {
+        self.state.response_cache.cache_epoch()
+    }
+
+    /// Updates the active DPR tier used by proactive background AOT pre-prepare jobs.
+    pub fn set_active_dpr_mode(&self, dpr: SceneDprMode) {
+        self.state.set_active_dpr_mode(dpr);
+    }
+
+    pub fn active_dpr_mode(&self) -> SceneDprMode {
+        self.state.active_dpr_mode()
+    }
+
+    /// Enables or disables proactive background AOT HTML pre-prepare on RAM mounts & hydration.
+    pub fn set_aot_preprepare_enabled(&self, enabled: bool) {
+        self.state.aot_preprepare_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Schedules a low-priority background AOT pre-prepare for `app_id` (RAM-mounted or installed).
+    pub fn prewarm_fapp_aot(&self, app_id: &str) {
+        schedule_fapp_aot_preprepare(Arc::clone(&self.state), app_id);
+    }
+
+    /// Awaits completion of all currently scheduled background AOT pre-prepare tasks.
+    pub async fn wait_for_aot_idle(&self) {
+        loop {
+            let notified = self.state.aot_idle_notify.notified();
+            if self.state.aot_active_count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
         }
-        self.state.dynamic_scenes.write().remove(&key).is_some()
     }
 
-    /// Subscribes to live gesture, tour, takeover, readiness, and error diagnostic events.
+    /// Attaches a local [`WorldEngineStore`] for `/s/{tok}/world-meta/{app_id}` & `/fbworld/{app_id}`.
+    pub fn set_world_engine_store(&self, store: Option<Arc<WorldEngineStore>>) {
+        *self.state.world_store.write() = store;
+    }
+
+    pub fn world_engine_store(&self) -> Option<Arc<WorldEngineStore>> {
+        self.state.world_store.read().clone()
+    }
+
+    pub fn mount_ram_stream_index(
+        &self,
+        spec: RamStreamMountSpec,
+    ) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.mount_ram_stream_index(spec)
+    }
+
+    pub fn mount_ram_fapp_bytes(
+        &self,
+        expected_app_id: Option<&str>,
+        raw_fapp_bytes: &[u8],
+    ) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.mount_ram_fapp_bytes(expected_app_id, raw_fapp_bytes)
+    }
+
+    pub fn mount_ram_fapp_bytes_with_policy(
+        &self,
+        expected_app_id: Option<&str>,
+        raw_fapp_bytes: &[u8],
+        policy: &FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.mount_ram_fapp_bytes_with_policy(expected_app_id, raw_fapp_bytes, policy)
+    }
+
+    pub async fn mount_ram_fapp_bytes_async(
+        &self,
+        expected_app_id: Option<String>,
+        raw_fapp_bytes: Vec<u8>,
+        policy: FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.mount_ram_fapp_bytes_async(expected_app_id, raw_fapp_bytes, policy).await
+    }
+
+    pub async fn hydrate_remote_fapp(&self, req: RemoteFappMountRequest) -> Result<RamMountedAppSummary, String> {
+        self.state.ram_store.hydrate_remote_fapp(req).await
+    }
+
+    pub fn set_ram_pinned_apps(&self, app_ids: &[&str]) {
+        self.state.ram_store.set_pinned_apps(app_ids);
+        for id in app_ids {
+            schedule_fapp_aot_preprepare(Arc::clone(&self.state), id);
+        }
+    }
+
+    pub fn set_remote_fapp_archive_fetcher(&self, fetcher: Option<RemoteFappArchiveFetcher>) { self.state.ram_store.set_archive_fetcher(fetcher); }
+    pub fn set_scene_disk_cache(&self, cache: Option<SceneDiskCache>) { self.state.ram_store.set_disk_cache(cache); }
+    pub fn set_ram_verification_policy(&self, policy: FappVerificationPolicy) { self.state.ram_store.set_verification_policy(policy); }
+    pub fn has_ram_mounted_app(&self, app_id: &str) -> bool { self.state.ram_store.contains(app_id) }
+    pub fn ram_mounted_app_version(&self, app_id: &str) -> Option<String> { self.state.ram_store.mounted_version(app_id) }
+
+    pub fn fapp_entry_url(&self, app_id: &str, mode: SceneInteractionMode, autoplay_tour: bool) -> String {
+        format!(
+            "http://{}/s/{}/fapp/{}/?interaction={}&autoplay_tour={}",
+            self.addr, self.token, app_id.trim(), mode.as_str(), u8::from(autoplay_tour),
+        )
+    }
+
+    pub fn fapp_entry_url_with_options(&self, app_id: &str, opts: SceneRuntimeUrlOptions) -> String {
+        format!(
+            "http://{}/s/{}/fapp/{}/?mode={}&autoplay={}&muted={}&preload={}&dpr={}",
+            self.addr, self.token, app_id.trim(), opts.mode.as_str(),
+            u8::from(opts.autoplay_tour), u8::from(opts.muted), u8::from(opts.preload), opts.dpr.as_str(),
+        )
+    }
+
+    pub fn fapp_cover_url(&self, app_id: &str) -> String {
+        format!("http://{}/s/{}/apps/{}/cover", self.addr, self.token, app_id.trim())
+    }
+
+    pub fn fapp_world_meta_url(&self, app_id: &str) -> String {
+        format!("http://{}/s/{}/world-meta/{}", self.addr, self.token, app_id.trim())
+    }
+
+    pub fn fapp_fbworld_url(&self, app_id: &str) -> String {
+        format!("http://{}/s/{}/fbworld/{}", self.addr, self.token, app_id.trim())
+    }
+
+    pub fn scene_url(&self, slug: &str, video_mode: bool, autoplay: bool, interaction: SceneInteractionMode) -> String {
+        format!(
+            "http://{}/s/{}/scene/{}?mode={}&autoplay={}&interaction={}",
+            self.addr, self.token, sanitize_scene_slug(slug),
+            if video_mode { "video" } else { "code" }, u8::from(autoplay), interaction.as_str(),
+        )
+    }
+
+    pub fn scene_url_with_options(&self, slug: &str, video_mode: bool, opts: SceneRuntimeUrlOptions) -> String {
+        format!(
+            "http://{}/s/{}/scenes/{}?mode={}&autoplay={}&interaction={}&muted={}&preload={}&dpr={}",
+            self.addr, self.token, sanitize_scene_slug(slug),
+            if video_mode { "video" } else { "code" }, u8::from(opts.autoplay_tour),
+            opts.mode.as_str(), u8::from(opts.muted), u8::from(opts.preload), opts.dpr.as_str(),
+        )
+    }
+
+    pub fn register_dynamic_scene(&self, mut reg: DynamicSceneRegistration) {
+        let slug = sanitize_scene_slug(&reg.slug);
+        reg.slug = slug.clone();
+        let html_sha256 = sha256_hex(reg.html_bundle.as_bytes());
+        let mut map = self.state.scenes.write();
+        if map.len() >= MAX_REGISTERED_SCENES && !map.contains_key(&slug)
+            && let Some(evict_key) = map.keys().next().cloned()
+        {
+            map.remove(&evict_key);
+        }
+        map.insert(slug, RegisteredSceneEntry { reg, local_video_path: None, html_sha256 });
+    }
+
+    pub fn register_scene(&self, reg: DynamicSceneRegistration) { self.register_dynamic_scene(reg); }
+    pub fn has_dynamic_scene(&self, slug: &str) -> bool { self.state.scenes.read().contains_key(&sanitize_scene_slug(slug)) }
+
+    pub fn set_scene_local_video_path(&self, slug: &str, path: PathBuf) {
+        if let Some(entry) = self.state.scenes.write().get_mut(&sanitize_scene_slug(slug)) {
+            entry.local_video_path = Some(path);
+        }
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<SceneBridgeEvent> {
         self.state.events_tx.subscribe()
     }
@@ -358,219 +570,122 @@ impl Drop for LocalSceneRuntimeServer {
     }
 }
 
-pub(super) fn security_headers_response_owned(
-    status: StatusCode,
-    content_type: &str,
-    body: Vec<u8>,
-    csp: Option<String>,
-) -> Response {
-    let mut resp = (status, body).into_response();
-    let headers = resp.headers_mut();
-    if let Ok(ct) = HeaderValue::from_str(content_type) {
-        headers.insert(header::CONTENT_TYPE, ct);
-    }
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
-    );
-    if let Some(policy) = csp
-        && let Ok(val) = HeaderValue::from_str(&policy)
-    {
-        headers.insert(header::CONTENT_SECURITY_POLICY, val);
-    }
-    resp
-}
-
-fn security_headers_response(
-    status: StatusCode,
-    content_type: &'static str,
-    body: Vec<u8>,
-    csp: Option<&'static str>,
-) -> Response {
-    security_headers_response_owned(status, content_type, body, csp.map(str::to_string))
-}
-
-async fn serve_three_vendor_file(
-    State(state): State<Arc<RuntimeServerState>>,
-    Path((token, file)): Path<(String, String)>,
-) -> Response {
-    if !state.verify_token(&token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Some(bytes) = resolve_vendor_three_asset(&file) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let mut resp = security_headers_response(
-        StatusCode::OK,
-        "text/javascript; charset=utf-8",
-        bytes.to_vec(),
-        None,
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    resp
-}
-
 async fn serve_video_stream(
     State(state): State<Arc<RuntimeServerState>>,
     Path((token, slug)): Path<(String, String)>,
-    method: axum::http::Method,
-    req_headers: HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
     if !state.verify_token(&token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let slug_key = slug.trim().to_ascii_lowercase();
-    let upstream_url = state
-        .dynamic_scenes
-        .read()
-        .get(&slug_key)
-        .and_then(|s| s.video_url.clone());
-    let Some(video_url) = upstream_url else {
+    let clean = sanitize_scene_slug(&slug);
+    let Some(video_path) = state.scenes.read().get(&clean).and_then(|e| e.local_video_path.clone()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !browser_policy::is_public_http_url(&video_url) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    let reqwest_method = if method == axum::http::Method::HEAD {
-        reqwest::Method::HEAD
-    } else {
-        reqwest::Method::GET
-    };
-    let mut req = state.http_client.request(reqwest_method, &video_url);
-    if let Some(range) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        req = req.header(reqwest::header::RANGE, range);
-    }
-
-    let upstream = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("video upstream unavailable: {err}"),
-            )
-                .into_response();
-        }
-    };
-
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|ct| ct.to_ascii_lowercase().starts_with("video/"))
-        .and_then(|ct| HeaderValue::from_str(ct).ok())
-        .unwrap_or_else(|| HeaderValue::from_static("video/mp4"));
-
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
-        .header(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"))
-        .header(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))
-        .header(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
-
-    for hdr in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_RANGE,
-        header::ETAG,
-        header::LAST_MODIFIED,
-    ] {
-        if let Some(val) = upstream
-            .headers()
-            .get(hdr.as_str())
-            .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
-        {
-            builder = builder.header(hdr, val);
-        }
-    }
-
-    let body = if method == axum::http::Method::HEAD || !status.is_success() {
-        Body::empty()
-    } else {
-        Body::from_stream(upstream.bytes_stream())
-    };
-    builder
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    serve_local_video_file(&video_path, &headers).await
 }
 
 async fn serve_scene(
     State(state): State<Arc<RuntimeServerState>>,
     Path((token, slug)): Path<(String, String)>,
     Query(query): Query<SceneServeQuery>,
+    req_headers: HeaderMap,
 ) -> Response {
     if !state.verify_token(&token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let video_mode = query
-        .mode
-        .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("video"));
-    let autoplay = query
-        .autoplay
-        .as_deref()
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
-    let interaction = query
-        .interaction
-        .as_deref()
-        .map(SceneInteractionMode::parse_str)
-        .unwrap_or(SceneInteractionMode::Browse);
-
-    let vendor_url = format!("/s/{}/vendor/three@0.180.0/three.module.js", state.token);
-    let events_url = format!("/s/{}/events", state.token);
-
-    let Some(dyn_scene) = state
-        .dynamic_scenes
+    let clean = sanitize_scene_slug(&slug);
+    let Some((reg, local_video_path, html_sha256)) = state
+        .scenes
         .read()
-        .get(&slug.trim().to_ascii_lowercase())
-        .cloned()
+        .get(&clean)
+        .map(|e| (e.reg.clone(), e.local_video_path.clone(), e.html_sha256.clone()))
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    if video_mode && dyn_scene.video_url.is_some() {
-        let proxy_video_url = format!("/s/{}/video/{}", state.token, dyn_scene.slug);
-        let html = render_video_stage_html(
-            &proxy_video_url,
-            dyn_scene.cover_image_url.as_deref(),
-            &dyn_scene.title,
-            &events_url,
-            &dyn_scene.slug,
-        );
-        return security_headers_response(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            html.into_bytes(),
-            Some(SCENE_HTML_CSP),
-        );
+    let mode_raw = query.mode.as_deref().map(str::trim);
+    let want_video = mode_raw.is_some_and(|m| m.eq_ignore_ascii_case("video"));
+    let autoplay = parse_bool_query(query.autoplay.as_deref(), true);
+    let muted = parse_bool_query(query.muted.as_deref(), false);
+    let preload = parse_bool_query(query.preload.as_deref(), false);
+    let dpr = query.dpr.as_deref().map(SceneDprMode::parse_str).unwrap_or(SceneDprMode::Auto);
+    state.observe_request_prefs(query.dpr.is_some().then_some(dpr), query.muted.is_some().then_some(muted), preload);
+    let interaction_raw = query.interaction.as_deref().or_else(|| {
+        mode_raw.filter(|m| m.eq_ignore_ascii_case("browse") || m.eq_ignore_ascii_case("explore"))
+    });
+    let interaction = interaction_raw.map(SceneInteractionMode::parse_str).unwrap_or(SceneInteractionMode::Browse);
+
+    if want_video {
+        let local_video_url = local_video_path.as_ref().map(|_| format!("/s/{}/video/{}", state.token, clean));
+        if let Some(video_src) = local_video_url.or(reg.video_url.clone()) {
+            let events_url = format!("/s/{}/events", state.token);
+            let html = render_video_stage_html(&video_src, reg.cover_image_url.as_deref(), &reg.title, &events_url, &clean);
+            let video_etag = format!("\"scene-video-{}\"", &sha256_hex(html.as_bytes())[..16]);
+            if if_none_match_matches(&req_headers, &video_etag) {
+                return not_modified_response(&video_etag, HTML_CACHE_CONTROL);
+            }
+            return security_headers_bytes_response(
+                StatusCode::OK, "text/html; charset=utf-8", Bytes::from(html.into_bytes()),
+                Some(SCENE_LOOPBACK_CSP), Some(&video_etag), Some(HTML_CACHE_CONTROL),
+            );
+        }
+    }
+    if reg.html_bundle.trim().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
     }
 
-    let html = prepare_scene_html_for_runtime(
-        &dyn_scene.html_bundle,
-        &vendor_url,
-        &events_url,
-        &dyn_scene.slug,
-        autoplay,
-        interaction,
+    let cache_key = PreparedHtmlCacheKey {
+        app_or_slug: format!("scene:{clean}"), slot: "scene", sha256: html_sha256.clone(),
+        interaction, autoplay_tour: autoplay, muted, preload, dpr,
+    };
+    if let Some(cached) = state.response_cache.get_html(&cache_key) {
+        return cached_html_response(cached, &req_headers);
+    }
+    if let Some(cached) = state.response_cache.get_html_disk(&cache_key, &state.token).await {
+        return cached_html_response(cached, &req_headers);
+    }
+
+    let epoch = state.response_cache.cache_epoch();
+    let want_disk = state.response_cache.has_disk_cache();
+    let use_placeholder = want_disk
+        && is_patchable_session_token(&state.token)
+        && !reg.html_bundle.contains(PREPARED_TOKEN_PLACEHOLDER);
+    let active_tok = if use_placeholder { PREPARED_TOKEN_PLACEHOLDER } else { state.token.as_str() };
+    let events_url = format!("/s/{active_tok}/events");
+    let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
+    let etag = build_fapp_html_etag(
+        "scene-html", &html_sha256, &epoch_etag_tag(&epoch), interaction, autoplay, muted, preload, dpr,
     );
-    security_headers_response(
-        StatusCode::OK,
-        "text/html; charset=utf-8",
-        html.into_bytes(),
-        Some(SCENE_HTML_CSP),
-    )
+
+    let session_tok = state.token.clone();
+    let raw_bundle = reg.html_bundle;
+    let out = if raw_bundle.len() >= HTML_PREPARE_OFFLOAD_THRESHOLD_BYTES {
+        let slug_bg = clean.clone();
+        match tokio::task::spawn_blocking(move || {
+            let html = prepare_scene_html_for_runtime_with_options(
+                &raw_bundle, &vendor_url, &events_url, &slug_bg, autoplay, interaction, muted, preload, dpr,
+            );
+            finalize_prepared_html(html, &session_tok, use_placeholder, etag, SCENE_LOOPBACK_CSP.to_string())
+        })
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        let html = prepare_scene_html_for_runtime_with_options(
+            &raw_bundle, &vendor_url, &events_url, &clean, autoplay, interaction, muted, preload, dpr,
+        );
+        finalize_prepared_html(html, &session_tok, use_placeholder, etag, SCENE_LOOPBACK_CSP.to_string())
+    };
+    if let Some(tpl) = out.disk_template {
+        state.response_cache.put_html_disk(
+            cache_key.clone(), epoch, out.cached.etag.clone(), tpl.csp, tpl.template_bytes, tpl.token_offsets,
+        ).await;
+    }
+    state.response_cache.insert_html(cache_key, out.cached.clone());
+    cached_html_response(out.cached, &req_headers)
 }
 
 async fn ingest_bridge_event(
@@ -584,7 +699,7 @@ async fn ingest_bridge_event(
     let Some(kind) = SceneBridgeEventKind::parse_str(&payload.kind) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let tour_state = payload
+    let clean_state = payload
         .state
         .map(|s| s.chars().take(32).collect::<String>())
         .filter(|s| !s.is_empty())
@@ -592,167 +707,91 @@ async fn ingest_bridge_event(
             (kind == SceneBridgeEventKind::TourStateChanged && !payload.detail.is_empty())
                 .then(|| payload.detail.chars().take(32).collect())
         });
+    let clean_cap = payload
+        .capability
+        .as_deref()
+        .and_then(SceneRuntimeCapability::parse_str)
+        .map(|c| c.as_str().to_string());
     let _ = state.events_tx.send(SceneBridgeEvent {
-        slug: payload.slug.chars().take(64).collect(),
+        slug: sanitize_scene_slug(&payload.slug),
         kind,
         detail: payload.detail.chars().take(512).collect(),
         tour_supported: payload.supported,
-        tour_state,
+        tour_state: clean_state,
         tour_elapsed_secs: payload.elapsed_secs.filter(|v| v.is_finite() && *v >= 0.0),
-        tour_duration_secs: payload.duration_secs.filter(|v| v.is_finite() && *v >= 0.0),
+        tour_duration_secs: payload.duration_secs.filter(|v| v.is_finite() && *v > 0.0),
+        fps: payload.fps.map(|v| v.min(240)),
+        dpr_scale: payload.dpr_scale.filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0),
+        capability: clean_cap,
+        frame_ms: payload.frame_ms.filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0),
+        drs_scale: payload.drs_scale.filter(|v| v.is_finite() && *v > 0.0 && *v <= 4.0),
+        governor_active: payload.governor_active,
     });
     StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fapp_cache::{IMMUTABLE_ASSET_CACHE_CONTROL, parse_byte_range};
     use super::*;
-    use crate::scenes::{bundled_three_r180_addon_paths, bundled_three_r180_module_js};
 
-    fn parse_relative_esm_specifiers(source: &str) -> Vec<String> {
-        let mut specs = Vec::new();
-        let bytes = source.as_bytes();
-        let mut i = 0;
-        while i + 6 < bytes.len() {
-            if bytes[i..].starts_with(b"from") {
-                let mut p = i + 4;
-                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                    p += 1;
-                }
-                if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-                    let q = bytes[p];
-                    let start = p + 1;
-                    let mut end = start;
-                    while end < bytes.len() && bytes[end] != q {
-                        end += 1;
-                    }
-                    if end < bytes.len() {
-                        let s = &source[start..end];
-                        if (s.starts_with("./") || s.starts_with("../"))
-                            && !specs.iter().any(|x| x == s)
-                        {
-                            specs.push(s.to_string());
-                        }
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
-            i += 1;
-        }
-        specs
+    #[test]
+    fn parse_byte_range_handles_standard_and_open_ended_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-1023", 4096), Some((0, 1023)));
+        assert_eq!(parse_byte_range("bytes=100-", 500), Some((100, 499)));
+        assert_eq!(parse_byte_range("bytes=-128", 500), Some((372, 499)));
+        assert_eq!(parse_byte_range("bytes=9999-", 500), None);
+        assert_eq!(parse_byte_range("items=0-5", 500), None);
     }
 
     #[tokio::test]
-    async fn vendor_three_module_core_and_addons_all_serve_200_javascript() {
+    async fn loopback_runtime_server_serves_vendor_dynamic_scene_ram_stream_and_events() {
         let srv = LocalSceneRuntimeServer::start().await.expect("start server");
+        let mut rx = srv.subscribe_events();
         let client = reqwest::Client::new();
 
-        for file in [
-            "three.module.js",
-            "three.module.min.js",
-            "three.core.min.js",
-            "three.core.js",
-            "examples/jsm/postprocessing/EffectComposer.js",
-            "examples/jsm/csm/CSM.js",
-            "examples/jsm/controls/OrbitControls.js",
-        ] {
-            let url = format!("{}/s/{}/vendor/three@0.180.0/{file}", srv.base_origin(), srv.token);
-            let resp = client.get(&url).send().await.expect("vendor fetch");
-            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {file}");
-            let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-            assert!(ct.contains("text/javascript"), "expected text/javascript for {file}, got {ct}");
-            assert!(!resp.bytes().await.expect("vendor bytes").is_empty());
-        }
-
-        // Verify all 27 bundled addons serve 200 text/javascript.
-        for &addon in bundled_three_r180_addon_paths() {
-            let url = format!("{}{addon}", srv.vendor_three_addons_base_url());
-            let resp = client.get(&url).send().await.expect("addon fetch");
-            assert_eq!(resp.status(), StatusCode::OK, "missing runtime route for {addon}");
-            let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-            assert!(ct.contains("text/javascript"), "wrong mime for {addon}: {ct}");
-        }
-
-        let specs = parse_relative_esm_specifiers(bundled_three_r180_module_js());
-        assert!(specs.iter().any(|s| s == "./three.core.min.js"));
-        for spec in specs {
-            let rel = spec.trim_start_matches("./");
-            let url = format!("{}/s/{}/vendor/three@0.180.0/{rel}", srv.base_origin(), srv.token);
-            let resp = client.get(&url).send().await.expect("fetch relative esm");
-            assert_eq!(resp.status(), StatusCode::OK, "missing runtime route for {spec}");
-            let body = resp.text().await.expect("relative esm text");
-            assert!(body.len() > 300_000);
-            assert!(parse_relative_esm_specifiers(&body).is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn loopback_runtime_serves_registered_scenes_honest_404_and_tour_events() {
-        let srv = LocalSceneRuntimeServer::start().await.expect("start server");
-        let client = reqwest::Client::new();
-
-        let bad_url = format!("{}/s/badtoken/scene/wave-garden", srv.base_origin());
+        let bad_url = format!("{}/s/wrong-token/vendor/three@0.180.0/three.module.js", srv.base_url());
         assert_eq!(client.get(&bad_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
-        assert!(!srv.has_dynamic_scene("wave-garden"));
-        let missing_url = srv.scene_url("wave-garden", false, true, SceneInteractionMode::Browse);
-        assert_eq!(client.get(&missing_url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let vendor_url = format!("{}/s/{}/vendor/three@0.180.0/three.module.js", srv.base_url(), srv.token());
+        let vr = client.get(&vendor_url).send().await.unwrap();
+        assert_eq!(vr.status(), StatusCode::OK);
+        assert_eq!(
+            vr.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some(IMMUTABLE_ASSET_CACHE_CONTROL),
+        );
+        let vetag = vr.headers().get(reqwest::header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert_eq!(client.get(&vendor_url).header(reqwest::header::IF_NONE_MATCH, &vetag).send().await.unwrap().status(), StatusCode::NOT_MODIFIED);
 
         srv.register_dynamic_scene(DynamicSceneRegistration {
-            slug: "wave-garden".to_string(),
-            title: "Wave Garden".to_string(),
-            html_bundle: r#"<!doctype html><html><head><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"}}</script></head><body><canvas id="c"></canvas></body></html>"#.to_string(),
-            video_url: Some("https://example.com/wave.mp4".to_string()),
+            slug: "wave-garden".into(),
+            title: "Wave Garden".into(),
+            html_bundle: r#"<!doctype html><html><head><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js"}}</script></head><body><canvas id="c"></canvas></body></html>"#.into(),
+            video_url: Some("https://example.com/wave.mp4".into()),
             cover_image_url: None,
         });
         assert!(srv.has_dynamic_scene("wave-garden"));
+        let preload_url = srv.scene_url_with_options("wave-garden", false, SceneRuntimeUrlOptions { mode: SceneInteractionMode::Explore, autoplay_tour: false, muted: true, preload: true, dpr: SceneDprMode::Turbo });
+        let body = client.get(&preload_url).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("/vendor/three@0.180.0/three.module.js") && body.contains(r#""capability":"passive_cinema""#));
 
-        let resp = client.get(&missing_url).send().await.expect("scene req");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
-        let html = resp.text().await.expect("scene html");
-        assert!(html.contains("/vendor/three@0.180.0/three.module.js"));
-        assert!(html.contains("/vendor/three@0.180.0/examples/jsm/"));
-        assert!(html.contains("window.__FABUSHI_SCENE_HOST__"));
+        srv.mount_ram_stream_index(RamStreamMountSpec {
+            app_id: "io.fabushi.stream.apollo".into(), version: "1.0.0".into(), slug: "apollo".into(),
+            package_sha256: String::new(), entry_rel_path: "ui/web/index.html".into(),
+            html_bytes: b"<!doctype html><html><body><canvas></canvas></body></html>".to_vec(),
+            html_sha256: None, manifest: None, interactive: None, category: Some("entertainment".into()), remote_fetcher: None,
+        }).expect("mount ram stream");
+        assert!(srv.has_ram_mounted_app("io.fabushi.stream.apollo"));
+        let ram_body = client.get(srv.fapp_entry_url("io.fabushi.stream.apollo", SceneInteractionMode::Browse, true)).send().await.unwrap().text().await.unwrap();
+        assert!(ram_body.contains(r#""capability":"passive_cinema""#));
 
-        let vid_url = srv.scene_url("wave-garden", true, true, SceneInteractionMode::Browse);
-        let vid_resp = client.get(&vid_url).send().await.expect("video req");
-        assert_eq!(vid_resp.status(), StatusCode::OK);
-        assert!(vid_resp.text().await.expect("video html").contains("/video/wave-garden"));
-
-        let mut rx = srv.subscribe_events();
-        let ev_url = format!("{}/s/{}/events", srv.base_origin(), srv.token);
-        for (payload, expected_kind) in [
-            (serde_json::json!({ "slug": "wave-garden", "kind": "swipe_next", "detail": "" }), SceneBridgeEventKind::SwipeNext),
-            (serde_json::json!({ "slug": "wave-garden", "kind": "error", "detail": "WebGL context lost" }), SceneBridgeEventKind::Error),
-            (
-                serde_json::json!({ "slug": "wave-garden", "kind": "tour_state_changed", "detail": "playing", "supported": true, "state": "playing", "elapsed_secs": 12.5, "duration_secs": 100.0 }),
-                SceneBridgeEventKind::TourStateChanged,
-            ),
-            (
-                serde_json::json!({ "slug": "wave-garden", "kind": "interaction_auto_takeover", "detail": "canvas_pointerdown" }),
-                SceneBridgeEventKind::InteractionAutoTakeover,
-            ),
-        ] {
-            let ev_resp = client.post(&ev_url).json(&payload).send().await.expect("event post");
-            assert_eq!(ev_resp.status(), StatusCode::NO_CONTENT);
-            let received = rx.recv().await.expect("receive bridge event");
-            assert_eq!(received.kind, expected_kind);
-            assert_eq!(received.slug, "wave-garden");
-            if expected_kind == SceneBridgeEventKind::TourStateChanged {
-                assert_eq!(received.tour_supported, Some(true));
-                assert_eq!(received.tour_state.as_deref(), Some("playing"));
-                assert_eq!(received.tour_elapsed_secs, Some(12.5));
-                assert_eq!(received.tour_duration_secs, Some(100.0));
-            } else if expected_kind == SceneBridgeEventKind::InteractionAutoTakeover {
-                assert_eq!(received.takeover_reason(), Some("canvas_pointerdown"));
-            }
-        }
-
-        assert!(srv.unregister_dynamic_scene("wave-garden"));
-        assert!(!srv.has_dynamic_scene("wave-garden"));
-        assert_eq!(client.get(&missing_url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let events_url = format!("{}/s/{}/events", srv.base_url(), srv.token());
+        assert_eq!(client.post(&events_url).json(&serde_json::json!({"slug":"wave-garden","kind":"first_frame_ready","detail":"preload","fps":60,"dpr_scale":1.5,"capability":"passive_cinema","frame_ms":11.4,"drs_scale":0.85,"governor_active":true})).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+        let ev = rx.recv().await.unwrap();
+        assert_eq!(ev.kind, SceneBridgeEventKind::FirstFrameReady);
+        assert_eq!(ev.capability.as_deref(), Some("passive_cinema"));
+        assert_eq!(ev.frame_ms, Some(11.4));
+        assert_eq!(ev.drs_scale, Some(0.85));
+        assert_eq!(ev.governor_active, Some(true));
     }
 }
-

@@ -10,6 +10,7 @@
 //! - `Java_com_ombhrum_fabushi_core_MahayanaHost_nativeDestroy`
 
 pub mod auth;
+pub mod auth_payments;
 pub mod chats;
 pub mod events;
 pub mod ops;
@@ -125,9 +126,9 @@ impl AndroidHost {
             "feature.info" => Ok(json!({
                 "platform": "android",
                 "protocol_version": "3",
-                "runtime_version": if self.test_mode { "3.1.0-test" } else { "3.1.0" },
-                "desktop_kernel_version": "2.60.2",
-                "desktop_kernel_commit": "938bb75bf9",
+                "runtime_version": if self.test_mode { "3.2.0-test" } else { "3.2.0" },
+                "desktop_kernel_version": "2.64.0",
+                "desktop_kernel_commit": "0f16b0e117",
                 "engine": "gpui-fabushi-single-kernel",
             })),
             "feature.auth.status" => {

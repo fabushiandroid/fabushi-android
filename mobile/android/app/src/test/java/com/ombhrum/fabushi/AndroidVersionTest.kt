@@ -123,4 +123,45 @@ class AndroidVersionTest {
         assertEquals("3.1.0", candidate!!.version)
         assertEquals(30100L, candidate.versionCode)
     }
+
+    @Test
+    fun v320MonotonicallySupersedesV310AndPassesOtaValidator() {
+        assertTrue(AndroidVersion.isNewer("3.2.0", 30200L, "3.1.0", 30100L))
+        assertTrue(AndroidVersion.isNewer("v3.2.0", 30200L, "v3.1.0", 30100L))
+        assertFalse(AndroidVersion.isNewer("3.1.0", 30100L, "3.2.0", 30200L))
+
+        val sha = "c".repeat(64)
+        val apkName = "Fabushi-Android-v3.2.0-githubRelease.apk"
+        val manifest = JSONObject()
+            .put("schemaVersion", 1)
+            .put("repository", "fabushiandroid/fabushi-android")
+            .put("tag", "v3.2.0")
+            .put("version", "3.2.0")
+            .put("versionCode", 30200)
+            .put("apk", apkName)
+            .put("sha256", sha)
+            .put("size", 30_000_000)
+        val assets = JSONArray().put(
+            JSONObject()
+                .put("name", apkName)
+                .put("size", 30_000_000)
+                .put(
+                    "browser_download_url",
+                    "https://github.com/fabushiandroid/fabushi-android/releases/download/v3.2.0/$apkName",
+                ),
+        )
+        val candidate = AndroidUpdateValidator.parseReleaseManifest(
+            manifest = manifest,
+            expectedTag = "v3.2.0",
+            currentVersion = "3.1.0",
+            currentVersionCode = 30100L,
+            assets = assets,
+            notes = "v3.2.0 Desktop v2.64.0 刷一刷, 全球法布施 v1.6.7 & Web Apps Parity",
+            maxApkBytes = 768L * 1024L * 1024L,
+        )
+        assertNotNull(candidate)
+        assertEquals("3.2.0", candidate!!.version)
+        assertEquals(30200L, candidate.versionCode)
+        assertEquals(apkName, candidate.apkName)
+    }
 }

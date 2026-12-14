@@ -10,23 +10,48 @@
 //!   Auto-Tour Detection & Seamless Interactive Takeover bridge, and JS/WebGL error telemetry
 //! - Host-verified `fabushi_scene_publish` Bot tool specification & argument validator
 
+pub mod disk_cache;
+mod fapp_cache;
 pub mod fapp_serve;
+mod fapp_serve_helpers;
+pub mod ram_stream;
+mod ram_stream_hydrate;
 pub mod runtime_html;
 pub mod runtime_server;
 pub mod tools;
 pub mod tour_bridge;
+mod tour_bridge_js;
+mod tour_bridge_shim_js;
 pub mod vendor;
+pub mod webgl_governor_js;
+#[cfg(test)]
+mod webgl_governor_tests;
 
+pub use disk_cache::{
+    DEFAULT_SCENE_DISK_CACHE_MAX_BYTES, DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
+    MAX_SCENE_DISK_CACHE_ENTRY_BYTES, SceneDiskCache, SceneDiskCacheEntry, SceneDiskCacheKey,
+    SceneDiskCacheMeta,
+};
 pub use fapp_serve::{
-    FappRpcHandler, build_fapp_head_bridge_script, build_fapp_loopback_csp,
-    resolve_effective_fapp_playback, rewrite_fapp_html_root_paths, tour_hint_from_manifest,
+    FappRpcHandler, SceneRuntimeCapability, build_fapp_head_bridge_script,
+    build_fapp_loopback_csp, detect_scene_runtime_capability, resolve_effective_fapp_playback,
+    rewrite_fapp_html_root_paths, rewrite_fapp_html_root_paths_cow, tour_hint_from_manifest,
+};
+pub use ram_stream::{
+    MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES, MAX_RAM_STREAM_ASSET_BYTES,
+    MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore, RamFetchedFappArchive, RamMountedApp,
+    RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec, RamStreamedAsset,
+    RemoteFappArchiveFetcher, RemoteFappMountRequest, RemoteStreamAssetFetcher,
+    should_prefer_single_rtt_archive,
 };
 pub use runtime_html::{
-    SceneInteractionMode, prepare_scene_html_for_runtime, prepare_scene_html_with_options,
-    render_video_stage_html, rewrite_threejs_vendor_urls,
+    SceneInteractionMode, prepare_scene_html_for_runtime,
+    prepare_scene_html_for_runtime_with_options, prepare_scene_html_with_options,
+    render_video_stage_html, rewrite_threejs_vendor_urls, rewrite_threejs_vendor_urls_cow,
 };
 pub use runtime_server::{
     DynamicSceneRegistration, LocalSceneRuntimeServer, SceneBridgeEvent, SceneBridgeEventKind,
+    SceneRuntimeUrlOptions,
 };
 pub use tools::{
     MAX_SCENE_TOOL_CONTROLS_HINT_CHARS, MAX_SCENE_TOOL_DESCRIPTION_CHARS,
@@ -38,15 +63,17 @@ pub use tools::{
     scene_tool_specs,
 };
 pub use tour_bridge::{
-    SceneHostBridgeConfig, SceneTourBridgeHint, build_runtime_preload_shim_script,
-    build_scene_host_bridge_script,
+    SceneControlCommand, SceneDprMode, SceneHostBridgeConfig, SceneTourBridgeHint,
+    build_runtime_preload_shim_script, build_runtime_preload_shim_script_with_options,
+    build_scene_host_bridge_script, scene_resume_view_js, scene_set_muted_js,
 };
 pub use vendor::{
     BUNDLED_THREE_R180_ADDON_PATHS, THREE_R180_ADDONS_PREFIX, THREE_R180_MIT_LICENSE,
     THREE_R180_VENDOR_PREFIX, bundled_three_r180_addon_paths, bundled_three_r180_core_js,
-    bundled_three_r180_module_js, resolve_vendor_three_addon, resolve_vendor_three_asset,
-    three_core_js_bytes, three_module_js_bytes,
+    bundled_three_r180_module_js, prewarm_vendor_three_assets, resolve_vendor_three_addon,
+    resolve_vendor_three_asset, three_core_js_bytes, three_module_js_bytes,
 };
+pub use webgl_governor_js::{WEBGL_GOVERNOR_CACHE_EPOCH, build_webgl_governor_script};
 
 /// Maximum accepted scene HTML bundle size (2 MiB).
 pub const MAX_SCENE_HTML_BUNDLE_BYTES: usize = 2 * 1024 * 1024;

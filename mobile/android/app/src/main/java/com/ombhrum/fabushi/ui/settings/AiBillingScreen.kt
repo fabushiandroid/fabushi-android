@@ -83,6 +83,15 @@ internal fun AiBillingScreen(
     var showAddByokDialog by remember { mutableStateOf(false) }
     var deletingByok by remember { mutableStateOf<ByokProvider?>(null) }
     var showCreateKeyDialog by remember { mutableStateOf(false) }
+    var selectedPaymentRail by remember { mutableStateOf("stripe") }
+
+    val paymentRails = remember {
+        listOf(
+            "stripe" to "Stripe 国际卡",
+            "alipay" to "支付宝",
+            "wechat" to "微信支付",
+        )
+    }
 
     SettingsSubPageScaffold(
         title = "AI 供应商与订阅",
@@ -155,10 +164,34 @@ internal fun AiBillingScreen(
                     }
                 }
 
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "支付方式",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        paymentRails.forEach { (railWire, railLabel) ->
+                            FilterChip(
+                                selected = selectedPaymentRail == railWire,
+                                onClick = { selectedPaymentRail = railWire },
+                                label = { Text(railLabel) },
+                            )
+                        }
+                    }
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = {
-                            settingsViewModel.startCheckout(kind = "credits", amountCents = 1000L) { url ->
+                            settingsViewModel.startCheckout(
+                                kind = "credits",
+                                amountCents = 1000L,
+                                paymentRail = selectedPaymentRail,
+                            ) { url ->
                                 openExternalUrl(context, url, onShowMessage)
                             }
                         },
@@ -216,7 +249,11 @@ internal fun AiBillingScreen(
                         }
                         FilledTonalButton(
                             onClick = {
-                                settingsViewModel.startCheckout(kind = "subscription", planId = plan.planId) { url ->
+                                settingsViewModel.startCheckout(
+                                    kind = "subscription",
+                                    planId = plan.planId,
+                                    paymentRail = selectedPaymentRail,
+                                ) { url ->
                                     openExternalUrl(context, url, onShowMessage)
                                 }
                             },

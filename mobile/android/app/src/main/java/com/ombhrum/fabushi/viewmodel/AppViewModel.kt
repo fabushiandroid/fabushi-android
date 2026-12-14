@@ -31,6 +31,7 @@ class AppViewModel(
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
     private var wsObserverJob: Job? = null
+    private var hostEventJob: Job? = null
     private var alipayPollJob: Job? = null
     private var deviceDisplayName: String = "Android Phone"
     private var deviceOsName: String = "Android"
@@ -40,6 +41,28 @@ class AppViewModel(
         wsObserverJob = scope.launch {
             client.wsStatus.collect { status ->
                 _uiState.update { it.copy(wsStatus = status) }
+            }
+        }
+        hostEventJob = scope.launch {
+            client.events.collect { ev ->
+                when (ev) {
+                    is HostEvent.MiniAppWebMcpCommand -> {
+                        val active = _uiState.value.activePluginSession
+                        if (active == null) {
+                            val bot = ev.commandJson.optNonBlank("bot_username")
+                                ?: ev.commandJson.optNonBlank("botUsername")
+                            val shortName = ev.commandJson.optNonBlank("short_name")
+                                ?: ev.commandJson.optNonBlank("shortName")
+                            val appId = ev.commandJson.optNonBlank("app_id")
+                                ?: ev.commandJson.optNonBlank("appId")
+                            when {
+                                !appId.isNullOrBlank() -> launchInstalledPlugin(appId)
+                                !bot.isNullOrBlank() -> launchBotApp(botUsername = bot, shortName = shortName)
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
             }
         }
     }
@@ -58,6 +81,10 @@ class AppViewModel(
             if (prefs != null) {
                 phoneControl.setEnabled(prefs.phoneControlEnabled)
             }
+
+            // Pump host events in BOTH Guest & Authenticated modes so SceneBridgeEvent and
+            // PluginShellAction work immediately for offline Global Dharma & 刷一刷.
+            client.startEventPump(scope)
 
             statusRes.onSuccess { status ->
                 val profile = if (status.authenticated) client.me().getOrNull() else null
@@ -92,10 +119,10 @@ class AppViewModel(
 
     fun onAppForeground() {
         val st = _uiState.value
-        if (!st.isAuthenticated) return
-        phoneControl.refreshDriverStatus()
         scope.launch {
             client.startEventPump(scope)
+            if (!st.isAuthenticated) return@launch
+            phoneControl.refreshDriverStatus()
             if (client.wsStatus.value != WsConnectionStatus.CONNECTED) {
                 client.wsConnect()
             }
@@ -121,6 +148,20 @@ class AppViewModel(
 
     fun selectTab(tab: MainTab) {
         _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    /** Switches to the 刷一刷 tab and scrolls directly to the requested plugin/app slide. */
+    fun openInSwipeFeed(appId: String) {
+        _uiState.update {
+            it.copy(
+                activeTab = MainTab.SWIPE,
+                pendingSwipeTargetAppId = appId.trim().takeIf { s -> s.isNotBlank() },
+            )
+        }
+    }
+
+    fun clearPendingSwipeTarget() {
+        _uiState.update { it.copy(pendingSwipeTargetAppId = null) }
     }
 
     fun openAuthModal(reason: String? = null) {
@@ -149,6 +190,45 @@ class AppViewModel(
 
     fun closePluginSession() {
         _uiState.update { it.copy(activePluginSession = null) }
+    }
+
+    /**
+     * Opens a third-party `HostedUrl` Web App or Personal Web Shortcut inside an origin-isolated
+     * WebView with ZERO Fabushi/Telegram JS bridge injection when `bridgeMode == "none"`.
+     */
+    fun launchHostedWebApp(
+        title: String,
+        url: String,
+        appId: String? = null,
+        allowedNavOrigins: List<String> = emptyList(),
+        canonicalOrigin: String? = null,
+        attributionText: String? = null,
+        bridgeMode: String = "none",
+    ) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) {
+            showToast("网页应用地址为空")
+            return
+        }
+        val derivedOrigin = canonicalOrigin?.takeIf { it.isNotBlank() } ?: runCatching {
+            val u = java.net.URI(cleanUrl)
+            val scheme = u.scheme?.lowercase() ?: return@runCatching null
+            val host = u.host?.lowercase() ?: return@runCatching null
+            if (u.port > 0 && u.port != 80 && u.port != 443) "$scheme://$host:${u.port}" else "$scheme://$host"
+        }.getOrNull()
+        val origins = allowedNavOrigins.ifEmpty { listOfNotNull(derivedOrigin) }
+        openPluginSession(
+            ActivePluginSession(
+                title = title.ifBlank { derivedOrigin ?: "网页应用" },
+                url = cleanUrl,
+                mode = PluginOverlayMode.HOSTED_WEB_GAME,
+                appId = appId,
+                bridgeMode = bridgeMode.ifBlank { "none" },
+                allowedNavOrigins = origins,
+                canonicalOrigin = derivedOrigin,
+                attributionText = attributionText,
+            ),
+        )
     }
 
     /**
@@ -199,7 +279,7 @@ class AppViewModel(
                 }
             }
 
-            // 2. Fall back to locally installed `.fapp` bundle (e.g. Global Fabushi offline v1.6.5)
+            // 2. Fall back to locally installed `.fapp` bundle (e.g. Global Fabushi offline v1.6.7)
             val resolvedFapp = linkedFappAppId
                 ?: if (cleanBot.equals("fabushi_bot", ignoreCase = true) ||
                     cleanBot.equals("global_dharma_bot", ignoreCase = true)
@@ -219,13 +299,18 @@ class AppViewModel(
 
             // 3. Direct web_app_url / menu_button_url fallback
             if (!fallbackUrl.isNullOrBlank()) {
+                if (cleanBot.isBlank()) {
+                    // Arbitrary non-bot URL: open in isolated HostedUrl mode with zero privileged bridge!
+                    launchHostedWebApp(title = title.orEmpty(), url = fallbackUrl)
+                    return@launch
+                }
                 val webMcp = client.miniAppsGetWebMcpBridgeJs().getOrNull()
                 openPluginSession(
                     ActivePluginSession(
-                        title = title?.takeIf { it.isNotBlank() } ?: cleanBot.ifBlank { "应用" },
+                        title = title?.takeIf { it.isNotBlank() } ?: cleanBot,
                         url = fallbackUrl,
                         mode = PluginOverlayMode.MINIAPP_ONLINE,
-                        botUsername = cleanBot.takeIf { it.isNotBlank() },
+                        botUsername = cleanBot,
                         shortName = shortName,
                         chatId = chatId,
                         bridgeMode = "telegram_webapp",
@@ -244,14 +329,16 @@ class AppViewModel(
         titleOverride: String? = null,
         chatId: Long? = null,
         autoTour: Boolean = false,
+        dpr: String = "auto",
     ) {
         scope.launch {
             client.pluginsEnsureFlagship(force = false)
             client.pluginsLaunchInfo(
                 appId = appId,
-                interactiveMode = "interactive",
+                interactiveMode = if (autoTour) "browse" else "explore",
                 autoTour = autoTour,
                 muted = false,
+                dpr = dpr,
             ).onSuccess { info ->
                 val isHosted = info.distributionKind.equals("hostedUrl", ignoreCase = true) ||
                     info.distributionKind.equals("hosted_url", ignoreCase = true)
@@ -263,12 +350,16 @@ class AppViewModel(
                         appId = info.appId,
                         botUsername = info.companionBotUsername,
                         chatId = chatId,
-                        bridgeMode = info.bridgeMode,
+                        bridgeMode = if (isHosted) info.bridgeMode.ifBlank { "none" } else info.bridgeMode,
                         uiSchemaJson = info.uiSchemaJson,
-                        webMcpBridgeJs = info.webMcpBridgeJs,
+                        webMcpBridgeJs = if (isHosted && info.bridgeMode.equals("none", ignoreCase = true)) null else info.webMcpBridgeJs,
                         controlsHint = info.controlsHint,
                         tourSupported = info.tourSupported,
                         autoPlayTour = info.autoPlayTour,
+                        allowedNavOrigins = info.allowedNavOrigins,
+                        canonicalOrigin = info.canonicalOrigin,
+                        attributionText = info.attributionText,
+                        dprTier = dpr,
                     ),
                 )
             }.onFailure { err ->
@@ -277,9 +368,92 @@ class AppViewModel(
         }
     }
 
-    fun launchCodeScene(sceneId: String, title: String) {
+    /** Launches any 刷一刷 item fullscreen cleanly across all 4 source kinds without 404s. */
+    fun launchSwipeItemFullscreen(item: SwipeFeedItem, resolvedUrl: String? = null, dpr: String = "auto") {
+        val isHosted = item.sourceKind == "hosted_web_game" ||
+            item.distributionKind.equals("hostedUrl", ignoreCase = true) ||
+            item.distributionKind.equals("hosted_url", ignoreCase = true)
+        if (isHosted) {
+            val url = resolvedUrl ?: item.launchUrl
+            if (!url.isNullOrBlank()) {
+                launchHostedWebApp(
+                    title = item.title,
+                    url = url,
+                    appId = item.appId,
+                    allowedNavOrigins = item.allowedNavOrigins,
+                    canonicalOrigin = item.canonicalOrigin,
+                    attributionText = item.attributionText,
+                    bridgeMode = item.bridgeMode.ifBlank { "none" },
+                )
+            } else if (!item.appId.isNullOrBlank()) {
+                launchInstalledPlugin(item.appId, titleOverride = item.title, autoTour = false, dpr = dpr)
+            } else {
+                showToast("网页应用地址不可用")
+            }
+            return
+        }
+        if (item.sourceKind == "code_scene" && !item.sceneId.isNullOrBlank()) {
+            launchCodeScene(item.sceneId, item.title, dpr = dpr)
+            return
+        }
+        if (item.installed && !item.appId.isNullOrBlank()) {
+            launchInstalledPlugin(item.appId, titleOverride = item.title, autoTour = false, dpr = dpr)
+            return
+        }
+        val appId = item.appId
+        if (!appId.isNullOrBlank()) {
+            scope.launch {
+                client.scenesPrepareSwipeItem(
+                    appId = appId,
+                    version = item.version.takeIf { it.isNotBlank() },
+                    interaction = "explore",
+                    autoTour = false,
+                    muted = false,
+                    dpr = dpr,
+                ).onSuccess { prep ->
+                    val url = prep.launchUrl ?: resolvedUrl
+                    val prepHosted = prep.distributionKind.equals("hostedUrl", ignoreCase = true)
+                    openPluginSession(
+                        ActivePluginSession(
+                            title = item.title,
+                            url = url,
+                            mode = if (prepHosted) PluginOverlayMode.HOSTED_WEB_GAME else PluginOverlayMode.FAPP_LOOPBACK,
+                            appId = prep.appId.ifBlank { appId },
+                            botUsername = item.companionBotUsername,
+                            bridgeMode = prep.bridgeMode,
+                            controlsHint = prep.controlsHint ?: item.controlsHint,
+                            tourSupported = prep.tourSupported || item.tourSupported,
+                            autoPlayTour = false,
+                            allowedNavOrigins = prep.allowedNavOrigins,
+                            canonicalOrigin = prep.canonicalOrigin,
+                            attributionText = prep.attributionText ?: item.attributionText,
+                            dprTier = dpr,
+                        ),
+                    )
+                }.onFailure { err ->
+                    showToast(err.message ?: "无法全屏打开 ${item.title}")
+                }
+            }
+            return
+        }
+        if (!resolvedUrl.isNullOrBlank() || !item.launchUrl.isNullOrBlank()) {
+            openPluginSession(
+                ActivePluginSession(
+                    title = item.title,
+                    url = resolvedUrl ?: item.launchUrl,
+                    mode = PluginOverlayMode.FAPP_LOOPBACK,
+                    bridgeMode = item.bridgeMode,
+                    controlsHint = item.controlsHint,
+                    tourSupported = item.tourSupported,
+                    dprTier = dpr,
+                ),
+            )
+        }
+    }
+
+    fun launchCodeScene(sceneId: String, title: String, dpr: String = "auto") {
         scope.launch {
-            client.scenesGetBundle(sceneId, autoTour = false, muted = false)
+            client.scenesGetBundle(sceneId, autoTour = false, muted = false, dpr = dpr)
                 .onSuccess { url ->
                     if (url.isNotBlank()) {
                         openPluginSession(
@@ -290,6 +464,7 @@ class AppViewModel(
                                 sceneId = sceneId,
                                 bridgeMode = "fabushi_host_v1",
                                 tourSupported = true,
+                                dprTier = dpr,
                             ),
                         )
                     } else {
@@ -518,6 +693,8 @@ class AppViewModel(
             phoneControl.stop()
             client.wsDisconnect()
             client.logout()
+            // Keep host event pump active in post-logout Guest mode for SceneBridgeEvent & PluginShellAction
+            client.startEventPump(scope)
             val accounts = client.accountsList().getOrDefault(emptyList())
             _uiState.update {
                 it.copy(
@@ -650,6 +827,7 @@ class AppViewModel(
     override fun onCleared() {
         alipayPollJob?.cancel()
         wsObserverJob?.cancel()
+        hostEventJob?.cancel()
         phoneControl.stop()
         client.stopEventPump()
         super.onCleared()

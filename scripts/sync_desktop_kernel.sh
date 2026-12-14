@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fabushi Android v3.1.0 — Repeatable Desktop Single-Kernel + Plugin Kernel Vendor Sync Script
+# Fabushi Android v3.2.0 — Repeatable Desktop Single-Kernel + Plugin Kernel Vendor Sync Script
 #
 # Syncs the canonical 15-crate Desktop Rust single-kernel + plugin closure from
-# `bhrumom/gpui-fabushi` (pinned to v2.60.2 @ 938bb75b) into
+# `bhrumom/gpui-fabushi` (pinned to v2.64.0 @ 0f16b0e1) into
 # `mobile/android/rust/gpui_telegram_vendor/` and applies deterministic, idempotent
 # Android NDK cross-compilation patches:
 #   (a) Feature-gate `fabushi_remote_engine` off in `gpui_telegram_client` (removing
@@ -20,16 +20,20 @@ set -euo pipefail
 #   (d) Tune `gpui_telegram_client/src/client.rs` Tokio runtime to 2 worker threads on
 #       `#[cfg(target_os = "android")]`.
 #   (e) Gate desktop-only `keyring::Entry` calls in `fabushi_harness` and `bot-browser`
-#       behind `#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]`
 #       so `target_os = "android"` compiles cleanly and fails closed with KeyringUnavailable.
 #   (f) Strip optional `server` feature binaries/deps from `fabushi_miniapp/Cargo.toml`
-#       while preserving full `default = ["fapp"]` Global Dharma v1.6.5 flagship builder.
+#       while preserving full `default = ["fapp"]` Global Dharma v1.6.7 flagship builder.
+#   (g) Allow pure web-entry `.fapp` packages (`entry.web_index` present + Desktop/Web
+#       platform) to install on `AppPlatform::Android` while keeping capability negotiation,
+#       signature, SHA-256, and `min_host_api` strictly fail-closed.
+#   (h) Support dynamic host `extra_connect_origins` in `LocalSceneRuntimeServer` loopback
+#       CSP `connect-src` / `img-src` for custom self-hosted Fabushi servers.
 #
 # Usage:
 #   bash scripts/sync_desktop_kernel.sh [DESKTOP_REPO_PATH] [--allow-any-commit]
 
-PINNED_SHORT_SHA="938bb75b"
-PINNED_VERSION="2.60.2"
+PINNED_SHORT_SHA="0f16b0e1"
+PINNED_VERSION="2.64.0"
 UPSTREAM_REPO="bhrumom/gpui-fabushi"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -613,15 +617,15 @@ patch_file(vendor / "crates/fabushi_harness/src/gateway/http_proxy/part_4.rs", p
 # ---------------------------------------------------------------------------
 # Patch (f): crates/fabushi_miniapp/Cargo.toml
 # - Strip optional `server` feature / server binaries so Cargo workspace stays lean
-#   while preserving full `default = ["fapp"]` Global Dharma flagship package builder.
+#   while preserving full `default = ["fapp"]` Global Dharma v1.6.7 flagship package builder.
 # ---------------------------------------------------------------------------
 def patch_miniapp_cargo(text: str) -> str:
-    if "# android-lean-fapp-only" in text:
+    if "# android-lean-fapp-only" in text and 'version = "1.6.7"' in text:
         return text
     return """# android-lean-fapp-only
 [package]
 name = "fabushi_miniapp"
-version = "1.6.5"
+version = "1.6.7"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust shared Mini App core and flagship .fapp builder for Global Dharma Offering & Zen Room"
@@ -644,6 +648,309 @@ hex = { version = "0.4", optional = true }
 
 
 patch_file(vendor / "crates/fabushi_miniapp/Cargo.toml", patch_miniapp_cargo)
+
+# Remove stripped server-only binaries so `cargo test` never tries to build them without `server` feature
+miniapp_bin_dir = vendor / "crates/fabushi_miniapp/src/bin"
+if miniapp_bin_dir.exists():
+    import shutil
+    shutil.rmtree(miniapp_bin_dir)
+    print("    [REMOVED] crates/fabushi_miniapp/src/bin")
+
+
+def patch_miniapp_flagship_test(text: str) -> str:
+    if "if shell_path.exists() {" in text:
+        return text
+    old = """        let hosted_bytes = std::fs::read(&hosted_path).expect("read hosted_bundle.html");
+        let shell_bytes = std::fs::read(&shell_path).expect("read host_shell.html");
+        assert_eq!(
+            hosted_bytes, shell_bytes,
+            "crates/fabushi_miniapp/assets/hosted_bundle.html must be byte-identical to crates/fabushi_miniapp_wasm/host_shell.html"
+        );"""
+    new = """        let hosted_bytes = std::fs::read(&hosted_path).expect("read hosted_bundle.html");
+        if shell_path.exists() {
+            let shell_bytes = std::fs::read(&shell_path).expect("read host_shell.html");
+            assert_eq!(
+                hosted_bytes, shell_bytes,
+                "crates/fabushi_miniapp/assets/hosted_bundle.html must be byte-identical to crates/fabushi_miniapp_wasm/host_shell.html"
+            );
+        }"""
+    assert old in text, "flagship_fapp.rs host_shell mirror anchor not found"
+    return text.replace(old, new, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_miniapp/src/flagship_fapp.rs",
+    patch_miniapp_flagship_test,
+)
+
+
+# ---------------------------------------------------------------------------
+# Patch (g): crates/fabushi_harness/src/apps/manifest_validation.rs
+# - Allow pure web-entry `.fapp` packages (`entry.web_index` present + Desktop/Web
+#   platform declared) to install on `AppPlatform::Android` while keeping signature,
+#   SHA-256, `min_host_api`, and `capabilities.required` negotiation strictly fail-closed.
+# ---------------------------------------------------------------------------
+def patch_manifest_validation_android_web_portability(text: str) -> str:
+    marker = "is_web_portable_for_android"
+    if marker in text:
+        return text
+    old = """    if !manifest.platforms.contains(&platform) {
+        return Err(ManifestError::UnsupportedPlatform {
+            platform: platform.as_str().to_string(),
+        });
+    }"""
+    new = """    let is_web_portable_for_android = platform == AppPlatform::Android
+        && manifest
+            .entry
+            .web_index
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && (manifest.platforms.contains(&AppPlatform::Desktop)
+            || manifest.platforms.contains(&AppPlatform::Web));
+    if !manifest.platforms.contains(&platform) && !is_web_portable_for_android {
+        return Err(ManifestError::UnsupportedPlatform {
+            platform: platform.as_str().to_string(),
+        });
+    }"""
+    assert old in text, "manifest_validation.rs platform check anchor not found"
+    return text.replace(old, new, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/apps/manifest_validation.rs",
+    patch_manifest_validation_android_web_portability,
+)
+
+
+# ---------------------------------------------------------------------------
+# Patch (h): Dynamic host `extra_connect_origins` in LocalSceneRuntimeServer loopback CSP
+# - Allows custom self-hosted Fabushi server origins (via `set_extra_connect_origins`)
+#   in loopback `connect-src` and `img-src` alongside `manifest.network.allow_hosts`.
+# ---------------------------------------------------------------------------
+def patch_fapp_serve_helpers_extra_csp(text: str) -> str:
+    marker = "pub fn merge_extra_connect_origins_into_loopback_csp("
+    if marker in text:
+        return text
+    anchor = "fn is_src_or_href_attr_before_quote("
+    assert anchor in text, "fapp_serve_helpers.rs anchor not found"
+    helper = '''/// Appends host-validated HTTP(S) origins (e.g. a custom connected Fabushi server URL)
+/// into an existing loopback CSP header's `img-src` and `connect-src` directives.
+pub fn merge_extra_connect_origins_into_loopback_csp(
+    base_csp: &str,
+    extra_origins: &[String],
+) -> String {
+    let mut normalized = Vec::new();
+    for raw in extra_origins {
+        if let Some(norm) = crate::apps::normalize_csp_connect_origin(raw) {
+            if !normalized.contains(&norm) {
+                normalized.push(norm);
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return base_csp.to_string();
+    }
+    let directives: Vec<String> = base_csp
+        .split(';')
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.starts_with("connect-src ") || trimmed.starts_with("img-src ") {
+                let mut existing: Vec<String> =
+                    trimmed.split_whitespace().map(str::to_string).collect();
+                for orig in &normalized {
+                    if !existing.iter().any(|s| s == orig) {
+                        existing.push(orig.clone());
+                    }
+                }
+                existing.join(" ")
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    directives.join("; ")
+}
+
+'''
+    return text.replace(anchor, helper + anchor, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/scenes/fapp_serve_helpers.rs",
+    patch_fapp_serve_helpers_extra_csp,
+)
+
+
+def patch_runtime_server_extra_csp(text: str) -> str:
+    marker = "pub fn set_extra_connect_origins("
+    if marker in text:
+        return text
+    a1 = "    pub(super) fapp_host: RwLock<Option<FappHostBinding>>,\n"
+    assert a1 in text, "runtime_server.rs fapp_host field anchor not found"
+    text = text.replace(
+        a1,
+        a1 + "    pub(super) extra_connect_origins: RwLock<Vec<String>>,\n",
+        1,
+    )
+    a2 = "            fapp_host: RwLock::new(None),\n"
+    assert a2 in text, "runtime_server.rs fapp_host init anchor not found"
+    text = text.replace(
+        a2,
+        a2 + "            extra_connect_origins: RwLock::new(Vec::new()),\n",
+        1,
+    )
+    a3 = "    pub(super) fn is_aot_preprepare_enabled(&self) -> bool { self.aot_preprepare_enabled.load(Ordering::Acquire) }\n"
+    assert a3 in text, "runtime_server.rs state methods anchor not found"
+    text = text.replace(
+        a3,
+        a3 + "    pub(super) fn extra_connect_origins(&self) -> Vec<String> { self.extra_connect_origins.read().clone() }\n",
+        1,
+    )
+    a4 = "    pub fn clear_fapp_host(&self) { *self.state.fapp_host.write() = None; }\n"
+    assert a4 in text, "runtime_server.rs clear_fapp_host anchor not found"
+    setter = '''
+    /// Configures extra validated HTTP(S) origins (such as the active Fabushi server base URL)
+    /// to append into loopback `.fapp` `connect-src` / `img-src` CSP headers, invalidating
+    /// cached prepared HTML entries so the updated CSP takes effect immediately.
+    pub fn set_extra_connect_origins(&self, origins: Vec<String>) {
+        let mut normalized = Vec::new();
+        for raw in origins {
+            if let Some(norm) = crate::apps::normalize_csp_connect_origin(&raw) {
+                if !normalized.contains(&norm) {
+                    normalized.push(norm);
+                }
+            }
+        }
+        let mut guard = self.state.extra_connect_origins.write();
+        if *guard == normalized {
+            return;
+        }
+        *guard = normalized.clone();
+        drop(guard);
+        let epoch = if normalized.is_empty() {
+            super::webgl_governor_js::WEBGL_GOVERNOR_CACHE_EPOCH.to_string()
+        } else {
+            format!(
+                "{}|csp={}",
+                super::webgl_governor_js::WEBGL_GOVERNOR_CACHE_EPOCH,
+                normalized.join(",")
+            )
+        };
+        self.state.response_cache.set_cache_epoch(epoch);
+    }
+'''
+    return text.replace(a4, a4 + setter, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/scenes/runtime_server.rs",
+    patch_runtime_server_extra_csp,
+)
+
+
+def patch_fapp_serve_extra_csp(text: str) -> str:
+    marker = "extra_connect_origins: Vec<String>,"
+    if marker in text:
+        return text
+    a1 = "    dpr: SceneDprMode,\n}"
+    assert a1 in text, "fapp_serve.rs PreparedHtmlJob anchor not found"
+    text = text.replace(
+        a1,
+        "    dpr: SceneDprMode,\n    extra_connect_origins: Vec<String>,\n}",
+        1,
+    )
+    a2 = "    let (capability, is_playable_game, tour_hint, csp) =\n        resolve_html_source_meta(&job.source, &raw_html);"
+    assert a2 in text, "fapp_serve.rs resolve_html_source_meta anchor not found"
+    text = text.replace(
+        a2,
+        "    let (capability, is_playable_game, tour_hint, base_csp) =\n"
+        "        resolve_html_source_meta(&job.source, &raw_html);\n"
+        "    let csp = super::fapp_serve_helpers::merge_extra_connect_origins_into_loopback_csp(\n"
+        "        &base_csp,\n"
+        "        &job.extra_connect_origins,\n"
+        "    );",
+        1,
+    )
+    a3 = "            dpr,\n        },\n        req_headers,"
+    assert text.count(a3) == 2, f"fapp_serve.rs expected 2 job construction sites, found {text.count(a3)}"
+    text = text.replace(
+        a3,
+        "            dpr,\n            extra_connect_origins: state.extra_connect_origins(),\n        },\n        req_headers,",
+    )
+    return text
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/scenes/fapp_serve.rs",
+    patch_fapp_serve_extra_csp,
+)
+
+
+def patch_ram_stream_extra_csp(text: str) -> str:
+    marker = "merge_extra_connect_origins_into_loopback_csp"
+    if marker in text:
+        return text
+    old = "    let (capability, is_playable_game, tour_hint, csp) = resolve_html_source_meta(&source, &raw_html);"
+    assert old in text, "ram_stream.rs resolve_html_source_meta anchor not found"
+    new = (
+        "    let (capability, is_playable_game, tour_hint, base_csp) = resolve_html_source_meta(&source, &raw_html);\n"
+        "    let csp = super::fapp_serve_helpers::merge_extra_connect_origins_into_loopback_csp(\n"
+        "        &base_csp,\n"
+        "        &state.extra_connect_origins(),\n"
+        "    );"
+    )
+    return text.replace(old, new, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/scenes/ram_stream.rs",
+    patch_ram_stream_extra_csp,
+)
+
+
+# ---------------------------------------------------------------------------
+# Patch (i): crates/fabushi_harness/src/apps/hosted_installer.rs
+# - Add `set_enabled(&self, app_id: &str, enabled: bool)` so `plugins.setEnabled`
+#   cleanly toggles installed `hostedUrl` Web Apps instead of returning 404.
+# ---------------------------------------------------------------------------
+def patch_hosted_installer_set_enabled(text: str) -> str:
+    if "pub fn set_enabled(" in text:
+        return text
+    anchor = "    fn persist_locked(&self, reg: &HostedRegistryFile) -> Result<(), HostedInstallerError> {"
+    assert anchor in text, "hosted_installer.rs persist_locked anchor not found"
+    method = '''    /// Enables or disables an installed `hostedUrl` MiniApp (`Active` vs `Disabled`).
+    pub fn set_enabled(
+        &self,
+        app_id: &str,
+        enabled: bool,
+    ) -> Result<HostedInstalledAppRecord, HostedInstallerError> {
+        let mut reg = self.registry.lock();
+        let rec = reg
+            .apps
+            .get_mut(app_id)
+            .ok_or_else(|| HostedInstallerError::AppNotFound {
+                app_id: app_id.to_string(),
+            })?;
+        rec.status = if enabled {
+            InstalledAppStatus::Active
+        } else {
+            InstalledAppStatus::Disabled
+        };
+        rec.updated_at_ms = Utc::now().timestamp_millis();
+        let cloned = rec.clone();
+        self.persist_locked(&reg)?;
+        Ok(cloned)
+    }
+
+'''
+    return text.replace(anchor, method + anchor, 1)
+
+
+patch_file(
+    vendor / "crates/fabushi_harness/src/apps/hosted_installer.rs",
+    patch_hosted_installer_set_enabled,
+)
 PY
 
 cat > "${VENDOR_DIR}/UPSTREAM_COMMIT.txt" <<EOF
@@ -653,7 +960,7 @@ commit=${ACTUAL_FULL_SHA}
 short_commit=${ACTUAL_SHORT_SHA}
 synced_by=scripts/sync_desktop_kernel.sh
 crates=gpui_telegram_client,gpui_telegram_proto,gpui_telegram_core,gpui_telegram_community,gpui_telegram_media,atproto_core,opencode_core,fabushi_subscription,fabushi_harness,fabushi_miniapp,browser-policy,bot-browser,fabushi_ui_specs,fabushi-messaging-core,mahayana-node-agent-coordinator
-patches=local-remote-engine-off,tailnet-remote-engine-gate,rustls-tls-webpki-roots,node-agent-coordinator-ring-no-aws-lc,android-2-thread-tokio,android-keyring-fail-closed,fabushi-miniapp-fapp-only
+patches=local-remote-engine-off,tailnet-remote-engine-gate,rustls-tls-webpki-roots,node-agent-coordinator-ring-no-aws-lc,android-2-thread-tokio,android-keyring-fail-closed,fabushi-miniapp-fapp-only,android-web-entry-fapp-portability,loopback-extra-connect-origins-csp
 EOF
 
 cat > "${VENDOR_DIR}/UPSTREAM_PROVENANCE.md" <<EOF
@@ -661,21 +968,21 @@ cat > "${VENDOR_DIR}/UPSTREAM_PROVENANCE.md" <<EOF
 
 - **Canonical Upstream Repository**: \`${UPSTREAM_REPO}\`
 - **Desktop Release & Commit**: \`v${PINNED_VERSION}\` @ \`${ACTUAL_SHORT_SHA}\` (\`${ACTUAL_FULL_SHA}\`)
-- **Sync Command**: \`bash scripts/sync_desktop_kernel.sh /home/antigravity/ref/gpui-fabushi\`
-- **Active Spec Reference**: \`docs/specs/v3-1-0-desktop-v2-60-2-plugin-system-and-full-parity.md\` (R1 & R2)
+- **Sync Command**: \`bash scripts/sync_desktop_kernel.sh /home/antigravity/repos/gpui-fabushi\`
+- **Active Spec Reference**: \`docs/specs/v3-2-0-desktop-v2-64-0-swipe-global-dharma-webapp-parity.md\` (R1 & R2)
 
 ## Included 15-Crate Single-Kernel + Plugin Closure (\`mobile/android/rust/gpui_telegram_vendor/\`)
 
-1. \`crates/gpui_telegram_client\` — Canonical HTTP/Split-Key V2 Auth/WS/PTS/SQLite (\`pending_local_bot_archives\` + WAL checkpoint)/E2EE/Vault/Bots/MiniApps/FappApps/Scenes/Moments/Shop/Moderation/Workflows/Computers/Billing/Marketplace client kernel (\`default-features = false\`, \`local-remote-engine\` OFF).
-2. \`crates/gpui_telegram_proto\` — Canonical wire DTOs incl. \`fabushi.app/v1\` interactive 3D/game/tour contracts, ES256 entitlements, moderation, scenes, shop, computer/remote contracts.
+1. \`crates/gpui_telegram_client\` — Canonical HTTP/Split-Key V2 Auth/Passkey rename/Alipay QR/WS/PTS/SQLite/E2EE/Vault/Bots/MiniApps/FappApps (single-RTT & \`/stream\`)/Scenes/Moments/Proactive/Shop/Moderation/Workflows/Computers/Billing/Marketplace client kernel (\`default-features = false\`, \`local-remote-engine\` OFF).
+2. \`crates/gpui_telegram_proto\` — Canonical wire DTOs incl. \`fabushi.app/v1\` interactive 3D/game/tour contracts, ES256 entitlements, moderation, scenes, moments, proactive butler, shop, computer/remote contracts.
 3. \`crates/gpui_telegram_core\` — Canonical core IDs, errors, action bus, crypto primitives.
 4. \`crates/gpui_telegram_community\` — Community domain & SQLite cache (\`sqlite\` only; \`tantivy\` excluded).
 5. \`crates/gpui_telegram_media\` — Media/image decoding helpers.
 6. \`crates/atproto_core\` — ATProto core primitives.
 7. \`crates/opencode_core\` — \`#![forbid(unsafe_code)]\` resilience primitives.
 8. \`crates/fabushi_subscription\` — \`#![forbid(unsafe_code)]\` subscription math, ES256 \`miniapp_entitlement\`, AI moderation models.
-9. \`crates/fabushi_harness\` — Canonical Desktop plugin & scene runtime kernel (\`FabushiMobileAppCore\`, \`FabushiAppInstaller\`, \`archive_ingest\` \`.zip\`/\`.tar.gz\`/\`.fapp\`, \`HostBridgeDispatcher\` + \`wasmi\` + \`net.udp*\`, \`FabushiEntitlementStore\`, \`InstalledAppSourceGuard\`, \`LocalSceneRuntimeServer\` + offline Three.js r180 + Auto-Tour bridge, \`FABUSHI_WEBMCP_BRIDGE_JS\` v3, \`BotActivityStore\` + two-level activity topics, \`FabushiSkillsManager\`).
-10. \`crates/fabushi_miniapp\` — Pure-Rust flagship \`全球法布施 / 禅房\` (\`com.fabushi.global-dharma\` v1.6.5) deterministic signed \`.fapp\` builder with v2.60.2 sleep-resilient RPC recovery & 250-country GeoIP.
+9. \`crates/fabushi_harness\` — Canonical Desktop v2.64.0 plugin & scene runtime kernel (\`FabushiMobileAppCore\`, \`FabushiAppInstaller\` with Android web-entry portability, \`archive_ingest\`, \`HostBridgeDispatcher\` + \`wasmi\` + zero-copy \`net.udp.stagePayload\`, \`FabushiEntitlementStore\`, \`LocalSceneRuntimeServer\` + complete 32-file offline Three.js r180 + WebGL2 Governor + \`hydrate_remote_fapp\` + \`SceneDiskCache\` + L2 \`.fprep\` cache + dynamic loopback CSP + Auto-Tour bridge, \`FABUSHI_WEBMCP_BRIDGE_JS\` v3, \`BotActivityStore\` + self-healing \`activity_recovery\`, \`proactive\`, \`world_engine\`).
+10. \`crates/fabushi_miniapp\` — Pure-Rust flagship \`全球法布施 / 禅房\` (\`com.fabushi.global-dharma\` v1.6.7) deterministic signed \`.fapp\` builder with v2.61.2 boot-freeze \`sutrasDesc\` fix, zero-copy UDP staging, 2D globe perf & 5s boot timeouts.
 11. \`crates/browser-policy\` — Shared URL/origin/SSRF/local-fs policy.
 12. \`crates/bot-browser\` — Pure-Rust browser policy/host-facts crate (Android keyring gated fail-closed).
 13. \`crates/fabushi_ui_specs\` — Layer-0 pure-Rust UI contracts (\`contracts::activity\` two-level Assistant Activity formatting).

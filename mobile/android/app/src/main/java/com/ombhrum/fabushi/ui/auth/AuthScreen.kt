@@ -47,7 +47,7 @@ fun AuthScreen(
     val context = LocalContext.current
     var mode by remember { mutableStateOf(AuthMode.LOGIN) }
     var showServerField by remember { mutableStateOf(state.serverUrl.isBlank()) }
-    var serverUrl by remember(state.serverUrl) { mutableStateOf(state.serverUrl.ifBlank { "https://api.ombhrum.com" }) }
+    var serverUrl by remember(state.serverUrl) { mutableStateOf(state.serverUrl.ifBlank { "https://connect.ombhrum.com" }) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var twoFaCode by remember { mutableStateOf("") }

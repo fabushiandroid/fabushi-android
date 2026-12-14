@@ -24,6 +24,7 @@ data class PluginsUiState(
     val searchQuery: String = "",
     val installedPlugins: List<InstalledPlugin> = emptyList(),
     val pluginCatalog: List<PluginCatalogItem> = emptyList(),
+    val shortcuts: List<PersonalWebShortcut> = emptyList(),
     val marketplaceBundle: MarketplaceCatalogBundle = MarketplaceCatalogBundle(),
     val marketplaceConnections: List<MarketplaceConnection> = emptyList(),
     val busyIds: Set<String> = emptySet(),
@@ -40,10 +41,27 @@ data class PluginsUiState(
             .filter { it.enabled }
             .flatMap { it.slashCommands }
             .distinctBy { it.command.lowercase() }
+
+    val installedHostedApps: List<InstalledPlugin>
+        get() = installedPlugins.filter { isHostedUrlDistribution(it.distributionKind, it.hostedLaunchUrl) }
+
+    val catalogHostedApps: List<PluginCatalogItem>
+        get() {
+            val installedIds = installedPlugins.map { it.appId }.toSet()
+            return pluginCatalog.filter {
+                it.appId !in installedIds && isHostedUrlDistribution(it.distributionKind, it.hostedLaunchUrl)
+            }
+        }
+}
+
+internal fun isHostedUrlDistribution(distributionKind: String?, hostedLaunchUrl: String? = null): Boolean {
+    val norm = distributionKind?.trim()?.lowercase().orEmpty()
+    if (norm == "hostedurl" || norm == "hosted_url" || norm == "hosted_web" || norm == "hosted") return true
+    return !hostedLaunchUrl.isNullOrBlank() && norm != "fapp" && norm != "fappbundle" && norm != "fapp_bundle"
 }
 
 /**
- * Desktop v2.56.0 Codex-style Plugins Hub + Lifecycle Manager ViewModel.
+ * Desktop v2.64.0 Codex-style Plugins Hub + Web Apps / Shortcuts + Lifecycle Manager ViewModel.
  * Works in both Guest (offline flagship + bundled catalog + local `.zip`/`.tar.gz`/`.fapp`)
  * and Authenticated modes.
  */
@@ -70,6 +88,7 @@ class PluginsViewModel(
             client.pluginsEnsureFlagship(force = false)
             val installed = client.pluginsListInstalled().getOrDefault(emptyList())
             val catalog = client.pluginsListCatalog().getOrDefault(emptyList())
+            val shortcuts = client.pluginsShortcutsList().getOrDefault(emptyList())
             val bundle = client.marketplaceCatalogBundle().getOrDefault(MarketplaceCatalogBundle())
             val connections = client.marketplaceListApps().getOrNull() ?: bundle.connections
             _uiState.update {
@@ -77,6 +96,7 @@ class PluginsViewModel(
                     isLoading = false,
                     installedPlugins = installed,
                     pluginCatalog = catalog,
+                    shortcuts = shortcuts,
                     marketplaceBundle = bundle,
                     marketplaceConnections = connections,
                 )
@@ -176,16 +196,23 @@ class PluginsViewModel(
     }
 
     fun setPluginEnabled(appId: String, enabled: Boolean) {
+        if (appId.isBlank()) return
         scope.launch {
             markBusy(appId, true)
             client.pluginsSetEnabled(appId, enabled)
                 .onSuccess {
                     _uiState.update { st ->
+                        val target = st.installedPlugins.firstOrNull { it.appId == appId }
+                        val kindLabel = if (target != null && isHostedUrlDistribution(target.distributionKind, target.hostedLaunchUrl)) {
+                            "Web 应用"
+                        } else {
+                            "插件"
+                        }
                         st.copy(
                             installedPlugins = st.installedPlugins.map {
                                 if (it.appId == appId) it.copy(enabled = enabled, status = if (enabled) "active" else "disabled") else it
                             },
-                            statusMessage = if (enabled) "插件已启用" else "插件已停用",
+                            statusMessage = if (enabled) "${kindLabel}已启用" else "${kindLabel}已停用",
                         )
                     }
                 }
@@ -330,6 +357,85 @@ class PluginsViewModel(
                 .onSuccess { _uiState.update { it.copy(statusMessage = "已安装助手，可在「消息」中开始对话") } }
                 .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
             markBusy(agentId, false)
+        }
+    }
+
+    fun upsertShortcut(
+        name: String,
+        url: String,
+        iconEmoji: String = "🌐",
+        category: String = "web",
+        shortcutId: String? = null,
+        onSaved: () -> Unit = {},
+    ) {
+        val cleanName = name.trim()
+        val rawUrl = url.trim()
+        if (cleanName.isBlank() || rawUrl.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "请输入名称与网址") }
+            return
+        }
+        val normalizedUrl = if (
+            rawUrl.startsWith("https://", ignoreCase = true) ||
+            rawUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            rawUrl
+        } else {
+            "https://$rawUrl"
+        }
+        if (!normalizedUrl.startsWith("https://", ignoreCase = true) &&
+            !normalizedUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            _uiState.update { it.copy(errorMessage = "仅支持 http:// 或 https:// 网址") }
+            return
+        }
+        val resolvedId = shortcutId?.takeIf { it.isNotBlank() } ?: "web-${System.currentTimeMillis()}"
+        val cleanIcon = iconEmoji.trim().ifBlank { "🌐" }
+        val cleanCategory = category.trim().ifBlank { "web" }
+        scope.launch {
+            markBusy(resolvedId, true)
+            client.pluginsShortcutUpsert(
+                shortcutId = resolvedId,
+                name = cleanName,
+                url = normalizedUrl,
+                iconEmoji = cleanIcon,
+                category = cleanCategory,
+            ).onSuccess { saved ->
+                _uiState.update { st ->
+                    val exists = st.shortcuts.any { it.shortcutId == saved.shortcutId }
+                    val next = if (exists) {
+                        st.shortcuts.map { if (it.shortcutId == saved.shortcutId) saved else it }
+                    } else {
+                        listOf(saved) + st.shortcuts
+                    }
+                    st.copy(
+                        shortcuts = next,
+                        statusMessage = "已保存网页快捷方式「${saved.name}」",
+                    )
+                }
+                onSaved()
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "保存快捷方式失败（请先登录账号）") }
+            }
+            markBusy(resolvedId, false)
+        }
+    }
+
+    fun deleteShortcut(shortcutId: String) {
+        scope.launch {
+            markBusy(shortcutId, true)
+            client.pluginsShortcutDelete(shortcutId)
+                .onSuccess {
+                    _uiState.update { st ->
+                        st.copy(
+                            shortcuts = st.shortcuts.filterNot { it.shortcutId == shortcutId },
+                            statusMessage = "已删除网页快捷方式",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = err.message ?: "删除快捷方式失败") }
+                }
+            markBusy(shortcutId, false)
         }
     }
 

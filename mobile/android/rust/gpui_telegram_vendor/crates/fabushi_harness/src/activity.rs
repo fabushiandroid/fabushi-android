@@ -197,7 +197,7 @@ pub struct RecordBotActivityInput {
 /// Persistent SQLite store for per-bot activity topics & step events with bounded per-bot retention.
 #[derive(Clone)]
 pub struct BotActivityStore {
-    db: Arc<FabushiStateDb>,
+    pub(crate) db: Arc<FabushiStateDb>,
 }
 
 impl BotActivityStore {
@@ -538,7 +538,7 @@ impl BotActivityStore {
     }
 }
 
-fn trim_and_cap(raw: &str, max_chars: usize) -> String {
+pub(crate) fn trim_and_cap(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.len() <= max_chars {
         return trimmed.to_string();
@@ -620,7 +620,7 @@ mod tests {
         }
         let db = Arc::new(FabushiStateDb::open(&db_path).expect("upgrade to v11"));
         assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 12);
 
         let (has_table, has_index, has_topics): (i64, i64, i64) = db
             .with_reader(|conn| {

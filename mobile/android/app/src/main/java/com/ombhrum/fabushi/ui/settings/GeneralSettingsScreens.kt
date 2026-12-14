@@ -166,6 +166,8 @@ internal fun AppearanceLanguageSubPage(
     onThemeChange: (String) -> Unit,
     onLanguageChange: (String) -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isEnglish = state.preferences.language.startsWith("en", ignoreCase = true)
     SettingsSubPageScaffold(title = "外观与语言", onBack = onBack) {
         SettingsGroupCard(title = "主题外观") {
             listOf("system" to "跟随系统", "light" to "浅色模式", "dark" to "深色模式").forEachIndexed { idx, (wire, label) ->
@@ -173,11 +175,39 @@ internal fun AppearanceLanguageSubPage(
                 SettingsRadioRow(label = label, selected = state.preferences.themeMode.equals(wire, ignoreCase = true)) { onThemeChange(wire) }
             }
         }
-        SettingsGroupCard(title = "应用语言") {
-            listOf("zh-CN" to "简体中文", "en" to "English").forEachIndexed { idx, (wire, label) ->
+        SettingsGroupCard(
+            title = "应用语言",
+            footer = if (isEnglish) {
+                "Language preference is saved to the kernel, applied to Android per-app locale (API 33+) & WebView Accept-Language headers, and passed to plugins. Native Android shell labels currently default to Simplified Chinese."
+            } else {
+                "语言偏好已保存至内核并同步应用到系统应用语言（Android 13+）、WebView 请求头与插件上下文；原生菜单文案当前默认以简体中文展示。"
+            },
+        ) {
+            listOf(
+                "zh-CN" to ("简体中文" to "中文内核偏好与插件上下文"),
+                "en" to ("English" to "Syncs English locale for plugins, WebView & kernel"),
+            ).forEachIndexed { idx, (wire, meta) ->
                 if (idx > 0) SettingsDivider()
-                SettingsRadioRow(label = label, selected = state.preferences.language.equals(wire, ignoreCase = true)) { onLanguageChange(wire) }
+                SettingsRadioRow(
+                    label = meta.first,
+                    subtitle = meta.second,
+                    selected = state.preferences.language.equals(wire, ignoreCase = true),
+                ) {
+                    applyAppLocalePreference(context, wire)
+                    onLanguageChange(wire)
+                }
             }
+        }
+    }
+}
+
+private fun applyAppLocalePreference(context: android.content.Context, languageTag: String) {
+    runCatching {
+        val locale = java.util.Locale.forLanguageTag(languageTag)
+        java.util.Locale.setDefault(locale)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val manager = context.getSystemService(android.app.LocaleManager::class.java)
+            manager?.applicationLocales = android.os.LocaleList.forLanguageTags(languageTag)
         }
     }
 }

@@ -138,6 +138,7 @@ data class AuthUiState(
     val emailCodeSent: Boolean = false,
     val alipayChallenge: AlipayLoginChallenge? = null,
     val activePluginSession: ActivePluginSession? = null,
+    val pendingSwipeTargetAppId: String? = null,
     val toastMessage: String? = null,
 )
 
@@ -723,7 +724,7 @@ data class ActivePluginSession(
     val botUsername: String? = null,
     val shortName: String? = null,
     val chatId: Long? = null,
-    val bridgeMode: String = "fabushi_host_v1", // "fabushi_host_v1" | "telegram_webapp" | "none"
+    val bridgeMode: String = "fabushi_host_v1", // "fabushi_host_v1" | "telegram_webapp" | "none" | "compatReadOnly"
     val initData: String = "",
     val uiSchemaJson: String? = null,
     val webMcpBridgeJs: String? = null,
@@ -732,6 +733,10 @@ data class ActivePluginSession(
     val autoPlayTour: Boolean = false,
     val offlineFallback: Boolean = false,
     val fallbackReason: String? = null,
+    val allowedNavOrigins: List<String> = emptyList(),
+    val canonicalOrigin: String? = null,
+    val attributionText: String? = null,
+    val dprTier: String = "auto",
 )
 
 data class InstalledPlugin(
@@ -764,6 +769,13 @@ data class InstalledPlugin(
     val quarantineReason: String? = null,
     val hostedLaunchUrl: String? = null,
     val bridgeMode: String = "fabushi_host_v1",
+    val allowedNavOrigins: List<String> = emptyList(),
+    val canonicalOrigin: String? = null,
+    val attributionText: String? = null,
+    val assetKind: String = "ui_plugin",
+    val renderEngine: String = "dom",
+    val hasAudio: Boolean = false,
+    val coverUrl: String? = null,
 )
 
 data class PluginCatalogItem(
@@ -790,6 +802,15 @@ data class PluginCatalogItem(
     val sourceProtected: Boolean = false,
     val paid: Boolean = false,
     val priceSummary: String? = null,
+    val allowedNavOrigins: List<String> = emptyList(),
+    val canonicalOrigin: String? = null,
+    val attributionText: String? = null,
+    val bridgeMode: String = "fabushi_host_v1",
+    val assetKind: String = "ui_plugin",
+    val renderEngine: String = "dom",
+    val hasAudio: Boolean = false,
+    val reviewScore: Int? = null,
+    val iconEmoji: String? = null,
 )
 
 data class PluginArchivePreview(
@@ -830,6 +851,15 @@ data class PluginLaunchInfo(
     val sourceProtected: Boolean = false,
     val companionBotUsername: String? = null,
     val webMcpBridgeJs: String? = null,
+    val canonicalOrigin: String? = null,
+    val allowedNavOrigins: List<String> = emptyList(),
+    val bridgeInjection: String? = null,
+    val attributionText: String? = null,
+    val assetKind: String = "ui_plugin",
+    val renderEngine: String = "dom",
+    val hasAudio: Boolean = false,
+    val coverUrl: String? = null,
+    val offlineMode: Boolean = true,
 )
 
 data class MiniAppLaunchResult(
@@ -871,6 +901,42 @@ data class SwipeFeedItem(
     val authorName: String? = null,
     val authorBotId: Long? = null,
     val companionBotUsername: String? = null,
+    val assetKind: String = "scene3d",
+    val renderEngine: String = "dom",
+    val hasAudio: Boolean = false,
+    val allowedNavOrigins: List<String> = emptyList(),
+    val bridgeMode: String = "fabushi_host_v1",
+    val attributionText: String? = null,
+    val canonicalOrigin: String? = null,
+)
+
+data class PreparedSwipeItem(
+    val appId: String,
+    val version: String = "",
+    val distributionKind: String = "fappBundle",
+    val launchUrl: String? = null,
+    val baseOrigin: String? = null,
+    val bridgeMode: String = "fabushi_host_v1",
+    val allowedNavOrigins: List<String> = emptyList(),
+    val canonicalOrigin: String? = null,
+    val attributionText: String? = null,
+    val hydratedEphemeral: Boolean = false,
+    val tourSupported: Boolean = false,
+    val autoPlayTour: Boolean = false,
+    val controlsHint: String? = null,
+    val assetKind: String = "scene3d",
+    val renderEngine: String = "dom",
+    val hasAudio: Boolean = false,
+    val coverUrl: String? = null,
+)
+
+data class PersonalWebShortcut(
+    val shortcutId: String,
+    val name: String,
+    val url: String,
+    val iconEmoji: String = "🌐",
+    val category: String = "web",
+    val updatedAtMs: Long = 0L,
 )
 
 data class SceneComment(
@@ -961,7 +1027,7 @@ data class ActivityTopicSummary(
 )
 
 // ============================================================================
-// Realtime Host Events (Section 18.2 + Desktop v2.60.2 Events)
+// Realtime Host Events (Section 18.2 + Desktop v2.64.0 Events)
 // ============================================================================
 
 sealed class HostEvent {
@@ -1088,6 +1154,25 @@ sealed class HostEvent {
         val sceneId: String,
         val kind: String,
         val payloadJson: JSONObject,
+        val slug: String = sceneId,
+        val detail: String? = null,
+        val tourSupported: Boolean? = null,
+        val tourState: String? = null,
+        val tourElapsedSecs: Double? = null,
+        val tourDurationSecs: Double? = null,
+        val capability: String? = null,
+        val fps: Double? = null,
+        val dprScale: Double? = null,
+        val frameMs: Double? = null,
+        val drsScale: Double? = null,
+        val governorActive: Boolean? = null,
+        val bootMs: Double? = null,
+    ) : HostEvent()
+
+    data class PluginShellAction(
+        val appId: String,
+        val method: String,
+        val params: JSONObject,
     ) : HostEvent()
 
     data class WsAck(
